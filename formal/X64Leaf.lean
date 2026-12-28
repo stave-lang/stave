@@ -8,8 +8,10 @@ import X64Leaf.Sym.Alu
 import X64Leaf.Sym.Shift
 import X64Leaf.Sym.Flow
 import X64Leaf.Cut
+import X64Leaf.Prologue
 import X64Leaf.Pair
 import X64Leaf.Close
+import X64Leaf.Lane
 import X64Leaf.Check
 import X64Leaf.Sim.Goal
 import X64Leaf.Sim.Accept
@@ -24,3 +26,4 @@ import X64Leaf.Sound
 import X64Leaf.Footprint
 import X64Leaf.EveryRun
 import X64Leaf.Ends
+import X64Leaf.Thread

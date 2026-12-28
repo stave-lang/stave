@@ -322,7 +322,7 @@ theorem memIrStepOk_extendMem {L : Layout} {ρ : SymEnv} {memId : Nat}
     have hinfo := hwOk.2 _ hmem
     exact ⟨evalSymExpr_extendMem (exprMemLe_mono (by omega) hinfo.2.2.1),
            evalSymExpr_extendMem (exprMemLe_mono (by omega) hinfo.2.2.2)⟩
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, hstep.2.2.2.2⟩
   · intro k hk
     have hkl : k < memId := by rw [← hwOk.1]; exact hk
     have he := hw_eval k hk
@@ -346,7 +346,7 @@ theorem memIrStepOk_extendMem {L : Layout} {ρ : SymEnv} {memId : Nat}
   · intro r hr j hj
     have hi := hrOk r hr
     rw [hmem_k r.memId hi.1, evalSymExpr_extendMem (exprMemLe_mono hi.1 hi.2)]
-    exact hstep.2.2.2 r hr j hj
+    exact hstep.2.2.2.1 r hr j hj
 
 private theorem getElem_cons_rev_last {α : Type} (w : α) (ws : List α) (k : Nat) (hk : k = ws.length) :
     (w :: ws)[(w :: ws).length - 1 - k]'(by simp; omega) = w := by
@@ -538,7 +538,7 @@ theorem region_has_contains {r : Ir.Region} {a : BitVec 64} {n j : Nat}
     rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
   unfold Span.contains regionSpan
   simp only [Bool.and_eq_true, decide_eq_true_eq, hadd]
-  exact ⟨⟨by omega, by omega⟩, by omega⟩
+  exact ⟨⟨by omega, by omega⟩, by omega, rfl⟩
 
 theorem reach_none_props {L : Layout} {m : Ir.Mem} {a : BitVec 64} {sz : Nat} {wr : Bool}
     (hmOk : m.Ok) (hpos : 0 < sz) (hdisj : DisjointMem L m) (hr : m.reach a sz wr = none) :
@@ -577,11 +577,11 @@ theorem reach_none_props {L : Layout} {m : Ir.Mem} {a : BitVec 64} {sz : Nat} {w
   · rw [ite_eq_right hany] at hr
     split at hr <;> cases hr
 
-theorem span_contains_code_byte {L : Layout} {c : Code} (hLOk : L.Ok c)
+theorem span_contains_code_byte {L : Layout} {c : Code} (hLOk : L.CodeOk c)
     {i : Nat} (hi : i < c.size) :
     L.codeSpan.contains (c.base + BitVec.ofNat 64 i) 1 = true := by
   have hcs := hLOk.1
-  have hfit := hLOk.2.2.1
+  have hfit := hLOk.2
   rw [hcs] at hfit ⊢
   unfold Span.fits64 at hfit
   simp only [decide_eq_true_eq] at hfit
@@ -589,7 +589,7 @@ theorem span_contains_code_byte {L : Layout} {c : Code} (hLOk : L.Ok c)
   simp only [Bool.and_eq_true, decide_eq_true_eq]
   have hadd : (c.base + BitVec.ofNat 64 i).toNat = c.base.toNat + i := by
     rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
-  omega
+  exact ⟨by omega, by omega, rfl⟩
 
 theorem memAgree_reach_bytes {m : Ir.Mem} {memFn : BitVec 64 → Option (BitVec 8)}
     {aTpl : A64.State} {a : BitVec 64} {sz : Nat} {r : Ir.Region}
@@ -1068,7 +1068,7 @@ theorem checkLeafBodyOps_block_props {M : Ir.Module} {blocks : Array Ir.Block}
       (∀ p ∈ b.params, isScalarTy M.tab.types p.2 = true) ∧
       (∀ inst ∈ b.insts.toList,
         inst.op ≠ .slot ∧
-        (match inst.ty with | some t => isScalarTy M.tab.types t = true | none => True) ∧
+        (inst.op ≠ .total .mulWide → match inst.ty with | some t => isScalarTy M.tab.types t = true | none => True) ∧
         (∀ u ∈ inst.tys, match u with | some t => (M.tab.types.key t).opaque = false | none => True))) := by
   have hnodup_of : ∀ (vs : List Ir.Vid), hasDupVid vs = false → vs.Nodup := by
     intro vs
@@ -1221,17 +1221,22 @@ theorem checkLeafBodyOps_block_props {M : Ir.Module} {blocks : Array Ir.Block}
               cases hfr : forIn (m := Except Refusal) inst.tys PUnit.unit _ with
               | error e => rw [hfr] at hpis; cases hpis
               | ok u =>
-                exact ⟨(by intro h; cases h), trivial, hfr_tys inst.tys u hfr⟩
+                exact ⟨(by intro h; cases h), fun _ => trivial, hfr_tys inst.tys u hfr⟩
             | some t =>
               rw [hty] at hpis; dsimp only at hpis
-              cases hsc : isScalarTy M.tab.types t with
-              | false => rw [hsc] at hpis; cases hpis
-              | true =>
-                rw [hsc] at hpis
+              split at hpis
+              · cases hpis
+              · rename_i hsc
                 cases hfr : forIn (m := Except Refusal) inst.tys PUnit.unit _ with
                 | error e => rw [hfr] at hpis; cases hpis
                 | ok u =>
-                  exact ⟨(by intro h; cases h), hsc, hfr_tys inst.tys u hfr⟩
+                  refine ⟨(by intro h; cases h), fun hne => ?_, hfr_tys inst.tys u hfr⟩
+                  cases h1 : isScalarTy M.tab.types t with
+                  | true => exact h1
+                  | false =>
+                    rw [h1] at hsc
+                    simp only [Bool.false_or, Bool.not_eq_true', Bool.not_eq_false, beq_iff_eq] at hsc
+                    exact absurd hsc hne
 
 theorem val_toInt_word_of_int_or_lit {T : Ir.Types} {ρ : SymEnv} {arg : IrSymArg} {v : Ir.Val}
     (hrel : IrArgRel T ρ arg v) (hint : argIsIntOrLit64 T arg = true) :
@@ -1264,6 +1269,26 @@ theorem val_toInt_word_of_int_or_lit {T : Ir.Types} {ρ : SymEnv} {arg : IrSymAr
 theorem bitvec_ofInt_mul_nat (z : Int) (n : Nat) :
     BitVec.ofInt 64 (z * (n : Int)) = BitVec.ofInt 64 z * BitVec.ofNat 64 n := by
   rw [BitVec.ofInt_mul, BitVec.ofInt_natCast]
+
+structure IrJumpLe (io : IrSymOutcome) (args : List (Ir.Vid × Ir.Ty × SymExpr)) : Prop where
+  args : IrEnvMemLe io.writes.length args
+  cond : condMemLe io.writes.length io.cond
+  writes : IrWritesOk io.writes.length io.writes
+  reads : IrReadsOk io.writes.length io.reads
+
+theorem irJumpLe_of {memId : Nat} {writes : List SymWrite} {reads : List SymRead} {cond : SymCond} {end_ : IrSymEnd}
+    {args : List (Ir.Vid × Ir.Ty × SymExpr)} (hw : IrWritesOk memId writes) (hr : IrReadsOk memId reads)
+    (ha : IrEnvMemLe memId args) (hc : condMemLe memId cond) :
+    IrJumpLe { cond := cond, writes := writes, reads := reads, end_ := end_ } args := by
+  obtain rfl := hw.1
+  exact ⟨ha, hc, hw, hr⟩
+
+theorem condMemLe_testZero {bound : Nat} {path : SymCond} {op : SymCmp} {wd : A64.Width} {e : SymExpr} {v : BitVec 64}
+    (hp : condMemLe bound path) (he : exprMemLe bound e) :
+    condMemLe bound (normCond (simpAnd path (.cmp op wd e (.const v)))) := by
+  obtain ⟨e0, h0, he0⟩ := he
+  exact normCond_memLe (simpAnd_memLe hp
+    ⟨.cmp op wd e0 (.const v), ⟨h0, trivial⟩, fun ρ => by simp only [evalSymCond, he0 ρ]⟩)
 
 inductive IrSymRunRes (W : Ir.World) (M : Ir.Module) (f : Ir.FnId)
     (L : Layout) (c : Code) (aTpl : A64.State)
@@ -1301,6 +1326,7 @@ inductive IrSymRunRes (W : Ir.World) (M : Ir.Module) (f : Ir.FnId)
       (hmid : io.writes.length = (SymWriteIr io.writes).length)
       (hmOk : m'.Ok) (hdisj : DisjointMem L m') (hcmt : CodeMatchesText c m')
       (hagree : MemAgree m' { aTpl with mem := ρ'.memAt io.writes.length })
+      (hle : IrJumpLe io irArgs)
   | trap (ρ' : SymEnv) (kind : Ir.TrapKind) (site : Option Nat) (m' : Ir.Mem)
       (hvars : ρ'.vars = ρ0.vars) (hsp : ρ'.initSp = ρ0.initSp)
       (hmem_le : ∀ k, k ≤ memId0 → ρ'.memAt k = ρ0.memAt k)
@@ -1330,11 +1356,11 @@ theorem IrSymRunRes.mono_mem {W : Ir.World} {M : Ir.Module} {f : Ir.FnId}
     exact .ret ρ' v rv m' (hv.trans hvars) (hs.trans hsp)
       (fun k hk => (hml k (Nat.le_trans hk hle)).trans (hm k hk))
       hc hi ho hty hr hst hall hcd hrd hmid hmO hd hcm hag
-  | jump ρ' tb ia ie m' hv hs hml hc hi ha hru hst hall hcd hrd hmid hmO hd hcm hag =>
+  | jump ρ' tb ia ie m' hv hs hml hc hi ha hru hst hall hcd hrd hmid hmO hd hcm hag hle' =>
     obtain ⟨n', hlt, hn'⟩ := hru
     exact .jump ρ' tb ia ie m' (hv.trans hvars) (hs.trans hsp)
       (fun k hk => (hml k (Nat.le_trans hk hle)).trans (hm k hk))
-      hc hi ha ⟨n', RunLen.lt_of_lt_of_le hlt hnl, hn'⟩ hst hall hcd hrd hmid hmO hd hcm hag
+      hc hi ha ⟨n', RunLen.lt_of_lt_of_le hlt hnl, hn'⟩ hst hall hcd hrd hmid hmO hd hcm hag hle'
   | trap ρ' k s m' hv hs hml hc hi ho hst hall hcd hrd hmid hmO hd hcm hag =>
     exact .trap ρ' k s m' (hv.trans hvars) (hs.trans hsp)
       (fun k hk => (hml k (Nat.le_trans hk hle)).trans (hm k hk))
@@ -1384,20 +1410,21 @@ theorem fits_word_inj {s : Bool} {n : Nat} {x y : Int} (hn : ArithBits n) (hx : 
     simp only [Bool.false_eq_true, ite_false, ite_true, Bool.and_eq_true, decide_eq_true_eq, Nat.reduceSub,
       Int.reducePow] at hx hy <;> omega
 
-theorem switchOuts_sound {ρ : SymEnv} {mk : Ir.Target → SymCond → Except Refusal IrSymOutcome} {e : SymExpr}
+theorem switchOuts_sound {bound : Nat} {ρ : SymEnv} {mk : Ir.Target → SymCond → Except Refusal IrSymOutcome} {e : SymExpr}
     {d : Ir.Target} {z : Int} :
-    ∀ (cs : List (Int × Ir.Target)) (p : SymCond) (outs : List IrSymOutcome), evalSymCond ρ p = true →
-      (∀ q ∈ cs, (evalSymExpr ρ e = BitVec.ofInt 64 q.1) ↔ q.1 = z) →
+    ∀ (cs : List (Int × Ir.Target)) (p : SymCond) (outs : List IrSymOutcome), evalSymCond ρ p = true → condMemLe bound p →
+      exprMemLe bound e → (∀ q ∈ cs, (evalSymExpr ρ e = BitVec.ofInt 64 q.1) ↔ q.1 = z) →
       switchOuts mk e d p cs = .ok outs →
-      ∃ io ∈ outs, ∃ jc, mk (((cs.find? (·.1 == z)).map (·.2)).getD d) jc = .ok io ∧ evalSymCond ρ jc = true
-  | [], p, outs, hp, _, h => by
+      ∃ io ∈ outs, ∃ jc, mk (((cs.find? (·.1 == z)).map (·.2)).getD d) jc = .ok io ∧ evalSymCond ρ jc = true ∧
+        condMemLe bound jc
+  | [], p, outs, hp, hpl, _, _, h => by
     unfold switchOuts at h
     cases hm : mk d p with
     | error e => rw [hm] at h; cases h
     | ok o =>
       rw [hm] at h; simp only [Except.map, Except.ok.injEq] at h; subst h
-      exact ⟨o, List.mem_singleton_self _, p, hm, hp⟩
-  | (c, t) :: r, p, outs, hp, hinj, h => by
+      exact ⟨o, List.mem_singleton_self _, p, hm, hp, hpl⟩
+  | (c, t) :: r, p, outs, hp, hpl, hel, hinj, h => by
     have hc := hinj (c, t) List.mem_cons_self
     unfold switchOuts at h
     cases hm : mk t (normCond (simpAnd p (.cmp .eq .x e (.const (BitVec.ofInt 64 c))))) with
@@ -1409,16 +1436,17 @@ theorem switchOuts_sound {ρ : SymEnv} {mk : Ir.Target → SymCond → Except Re
       | ok os =>
         rw [hr] at h; simp only [bind, Except.bind, Except.ok.injEq] at h; subst h
         by_cases hz : c = z
-        · refine ⟨o, List.mem_cons_self, normCond (simpAnd p (.cmp .eq .x e (.const (BitVec.ofInt 64 c)))), ?_, ?_⟩
+        · refine ⟨o, List.mem_cons_self, normCond (simpAnd p (.cmp .eq .x e (.const (BitVec.ofInt 64 c)))), ?_, ?_,
+            condMemLe_testZero hpl hel⟩
           · rw [List.find?_cons_of_pos (by simpa using hz)]; exact hm
           · rw [eval_normCond, eval_simpAnd, hp]
             simp [evalSymCond, evalSymCmp, evalSymExpr, hc.mpr hz]
         · have hne : ¬ evalSymExpr ρ e = BitVec.ofInt 64 c := fun h => hz (hc.mp h)
-          obtain ⟨io, hio, jc, hmk, hjc⟩ := switchOuts_sound r
+          obtain ⟨io, hio, jc, hmk, hjc, hjl⟩ := switchOuts_sound r
             (normCond (simpAnd p (.cmp .ne .x e (.const (BitVec.ofInt 64 c))))) os
             (by rw [eval_normCond, eval_simpAnd, hp]; simp [evalSymCond, evalSymCmp, evalSymExpr, hne])
-            (fun q hq => hinj q (List.mem_cons_of_mem _ hq)) hr
-          refine ⟨io, List.mem_cons_of_mem _ hio, jc, ?_, hjc⟩
+            (condMemLe_testZero hpl hel) hel (fun q hq => hinj q (List.mem_cons_of_mem _ hq)) hr
+          refine ⟨io, List.mem_cons_of_mem _ hio, jc, ?_, hjc, hjl⟩
           rw [List.find?_cons_of_neg (by simpa using hz)]; exact hmk
 
 theorem switchFits_sound {T : Ir.Types} {ρ : SymEnv} {arg : IrSymArg} {v : Ir.Val} {cs : List (Int × Ir.Target)}
@@ -1461,15 +1489,18 @@ theorem runIrInsts_sound_term {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk 
       (∀ p ∈ b'.params, isScalarTy M.tab.types p.2 = true) ∧
       (∀ inst ∈ b'.insts.toList,
         inst.op ≠ .slot ∧
-        (match inst.ty with | some t => isScalarTy M.tab.types t = true | none => True) ∧
+        (inst.op ≠ .total .mulWide → match inst.ty with | some t => isScalarTy M.tab.types t = true | none => True) ∧
         (∀ u ∈ inst.tys, match u with | some t => (M.tab.types.key t).opaque = false | none => True)))
     (hblocks_eq : ∀ bi, blocks[bi]? = M.block? f bi)
     (hb : blocks[blk]? = some b)
     (hdrop : b.insts.toList.drop pos = [])
     (hrun : runIrInsts M f blk blocks nonNegVars [] pos symEnv path writes reads memId = .ok outs)
     (henv : IrEnvFindRel M.tab.types ρ irEnv symEnv)
+    (henvLe : IrEnvMemLe memId symEnv)
     (hpath : evalSymCond ρ path = true)
+    (hpathLe : condMemLe memId path)
     (hwOk : IrWritesOk memId writes)
+    (hrOk : IrReadsOk memId reads)
     (hstep : MemIrStepOk L ρ writes reads)
     (hcd : IrWritesCodeDisj c ρ writes)
     (hrd : IrReadsFrameDisj L ρ reads)
@@ -1554,7 +1585,8 @@ theorem runIrInsts_sound_term {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk 
             .jump ρ tgt.blk xs (Ir.bind tb.params (tgt.args.map (Ir.opnd W.toFixed M.tab irEnv)) irEnv) m
               rfl rfl (fun _ _ => rfl) hpath rfl hargs ⟨n', hn_eq, hnext⟩
               hstep (fun w hw => (hwOk.2 w hw).1) hcd hrd
-              (by rw [hwOk.symWriteIr_eq]) hmOk hdisj hcmt (by rwa [hwOk.1])⟩
+              (by rw [hwOk.symWriteIr_eq]) hmOk hdisj hcmt (by rwa [hwOk.1])
+              (irJumpLe_of hwOk hrOk (goJumpArgs_memLe henvLe hgo) hpathLe)⟩
   | cbr cond t f_ =>
     rw [ht] at hrun; dsimp only at hrun
     cases hc : irOpndSym M symEnv cond with
@@ -1573,10 +1605,10 @@ theorem runIrInsts_sound_term {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk 
                 if tb.params.length != tgt.args.length then .error (.unsupportedIrTerm blk b.term)
                 else (goJumpArgs M blk b.term symEnv (tb.params.zip tgt.args)).map
                   (fun xs => ({ cond := jc, writes := writes, reads := reads, end_ := .jump tgt.blk xs } : IrSymOutcome))) = .ok out →
-            evalSymCond ρ jc = true →
+            evalSymCond ρ jc = true → condMemLe memId jc →
             (if (Ir.opnd W.toFixed M.tab irEnv cond).isTrue then t else f_) = tgt →
             IrSymRunRes W M f L c aTpl ρ memId n endOut out := by
-          intro tgt jc out hmj hjc hbr
+          intro tgt jc out hmj hjc hjl hbr
           cases htb : blocks[tgt.blk]? with
           | none => rw [htb] at hmj; cases hmj
           | some tb =>
@@ -1606,6 +1638,7 @@ theorem runIrInsts_sound_term {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk 
                   rfl rfl (fun _ _ => rfl) hjc rfl hargs ⟨n', hn_eq, hnext⟩
                   hstep (fun w hw => (hwOk.2 w hw).1) hcd hrd
                   (by rw [hwOk.symWriteIr_eq]) hmOk hdisj hcmt (by rwa [hwOk.1])
+                  (irJumpLe_of hwOk hrOk (goJumpArgs_memLe henvLe hgo) hjl)
         have hunfold_cbr : ∀ {j1r j2r : Except Refusal IrSymOutcome},
             (do let j1 ← j1r; let j2 ← j2r; Except.ok [j1, j2]) = Except.ok outs →
             ∃ j1 j2, j1r = .ok j1 ∧ j2r = .ok j2 ∧ outs = [j1, j2] := by
@@ -1627,7 +1660,7 @@ theorem runIrInsts_sound_term {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk 
           have hjc : evalSymCond ρ (normCond (simpAnd path (.cmp .ne .x carg.expr (.const 0#64)))) = true := by
             rw [eval_normCond, eval_simpAnd, hpath]
             simp [evalSymCond, evalSymCmp, evalSymExpr, hne]
-          exact ⟨j1, by simp, hmk t _ j1 hj1 hjc (by simp [htr])⟩
+          exact ⟨j1, by simp, hmk t _ j1 hj1 hjc (condMemLe_testZero hpathLe (irOpndSym_memLe henvLe hc)) (by simp [htr])⟩
         · have hf_is : (Ir.opnd W.toFixed M.tab irEnv cond).isTrue = false := by
             cases h : (Ir.opnd W.toFixed M.tab irEnv cond).isTrue <;> simp_all
           have heq0 : evalSymExpr ρ carg.expr = 0#64 := by
@@ -1636,7 +1669,7 @@ theorem runIrInsts_sound_term {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk 
           have hjc : evalSymCond ρ (normCond (simpAnd path (.cmp .eq .x carg.expr (.const 0#64)))) = true := by
             rw [eval_normCond, eval_simpAnd, hpath]
             simp [evalSymCond, evalSymCmp, evalSymExpr, heq0]
-          exact ⟨j2, by simp, hmk f_ _ j2 hj2 hjc (by simp [hf_is])⟩
+          exact ⟨j2, by simp, hmk f_ _ j2 hj2 hjc (condMemLe_testZero hpathLe (irOpndSym_memLe henvLe hc)) (by simp [hf_is])⟩
   | unreachable =>
     rw [ht] at hrun; simp only [Except.ok.injEq] at hrun; subst hrun
     have heq := irEndsInitN_step_fin hEnds (fun ch => by rw [hst ch, ht]; rfl)
@@ -1651,7 +1684,7 @@ theorem runIrInsts_sound_term {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk 
       rotate_left
       · cases hrun
       rename_i hfit
-      obtain ⟨io, hio, jc, hmj, hjc⟩ := switchOuts_sound cs path outs hpath
+      obtain ⟨io, hio, jc, hmj, hjc, hjl⟩ := switchOuts_sound cs path outs hpath hpathLe (irOpndSym_memLe henvLe hc)
         (switchFits_sound (irOpndSym_sound_find (F := W.toFixed) henv hc) hfit) hrun
       refine ⟨io, hio, ?_⟩
       generalize hbr : ((cs.find? (·.1 == (Ir.opnd W.toFixed M.tab irEnv cond).toInt)).map (·.2)).getD d = tgt at hmj
@@ -1685,6 +1718,7 @@ theorem runIrInsts_sound_term {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk 
               rfl rfl (fun _ _ => rfl) hjc rfl hargs ⟨n', hn_eq, hnext⟩
               hstep (fun w hw => (hwOk.2 w hw).1) hcd hrd
               (by rw [hwOk.symWriteIr_eq]) hmOk hdisj hcmt (by rwa [hwOk.1])
+              (irJumpLe_of hwOk hrOk (goJumpArgs_memLe henvLe hgo) hjl)
 
 theorem total_narrow_bit_sound {T : Ir.Types} {ρ : SymEnv} {ty : Ir.Ty}
     {s : Bool} {bw : Ir.IntW} {a b : Ir.Val} {ea eb : SymExpr}

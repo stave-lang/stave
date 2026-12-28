@@ -32,6 +32,7 @@ struct state {
   uint64_t rip;
   uint64_t flags;
   uint64_t xmm[16][2];
+  uint64_t fs;
 };
 
 static struct state in, out;
@@ -39,8 +40,20 @@ static volatile sig_atomic_t active;
 static int out_trap;
 static greg_t saved_gregs[NGREG];
 static unsigned char saved_fp[512];
+static int sets_fs;
+static uint64_t own_fs;
 static unsigned char initial[PAGES][PAGE];
 static unsigned char pattern[PAGES][PAGE];
+
+#define ARCH_SET_FS 0x1002
+#define ARCH_GET_FS 0x1003
+#define NO_CANARY __attribute__((no_stack_protector))
+
+static inline __attribute__((always_inline)) long arch_prctl(long code, uint64_t arg) {
+  long r;
+  __asm__ volatile("syscall" : "=a"(r) : "0"(158L), "D"(code), "S"(arg) : "rcx", "r11", "memory");
+  return r;
+}
 
 static uint64_t *xstate_header(ucontext_t *uc) {
   unsigned char *fp = (unsigned char *)uc->uc_mcontext.fpregs;
@@ -50,7 +63,7 @@ static uint64_t *xstate_header(ucontext_t *uc) {
   return (uint64_t *)(fp + 512);
 }
 
-static void on_start(int sig, siginfo_t *info, void *ctx) {
+NO_CANARY static void on_start(int sig, siginfo_t *info, void *ctx) {
   (void)sig;
   (void)info;
   ucontext_t *uc = ctx;
@@ -65,9 +78,11 @@ static void on_start(int sig, siginfo_t *info, void *ctx) {
   memcpy(fp + 160, in.xmm, sizeof in.xmm);
   if (hdr) hdr[0] |= 3;
   active = 1;
+  if (sets_fs) arch_prctl(ARCH_SET_FS, in.fs);
 }
 
-static void on_stop(int sig, siginfo_t *info, void *ctx) {
+NO_CANARY static void on_stop(int sig, siginfo_t *info, void *ctx) {
+  if (sets_fs) arch_prctl(ARCH_SET_FS, own_fs);
   (void)sig;
   (void)info;
   ucontext_t *uc = ctx;
@@ -143,6 +158,7 @@ static void defaults(void) {
   }
   in.rip = page_base[CODE_PAGE] + 0x100;
   in.flags = 0;
+  sets_fs = 0;
   memcpy(initial, pattern, sizeof initial);
 }
 
@@ -182,6 +198,11 @@ static void parse_case(char *line, long no) {
     }
     if (!strcmp(tok, "rip")) {
       if (!parse_hex(val, end, &in.rip)) die("bad rip", no);
+      continue;
+    }
+    if (!strcmp(tok, "fs")) {
+      if (!parse_hex(val, end, &in.fs) || in.fs >> 47) die("bad fs", no);
+      sets_fs = 1;
       continue;
     }
     if (tok[0] == 'x') {
@@ -252,6 +273,10 @@ static void handle(int sig, void (*fn)(int, siginfo_t *, void *)) {
 
 int main(void) {
   static unsigned char alt[1 << 16];
+  if (arch_prctl(ARCH_GET_FS, (uint64_t)&own_fs)) {
+    fprintf(stderr, "cpu: arch_prctl\n");
+    return 2;
+  }
   stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
   if (sigaltstack(&ss, NULL)) {
     perror("sigaltstack");

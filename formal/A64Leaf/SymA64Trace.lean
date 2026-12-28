@@ -1,4 +1,6 @@
 import A64Leaf.SymA64Sound
+import A64Leaf.Ones
+import A64Leaf.Quad
 
 set_option autoImplicit false
 
@@ -97,6 +99,10 @@ theorem symStepA64_path_eq {fm : FrameMode} {spVarId fpVarId : Nat}
   | hint k =>
     cases k <;> simp [isLeafA64Instr] at hl hstep
     rw [← hstep] at hst_eq; subst hst_eq; rfl
+  | mrs rt sr =>
+    cases sr <;> simp [isLeafA64Instr] at hl hstep
+    rw [← hstep] at hst_eq; subst hst_eq
+    simp only [symStepState, SymState.advance, writeGpr_path_eq]
   | ldrLit _ _ _ | ldrswLit _ _ => simp [isLeafA64Instr] at hl hstep
   | movWide _ _ _ _ _ | addSubImm _ _ _ _ _ _ | addSubReg _ _ _ _ _ _ _ | addSubExt _ _ _ _ _ _ _
   | logicReg _ _ _ _ _ _ _ | extr _ _ _ _ _ _ | shiftReg _ _ _ _ _
@@ -173,6 +179,11 @@ theorem symStepA64_writes_monotone {fm : FrameMode} {spVarId fpVarId : Nat}
     cases k <;> simp [isLeafA64Instr] at hl hstep
     rw [← hstep] at hst_eq; subst hst_eq
     exact ⟨⟨[], rfl⟩, Iff.rfl, fun _ h => h, rfl⟩
+  | mrs rt sr =>
+    cases sr <;> simp [isLeafA64Instr] at hl hstep
+    rw [← hstep] at hst_eq; subst hst_eq
+    simp only [symStepState, SymState.advance, SymState.writeGpr]
+    split <;> exact ⟨⟨[], rfl⟩, Iff.rfl, fun _ h => h, rfl⟩
   | ldrLit _ _ _ | ldrswLit _ _ => simp [isLeafA64Instr] at hl hstep
   | movWide _ _ _ _ _ | addSubImm _ _ _ _ _ _ | addSubReg _ _ _ _ _ _ _ | addSubExt _ _ _ _ _ _ _
   | logicReg _ _ _ _ _ _ _ | extr _ _ _ _ _ _ | shiftReg _ _ _ _ _
@@ -377,7 +388,7 @@ theorem symStepA64_next_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
   | stp wd rt1 rt2 addr =>
     exact symStepA64_stp_sound hOk hsp_var hfp_var hrel hstep hmem_step hir_all hwrite_code_disj hmatch hsfx hmid_inv
   | _ =>
-    obtain ⟨a', hx, hrel'⟩ := symStepA64_pure_next_sound trivial hrel hstep
+    obtain ⟨a', hx, hrel'⟩ := symStepA64_pure_next_sound trivial hrel hmem_step.2.2.2.2 hstep
     exact ⟨a', hx, hrel', hmid_iff.mpr hmid_inv⟩
 
 inductive A64SymTrace (c : Code) (tenv : TrapEnv) (fm : FrameMode)
@@ -406,6 +417,14 @@ inductive A64SymTrace (c : Code) (tenv : TrapEnv) (fm : FrameMode)
       (hin : c.inBounds ss.pc 4 = true)
       (hdec : c.decodeAt ss.pc = some (w, instr))
       (hstep : symStepA64 fm spVarId fpVarId initRegs ss w instr = .ok (.next s'))
+      (htail : A64SymTrace c tenv fm spVarId fpVarId initRegs cuts s' ao) :
+      A64SymTrace c tenv fm spVarId fpVarId initRegs cuts ss ao
+  | ones {ss s' : SymState} {ao : A64Outcome}
+      (hstep : onesStep c tenv ss = some s')
+      (htail : A64SymTrace c tenv fm spVarId fpVarId initRegs cuts s' ao) :
+      A64SymTrace c tenv fm spVarId fpVarId initRegs cuts ss ao
+  | quad {ss s' : SymState} {ao : A64Outcome}
+      (hstep : quadStep fm spVarId fpVarId c tenv ss = some (.ok s'))
       (htail : A64SymTrace c tenv fm spVarId fpVarId initRegs cuts s' ao) :
       A64SymTrace c tenv fm spVarId fpVarId initRegs cuts ss ao
   | jump {ss s' : SymState} {w : BitVec 32} {instr : A64.Instr} {target : BitVec 64} {ao : A64Outcome}
@@ -444,6 +463,8 @@ theorem A64SymTrace.cond_implies {c : Code} {tenv : TrapEnv} {fm : FrameMode}
   | stub _ _ | cut _ _ _ | ret _ _ _ _ => exact hao
   | next _ _ _ hstep _ ih =>
     rw [← symStepA64_path_eq hstep (.inl rfl)]; exact ih hao
+  | ones hstep _ ih => rw [← (onesStep_same hstep).1]; exact ih hao
+  | quad hstep _ ih => rw [← (quadStep_same hstep).1]; exact ih hao
   | jump _ _ _ hstep _ ih =>
     rw [← symStepA64_path_eq hstep (.inr (.inl ⟨_, rfl⟩))]; exact ih hao
   | branchTrue _ _ _ _ _ ih =>
@@ -471,6 +492,13 @@ theorem A64SymTrace.writes_reads_monotone {c : Code} {tenv : TrapEnv} {fm : Fram
     exact ⟨hw, hr, rfl, by dsimp only; rw [hst]; omega⟩
   | next _ _ _ hstep _ ih =>
     have ⟨hw, _, hr, hst⟩ := symStepA64_writes_monotone hstep (.inl rfl)
+    exact ⟨symWriteIr_prefix_step ih.1 hw, fun r h => ih.2.1 r (hr r h), ih.2.2.1, by have := ih.2.2.2; omega⟩
+  | ones hstep _ ih =>
+    obtain ⟨_, hw, hr, _, hst⟩ := onesStep_same hstep
+    rw [hw, hr] at ih
+    exact ⟨ih.1, ih.2.1, ih.2.2.1, by have := ih.2.2.2; omega⟩
+  | quad hstep _ ih =>
+    obtain ⟨_, hst, hr, hw, _⟩ := quadStep_same hstep
     exact ⟨symWriteIr_prefix_step ih.1 hw, fun r h => ih.2.1 r (hr r h), ih.2.2.1, by have := ih.2.2.2; omega⟩
   | jump _ _ _ hstep _ ih =>
     have ⟨hw, _, hr, hst⟩ := symStepA64_writes_monotone hstep (.inr (.inl ⟨_, rfl⟩))
@@ -504,7 +532,14 @@ theorem runA64Paths_exists_trace {cfg : CheckConfig} {c : Code} {tenv : TrapEnv}
       rw [hstub] at hrun; dsimp only at hrun
       have hbody : (if !c.inBounds ss.pc 4 then Except.error (Refusal.badCodeBounds ss.pc)
           else match c.decodeAt ss.pc with
-            | none => match c.readU32 ss.pc with | some w => .error (.decodeFailed ss.pc w) | none => .error (.badCodeBounds ss.pc)
+            | none =>
+              match onesStep c tenv ss with
+              | some s' => runA64Paths cfg c tenv fm spVarId fpVarId initRegs cuts blk n s' false
+              | none =>
+                match quadStep fm spVarId fpVarId c tenv ss with
+                | some (.ok s') => runA64Paths cfg c tenv fm spVarId fpVarId initRegs cuts blk n s' false
+                | some (.error e) => .error e
+                | none => match c.readU32 ss.pc with | some w => .error (.decodeFailed ss.pc w) | none => .error (.badCodeBounds ss.pc)
             | some (w, instr) =>
               match symStepA64 fm spVarId fpVarId initRegs ss w instr with
               | .error e => .error e
@@ -528,7 +563,26 @@ theorem runA64Paths_exists_trace {cfg : CheckConfig} {c : Code} {tenv : TrapEnv}
           | none =>
             rw [hdec] at hb
             dsimp only at hb
-            cases hr : c.readU32 ss.pc <;> rw [hr] at hb <;> cases hb
+            cases ho : onesStep c tenv ss with
+            | some s' =>
+              rw [ho] at hb
+              obtain ⟨ao, hmem, hac, htr⟩ := ih hb (by rw [(onesStep_same ho).1]; exact hpath)
+              exact ⟨ao, hmem, hac, .ones ho htr⟩
+            | none =>
+              rw [ho] at hb
+              dsimp only at hb
+              cases hq : quadStep fm spVarId fpVarId c tenv ss with
+              | some st =>
+                rw [hq] at hb
+                cases st with
+                | error _ => cases hb
+                | ok s' =>
+                  obtain ⟨ao, hmem, hac, htr⟩ := ih hb (by rw [(quadStep_same hq).1]; exact hpath)
+                  exact ⟨ao, hmem, hac, .quad hq htr⟩
+              | none =>
+                rw [hq] at hb
+                dsimp only at hb
+                cases hr : c.readU32 ss.pc <;> rw [hr] at hb <;> cases hb
           | some p =>
             obtain ⟨w, instr⟩ := p; rw [hdec] at hb; dsimp only at hb
             cases hs : symStepA64 fm spVarId fpVarId initRegs ss w instr with
@@ -621,7 +675,6 @@ theorem replayA64Trace_sound {L : Layout} {c : Code} {tenv : TrapEnv}
       L.frameSpan.contains (evalSymExpr ρ r.addr + BitVec.ofNat 64 j) 1 = false)
     (hmatch : writeListsEq ao.state.writes irRev = true)
     (hcov : readsCovered ao.state.reads irReads = true)
-    (hnot_exit : c.inBounds exitLr 1 = false)
     (hmid_inv : ss.memId = (SymWriteIr ss.writes).length) :
     ∃ a',
       A64StepsUntil (leafStop c tenv exitLr) (ao.steps - ss.steps) a a' ∧
@@ -634,7 +687,7 @@ theorem replayA64Trace_sound {L : Layout} {c : Code} {tenv : TrapEnv}
       c.inBounds s0.pc 4 = true →
       ¬ leafStop c tenv exitLr a0 := by
     intro s0 a0 hr hns hin hstop
-    rcases hstop with h | h
+    rcases hstop with ⟨h, hnot_exit⟩ | h
     · rw [hr.1] at h
       have h1 := inBounds_one_of_four hin
       rw [h, hnot_exit] at h1; cases h1
@@ -691,6 +744,7 @@ theorem replayA64Trace_sound {L : Layout} {c : Code} {tenv : TrapEnv}
           subst hstep; rfl
         · simp [h30] at hstep
       | hint k => cases k <;> simp [isLeafA64Instr] at hstep
+      | mrs rt sr => cases sr <;> simp [isLeafA64Instr] at hstep
       | logicImm _ _ _ _ _ _ _ | bitOp _ _ _ _ =>
         simp only [isLeafA64Instr, Bool.not_true, Bool.false_eq_true, ite_false] at hstep
         split at hstep <;> cases hstep
@@ -726,6 +780,23 @@ theorem replayA64Trace_sound {L : Layout} {c : Code} {tenv : TrapEnv}
     refine ⟨a_end, ?_, hpc_end, hrel_end, by omega⟩
     have hsub : ao.steps - ss.steps = (ao.steps - s'.steps) + 1 := by omega
     rw [hsub]; exact .succ hns hst hsteps
+  | @ones ss s' ao hstep htail ih =>
+    obtain ⟨_, hw, _, hm, hst⟩ := onesStep_same hstep
+    have ⟨_, _, _, hle'⟩ := htail.writes_reads_monotone
+    obtain ⟨a1, hx, hrel1⟩ := onesStep_sound hrel hstep
+    obtain ⟨a_end, hsteps, hpc_end, hrel_end, _⟩ := ih hrel1 hao_cond hmatch hcov (by rw [hm, hw]; exact hmid_inv)
+    refine ⟨a_end, ?_, hpc_end, hrel_end, by omega⟩
+    have hsub : ao.steps - ss.steps = 4 + (ao.steps - s'.steps) := by omega
+    rw [hsub]; exact hx.trans hsteps
+  | @quad ss s' ao hstep htail ih =>
+    obtain ⟨_, hst, _, _, _⟩ := quadStep_same hstep
+    have ⟨hsfx', hreads', _, hle'⟩ := htail.writes_reads_monotone
+    obtain ⟨a1, hx, hrel1, hmid1⟩ := quadStep_sound hOk hsp_var hfp_var hrel hstep
+      hmem_step hir_all hwrite_code_disj hread_disj hmatch hcov hsfx' hreads' hmid_inv
+    obtain ⟨a_end, hsteps, hpc_end, hrel_end, _⟩ := ih hrel1 hao_cond hmatch hcov hmid1
+    refine ⟨a_end, ?_, hpc_end, hrel_end, by omega⟩
+    have hsub : ao.steps - ss.steps = 2 + (ao.steps - s'.steps) := by omega
+    rw [hsub]; exact hx.trans hsteps
   | @jump ss s' w instr target ao hnostub hin hdec hstep htail ih =>
     have ⟨_, hmid_iff, _, hst_inc⟩ := symStepA64_writes_monotone hstep (.inr (.inl ⟨target, rfl⟩))
     obtain ⟨a1, hx, _, hrel1⟩ := (symStepA64_ctrl_sound hrel).1 target hstep
@@ -769,6 +840,7 @@ theorem runPrologueSpills_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     (hOk : L.Ok c)
     (hsp_var : ρ.vars spVarId = L.entrySp)
     (hfp_var : L.frameMode ≠ .frameless → ρ.vars fpVarId = L.savedFpAddr)
+    (hthr : ρ.vars threadVar = L.thread)
     (hrel : A64FrameRel L c spVarId fpVarId initRegs ρ ss a)
     (hmem0 : ss.memId = 0)
     (hw_empty : SymWriteIr ss.writes = [])
@@ -854,6 +926,20 @@ theorem runPrologueSpills_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
                               · cases hs
                               · simp only [Except.ok.injEq, SymA64Step.next.injEq] at hs
                                 subst hs; exact symApplyWb_reads_eq ss wb
+                        | stp wd rt1 rt2 addr =>
+                          simp only [isLeafA64Instr, Bool.not_true, Bool.false_eq_true, ite_false] at hs
+                          cases addr with
+                          | off base imm7 =>
+                            dsimp only [symEvalPairAddr, wbHasAlias, symApplyWb] at hs
+                            simp only [Bool.or_self, Bool.false_eq_true, ite_false] at hs
+                            split at hs
+                            · split at hs
+                              · cases hs
+                              · simp only [Except.ok.injEq, SymA64Step.next.injEq] at hs
+                                subst hs; rfl
+                            · cases hs
+                            · cases hs
+                          | _ => simp [isAllowedPrologueSetup] at hal_i
                         | logicReg _ _ _ _ _ _ _ | addSubImm _ _ _ _ _ _ =>
                           simp only [isLeafA64Instr, Bool.not_true, Bool.false_eq_true, ite_false,
                             Except.ok.injEq, SymA64Step.next.injEq] at hs
@@ -872,7 +958,7 @@ theorem runPrologueSpills_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
                       have hreads_sub_nil : ∀ r ∈ s'.reads, r ∈ ss.reads := fun r hr => by rw [← hreads_eq]; exact hr
                       have hms_empty : MemIrStepOk L ρ [] [] :=
                         ⟨fun k hk => by simp at hk, fun k hk => by simp at hk,
-                         fun k hk => by simp at hk, fun r hr => by simp at hr⟩
+                         fun k hk => by simp at hk, fun r hr => by simp at hr, hthr⟩
                       have hmatch_empty : writeListsEq s'.writes [] = true := by
                         unfold writeListsEq; simp [show s'.writes.filter (fun w => w.space == .irMem) = [] from hw']
                       have hcov_empty : readsCovered s'.reads [] = true := by
@@ -1315,9 +1401,14 @@ theorem runTrapStub_callHandler_sound {L : Layout} {c : Code} {tenv : TrapEnv}
           have : r = A64.Reg.fp := eq_of_beq hfp; subst this; exact hreq]
         exact hprev
       · simp only [hfp, Bool.false_eq_true, ite_false] at hprev ⊢
-        rwa [hreq]
+        rw [hreq]
+        refine hprev.imp id fun ⟨addr, h1, h2⟩ => ⟨addr, h1, ?_⟩
+        rw [← h2]
+        unfold A64.State.readU64 A64.State.readU32
+        simp only [hmem']
   have hL' : CodeLoaded c a' := fun i hi => by rw [hmem']; exact hL i hi
-  have hFM' : FrameMapped L a' := fun i hi => by rw [hmem']; exact hFM i hi
+  have hFM' : FrameMapped L a' := ⟨fun i hi => by rw [hmem']; exact hFM i hi,
+    by rw [runMovsAndBl_preserves_sysregs _ _ _ hrun]; exact hFM.block⟩
   have hMA' : MemAgree m' a' := fun r hr i hi => by simp only [hmem']; exact hMA r hr i hi
   let kBv := (a'.readGpr 0#5 .w).setWidth 32
   let sBv := (a'.readGpr 1#5 .w).setWidth 32

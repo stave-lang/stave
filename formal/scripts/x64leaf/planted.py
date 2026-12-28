@@ -68,6 +68,8 @@ BASE_OF = {
     "second_block_adds_two": "two_blocks_one_place",
     "second_block_subtracts": "two_blocks_one_place",
     "block_without_code_takes_other_value": "block_without_code",
+    "frame_without_probe": "probed_frame",
+    "frame_probed_once": "probed_frame",
     "sum_low_called_whole": "sum_low",
 }
 U32 = ["int u 32", "bool"]
@@ -205,6 +207,169 @@ def shared_places():
         ("wrong_trap_site", 19, "be00000000", "be01000000"),
         ("dropped_trap_call", 24, stub(BOUNDS, 0, 14)[10:15].hex(), "0f1f440000"),
     ]))
+    return out
+
+
+SPLIT = ["int u 8", "int u size", "bool", "ptr const t2", "ptr const t0", "slice t0", "ref t5", "tuple t1 t1",
+         "ptr const t1", "tuple t1 t1 t1"]
+
+
+def split_values():
+    def case(name, text, code, faults):
+        body = hx("55 4889e5" + code + "c9 c3")
+        return (name, make_ir(f"fn @0 {name}" + text, SPLIT), body,
+                lambda: make_map(name, len(body), 4, [(0, 4)], [], epilogue=len(body) - 2), faults)
+
+    return [
+        case("load_bool", "(t3) -> t2 {\nb0(%0: t3):\n  %1 = load t2 %0\n  ret %1\n}",
+             "0fb637 85f6 400f95c6 400fb6f6 4889f0", [
+                 ("bool_compare_left_out", 7, "85f6400f95c6400fb6f6", "90" * 10),
+                 ("bool_condition_inverted", 9, "400f95c6", "400f94c6"),
+                 ("bool_of_two_bytes", 4, "0fb637", "0fb737"),
+             ]),
+        case("slice_len", "(t6) -> t1 {\nb0(%0: t6):\n  %1 = slice.len t1 %0\n  ret %1\n}", "4889f0", [
+            ("length_is_the_pointer", 4, "4889f0", "4889f8"),
+            ("length_from_a_free_register", 4, "4889f0", "4889d0"),
+        ]),
+        case("slice_of", "(t1, t4) -> t6 {\nb0(%0: t1, %1: t4):\n  %2 = slice.make t6 %1 %0\n  ret %2\n}",
+             "4889f0 4889fa", [
+                 ("result_words_swapped", 4, "4889f04889fa", "4889f84889f2"),
+                 ("result_length_lost", 7, "4889fa", "0f1f00"),
+                 ("result_length_from_a_free_register", 7, "4889fa", "4889ca"),
+             ]),
+        case("second_len", "(t6, t6) -> t1 {\nb0(%0: t6, %1: t6):\n  %2 = slice.len t1 %1\n  ret %2\n}", "4889c8", [
+            ("argument_of_the_first_slice", 4, "4889c8", "4889f0"),
+            ("argument_pointer_for_length", 4, "4889c8", "4889d0"),
+        ]),
+        case("pair_second", "(t1, t1) -> t1 {\nb0(%0: t1, %1: t1):\n  %2 = make t7 %0 %1\n  %3 = get t1 %2 1\n  ret %3\n}",
+             "4889f0", [
+                 ("field_zero_for_field_one", 4, "4889f0", "4889f8"),
+             ]),
+        case("triple", "(t1, t1, t1) -> t9 {\nb0(%0: t1, %1: t1, %2: t1):\n  %3 = make t9 %0 %1 %2\n  ret %3\n}",
+             "488937 48895708 48894f10 4889f8", [
+                 ("stored_fields_swapped", 4, "48893748895708", "48891748897708"),
+                 ("stored_field_left_out", 11, "48894f10", "90909090"),
+                 ("stored_field_too_far", 11, "48894f10", "48894f18"),
+                 ("stored_field_too_narrow", 11, "48894f10", "90894f10"),
+                 ("stored_field_from_a_free_register", 11, "48894f10", "4c894710"),
+                 ("result_pointer_not_returned", 15, "4889f8", "4889f0"),
+                 ("result_pointer_cut_to_32_bits", 15, "4889f8", "89f890"),
+             ]),
+    ]
+
+
+FIELDS = SPLIT + ["int u 32", "adt d0", "adt d1", "ptr const t7", "ptr mut t7", "adt d2", "ptr mut t10", "int u 16", "ptr mut t1"]
+DECLS = "decl d0 struct main.Pair\ndecl d1 enum main.Choice\ndecl d2 struct main.Tagged\n"
+SHAPES = "shape t11 struct t10 t10\nshape t12 enum | | t10\nshape t15 struct t10 t12\n"
+
+
+def split_fields():
+    def case(name, text, code, faults, blocks=(), locs=()):
+        body = hx("55 4889e5" + code + "c9 c3")
+        return (name, make_ir(f"{SHAPES}fn @0 {name}" + text, FIELDS).replace("type t0 ", f"{DECLS}type t0 ", 1), body,
+                lambda: make_map(name, len(body), 4, [(0, 4), *blocks], locs, epilogue=len(body) - 2), faults)
+
+    return [
+        case("field_high", "(t11) -> t10 {\nb0(%0: t11):\n  %1 = get t10 %0 1\n  ret %1\n}", "4889f8 48c1e820", [
+            ("field_shift_left_out", 7, "48c1e820", "0f1f4000"),
+            ("field_shift_by_two_bytes", 7, "48c1e820", "48c1e810"),
+            ("field_of_a_free_register", 4, "4889f8", "4889f0"),
+        ]),
+        case("pack_pair", "(t10, t10) -> t11 {\nb0(%0: t10, %1: t10):\n  %2 = make t11 %0 %1\n  ret %2\n}",
+             "89f8 48c1e620 4809f0", [
+                 ("packed_field_left_out", 10, "4809f0", "0f1f00"),
+                 ("packed_field_shift_by_two_bytes", 6, "48c1e620", "48c1e610"),
+                 ("packed_fields_masked", 10, "4809f0", "4821f0"),
+                 ("packed_fields_swapped", 4, "89f848c1e6204809f0", "89f048c1e7204809f8"),
+             ]),
+        case("enum_tag", "(t12) -> t10 {\nb0(%0: t12):\n  %1 = enum.tag t10 %0\n  ret %1\n}", "89f8 0f1f440000", [
+            ("payload_for_the_tag", 4, "89f80f1f440000", "4889f848c1e820"),
+            ("tag_cut_to_a_byte", 4, "89f80f1f440000", "400fb6c70f1f00"),
+            ("tag_from_a_free_register", 4, "89f8", "89f0"),
+        ]),
+        case("enum_make", "(t10) -> t12 {\nb0(%0: t10):\n  %1 = enum.make t12 1 %0\n  ret %1\n}",
+             "4889f8 48c1e020 4883c801", [
+                 ("tag_of_another_variant", 11, "4883c801", "4883c802"),
+                 ("tag_left_out", 11, "4883c801", "0f1f4000"),
+                 ("payload_shift_by_two_bytes", 7, "48c1e020", "48c1e010"),
+                 ("payload_from_a_free_register", 4, "4889f8", "4889f0"),
+             ]),
+        case("enum_match", "(t12) -> t10 {\nb0(%0: t12):\n  %1 = enum.tag t10 %0\n  switch %1 1:b1() _:b2()\nb1():\n"
+             "  %2 = enum.get t10 %0 1 0\n  ret %2\nb2():\n  ret 0\n}",
+             "83ff01 7509 4889f8 48c1e820 eb02 31c0", [
+                 ("match_arms_swapped", 7, "7509", "7409"),
+                 ("match_on_another_tag", 4, "83ff01", "83ff00"),
+                 ("match_payload_is_the_tag", 12, "48c1e820", "0f1f4000"),
+             ], [(1, 9), (2, 18)], [(0, 7, 4, 20)]),
+        case("nested_enum", "(t15) -> t12 {\nb0(%0: t15):\n  %1 = get t12 %0 1\n  ret %1\n}",
+             "4889f8 48c1e820 48c1e620 4809f0", [
+                 ("second_word_left_out", 15, "4809f0", "0f1f00"),
+                 ("second_word_shift_by_two_bytes", 11, "48c1e620", "48c1e610"),
+                 ("first_word_not_shifted", 7, "48c1e820", "0f1f4000"),
+             ]),
+        case("copy_whole", "(t13, t14) {\nb0(%0: t13, %1: t14):\n  %2 = load t7 %0\n  store () %1 %2\n  ret\n}",
+             "f30f6f0790 f30f7f0690", [
+                 ("copy_loads_half", 4, "f30f6f0790", "f30f7e0790"),
+                 ("copy_stores_half", 9, "f30f7f0690", "660fd60690"),
+                 ("copy_from_the_next_word", 4, "f30f6f0790", "f30f6f4708"),
+                 ("copy_to_the_next_word", 9, "f30f7f0690", "f30f7f4608"),
+                 ("copy_to_its_source", 9, "f30f7f0690", "f30f7f0790"),
+                 ("copy_left_out", 9, "f30f7f0690", "9090909090"),
+             ]),
+    ]
+
+
+def thread_and_stack():
+    out = []
+    types = ["int u 64", "int u size", "ptr mut t0", "ref mut t0"]
+    block = ["  %1 = intrinsic.thread_block t1", "  %2 = cast t2 %1", "  %3 = cast t3 %2"]
+    load = "64488b042500000000"
+    base_faults = [
+        ("word_after_the_first", 4, load, "64488b042508000000"),
+        ("absolute_address", 4, load, "90488b042500000000"),
+        ("other_segment", 4, load, "65488b042500000000"),
+        ("lower_half", 4, load, "64408b042500000000"),
+        ("into_other_register", 4, load, "64488b0c2500000000"),
+        ("block_load_dropped", 4, load, "660f1f840000000000"),
+    ]
+    ir = make_ir("\n".join(["fn @0 thread_word_set(t0) {", "b0(%0: t0):"] + block + ["  store () %3 %0", "  ret", "}"]), types)
+    out.append(("thread_word_set", ir, hx("55 4889e5" + load + "488938 c9 c3"), lambda: make_map(
+        "thread_word_set", 18, 4, [(0, 4)], [(0, 7, 4, 16), (1, 0, 13, 16)], epilogue=16), base_faults + [
+        ("store_dropped", 13, "488938", "0f1f00"),
+        ("other_value_stored", 13, "488938", "488930"),
+        ("store_to_other_address", 13, "488938", "48893b"),
+        ("store_to_load", 13, "488938", "488b38"),
+    ]))
+    ir = make_ir("\n".join(["fn @0 thread_word_get(t0) -> t0 {", "b0(%0: t0):"] + block + ["  %4 = load t0 %3", "  ret %4", "}"]), types)
+    out.append(("thread_word_get", ir, hx("55 4889e5" + load + "488b00 c9 c3"), lambda: make_map(
+        "thread_word_get", 18, 4, [(0, 4)], [(0, 7, 4, 13), (1, 0, 13, 16), (4, 0, 16, 18)], epilogue=16), base_faults + [
+        ("address_returned", 13, "488b00", "0f1f00"),
+        ("lower_half_returned", 13, "488b00", "408b00"),
+        ("argument_returned", 13, "488b00", "4889f8"),
+    ]))
+
+    ir = make_ir("fn @0 probed_frame(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = add.wrap t0 %0 %1\n  ret %2\n}", S64)
+    page, touch, rest = "4881ec00100000", "48830c2400", "4881ec80000000"
+    body = "4801f7 4889f8 c9 c3"
+
+    def frame_map(at):
+        return lambda: make_map("probed_frame", at + 8, at, [(0, at)], [(0, 7, 4, at + 3), (1, 6, 4, at + 3), (2, 7, at + 3, at + 8)],
+                                locals_sz=8320, epilogue=at + 6,
+                                extra=[f"probe fixed unroll pages 2 rest 128 pc [0x4, 0x{at:x})"])
+
+    out.append(("probed_frame", ir, hx("55 4889e5" + 2 * (page + touch) + rest + body), frame_map(35), [
+        ("first_probe_dropped", 11, touch, "0f1f440000"),
+        ("second_probe_dropped", 23, touch, "0f1f440000"),
+        ("step_of_two_pages", 4, page, "4881ec00200000"),
+        ("step_up", 4, page, "4881c400100000"),
+        ("probe_before_step", 4, page + touch, touch + page),
+        ("probe_changes_memory", 11, touch, "48830c2401"),
+        ("probe_of_other_address", 23, touch, "4883080090"),
+        ("push_dropped", 0, "55", "90"),
+        ("add_to_sub", 35, "4801f7", "4829f7"),
+    ]))
+    out.append(("frame_without_probe", ir, hx("55 4889e5 4881ec80200000" + body), frame_map(11), None))
+    out.append(("frame_probed_once", ir, hx("55 4889e5" + page + touch + "4881ec80100000" + body), frame_map(23), None))
     return out
 
 
@@ -425,7 +590,7 @@ def cases():
         ("callee_saved_r12_not_restored", 59, "4c8b65f0", "0f1f4000"),
     ]))
 
-    out += carried_facts() + shared_places()
+    out += carried_facts() + shared_places() + split_values() + split_fields() + thread_and_stack()
 
     head = ("55 4889e5 4881ec90000000 48899d78ffffff 4889fb 4531c9 4531c0 eb07 4d01c8 4983c101 4939d9 72f4 4c89c0 ")
     sum_ir = next(c[1] for c in out if c[0] == "sum_to_u64")
@@ -441,6 +606,16 @@ def cases():
     out.append(("restore_from_released_frame", sum_ir,
                 hx(head + "c9 4881ec98000000 488b5c2408 4881c498000000 c3"), large_frame(65), None))
 
+    return out
+
+
+def larger_frame(map_text):
+    def grow(m):
+        total, local, below = (int(x) for x in m.groups())
+        return f"frame {total + 16} locals {local + 16} below {below}"
+    out, n = re.subn(r"^frame (\d+) locals (\d+) below (\d+)$", grow, map_text, flags=re.M)
+    if n != 1:
+        sys.exit(f"planted: {n} frame lines in a map")
     return out
 
 
@@ -593,6 +768,14 @@ def main():
                 rc, out = run_checker(exe, ir_path, code, map_of() + line + "\n", True)
                 if (rc == 0) != good:
                     broken.append(f"{name}: a relocation of a linked image changes the verdict: {out}")
+            total += 1
+            rc, out = run_checker(exe, ir_path, code, larger_frame(map_of()))
+            if rc == 0:
+                accepted.append(f"{name} map_frame_larger")
+            else:
+                refused += 1
+                vacuous += not good
+            print(f"PLANTED {name} map_frame_larger {'ACCEPTED' if rc == 0 else 'REFUSED'} {out}")
             for fault, at, old, new in faults:
                 old_b, new_b = hx(old), hx(new)
                 if code[at:at + len(old_b)] != old_b or len(new_b) > len(old_b):

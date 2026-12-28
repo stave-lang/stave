@@ -54,9 +54,9 @@ def hintOf (blocks : List A64Leaf.BlockHint) (epilogues : List Nat) (locs : List
     locs := locs }
 
 def layoutOf (c : Code) (h : FnHint) : Layout where
-  codeSpan := ⟨c.base, c.size⟩
-  frameSpan := ⟨0x3fe0#64, 32⟩
-  guardSpan := ⟨0x3000#64, 256⟩
+  codeSpan := ⟨c.base, c.size, []⟩
+  frameSpan := ⟨0x3fe0#64, 32, []⟩
+  guardSpan := ⟨0x3000#64, 256, []⟩
   entrySp := 0x3ff8#64
   frame := frameOfHint h
 
@@ -77,6 +77,7 @@ theorem mem_rel {c : Code} {h : FnHint} {x y : BitVec 64}
   text := fun _ h => nomatch h
   frame := fun i hi => Option.isSome_iff_exists.mp (hf i hi)
   agree := fun _ h => nomatch h
+  thread := rfl
 
 namespace Spin
 
@@ -111,6 +112,7 @@ theorem entry : EntryRelX64 module 0 (layoutOf (code 0xfa) hint) (code 0xfa) [] 
   pc := rfl
   sp := rfl
   retOut := by decide +kernel
+  fs := rfl
 
 theorem ir_forever (W : Ir.World) : IrForeverInit W module (initLeafIrState module 0 [] Ir.Mem.empty) := by
   let P : Ir.State → Prop := fun s => ∃ env : Ir.Env, ∃ m : Ir.Mem,
@@ -177,6 +179,7 @@ theorem entry : EntryRelX64 module 0 (layoutOf (code 1) hint) (code 1) [.int 184
   pc := rfl
   sp := rfl
   retOut := by decide +kernel
+  fs := rfl
 
 def isTrap : Option Ir.End → Bool
   | some (.trap .overflow (some 7) _) => true

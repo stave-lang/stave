@@ -10,10 +10,10 @@ theorem resolveCuts_head {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : Trap
     (hbody : M.body? f = some blocks) :
     ∃ (hd : Ir.Head) (b0 : Ir.Block),
       M.head? f = some hd ∧ blocks[0]? = some b0 ∧ hd.variadic = false ∧ hd.altstack = false ∧ hd.hasBody = true ∧
-      b0.params.map Prod.snd = hd.params ∧ Ir.slotLays M.tab.types b0 = [] ∧ hd.params.length ≤ 8 ∧
+      b0.params.map Prod.snd = hd.params ∧ Ir.slotLays M.tab.types b0 = [] ∧ hd.params.length ≤ 9 + hint.frameMode.holes.length ∧
       (∀ t ∈ hd.params, isScalarTy M.tab.types t = true) ∧
       (∀ t, hd.ret = some t → isScalarTy M.tab.types t = true) ∧
-      (hint.frameless = false → hint.frame.locals % 16 = 0 ∧ hint.frame.locals ≤ 4096) := by
+      (hint.frameless = false → hint.frame.locals % 16 = 0 ∧ hint.frame.locals ≤ 2 ^ 30) := by
   unfold resolveCuts at hres
   dsimp (config := { zeta := true, zetaHave := true }) only at hres
   cases hhd : M.head? f with
@@ -32,7 +32,8 @@ theorem resolveCuts_head {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : Trap
     by_cases h4 : (!hd.hasBody) = true
     · rw [ite_eq_left h4] at hres; cases hres
     rw [ite_eq_right h4] at hres
-    by_cases h5 : hd.params.length > 8
+    have hlim := argLimit_le hint
+    by_cases h5 : hd.params.length > argLimit hint
     · rw [ite_eq_left h5] at hres; cases hres
     rw [ite_eq_right h5] at hres
     by_cases h6 : (!hd.params.all (isScalarTy M.tab.types)) = true
@@ -119,7 +120,7 @@ theorem resolveCuts_head {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : Trap
           by_cases hl : (hint.frame.locals % 16 != 0) = true
           · rw [ite_eq_left hl] at hres; cases hres
           rw [ite_eq_right hl] at hres
-          by_cases hm : hint.frame.locals > 4096
+          by_cases hm : hint.frame.locals > 2 ^ 30
           · rw [ite_eq_left hm] at hres; cases hres
           exact ⟨by simpa using hl, by omega⟩
 
@@ -153,22 +154,22 @@ def noMem : Ir.Mem where
   thread := 0#64
 
 def quietLayout (c : Code) (sp : BitVec 64) (fm : FrameMode) : Layout where
-  codeSpan := ⟨c.base, c.size⟩
-  frameSpan := ⟨sp - BitVec.ofNat 64 fm.totalSize, fm.totalSize⟩
-  guardSpan := ⟨0#64, 0⟩
+  codeSpan := ⟨c.base, c.size, []⟩
+  frameSpan := ⟨sp - BitVec.ofNat 64 fm.totalSize, fm.totalSize, fm.holes⟩
+  guardSpan := ⟨0#64, 0, []⟩
   entrySp := sp
   frameMode := fm
 
-theorem checkLeaf_entry_exists
+theorem checkClosed_entry_exists
     {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv} {f : Ir.FnId}
-    (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
+    (hCheck : checkClosed cfg M c hint tenv f = .ok ())
     (hbase : c.base.toNat % 4 = 0) (hfits : c.base.toNat + c.size ≤ 2 ^ 64)
-    {lr sp : BitVec 64} (hlr : c.inBounds lr 1 = false) (hsp : sp.toNat % 16 = 0)
+    (hclean : hint.frame.holes = []) {lr sp : BitVec 64} (hlr : c.inBounds lr 1 = false) (hsp : sp.toNat % 16 = 0)
     (hroom : hint.frameMode.totalSize ≤ sp.toNat)
     (hapart : sp.toNat ≤ c.base.toNat ∨ c.base.toNat + c.size + hint.frameMode.totalSize ≤ sp.toNat) :
     ∃ args : List Ir.Val, EntryRel M f (quietLayout c sp hint.frameMode) c args noMem (quiet c lr sp) := by
   obtain ⟨blocks, fm, cuts, hbody, hres⟩ : ∃ blocks fm cuts, M.body? f = some blocks ∧ resolveCuts M c hint tenv f = .ok (fm, cuts) := by
-    unfold checkLeaf at hCheck
+    unfold checkClosed checkClosedAt at hCheck
     dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hCheck
     cases hres : resolveCuts M c hint tenv f with
     | error e => rw [hres] at hCheck; cases hCheck
@@ -182,7 +183,12 @@ theorem checkLeaf_entry_exists
     unfold Ir.Module.block?
     rw [hbody]
     exact h2
-  have hreg : ∀ k : Nat, k < 8 → readReg (quiet c lr sp) (BitVec.ofNat 5 k) = 0#64 := by
+  have hnone : hint.frameMode.holes = [] := by
+    unfold FnHint.frameMode
+    split
+    · rfl
+    · exact hclean
+  have hreg : ∀ k : Nat, k < 9 → readReg (quiet c lr sp) (BitVec.ofNat 5 k) = 0#64 := by
     intro k hk
     have hn : (BitVec.ofNat 5 k).toNat = k := by rw [BitVec.toNat_ofNat]; omega
     unfold readReg A64.State.readGpr
@@ -194,13 +200,13 @@ theorem checkLeaf_entry_exists
     have := sp.isLt
     rw [BitVec.toNat_sub, BitVec.toNat_ofNat]
     omega
-  have hz : ∀ s : Span, s.disjoint ⟨0#64, 0⟩ = true := by
+  have hz : ∀ s : Span, s.disjoint ⟨0#64, 0, []⟩ = true := by
     intro s
     unfold Span.disjoint
     simp
   have hfm : hint.frameMode.totalSize % 16 = 0 ∧ match hint.frameMode with
       | .frameless => hint.frameMode.totalSize = 0
-      | .leafFrame l => l % 16 = 0 ∧ l ≤ 4096 ∧ hint.frameMode.totalSize = 16 + l := by
+      | .leafFrame l hls => l % 16 = 0 ∧ l ≤ 2 ^ 30 ∧ hint.frameMode.totalSize = 16 + l := by
     unfold FnHint.frameMode
     cases hfl : hint.frameless with
     | true => exact ⟨rfl, rfl⟩
@@ -228,14 +234,19 @@ theorem checkLeaf_entry_exists
       dsimp only
       cases hmode : hint.frameMode with
       | frameless => rfl
-      | leafFrame l =>
+      | leafFrame l hls =>
         rw [hmode] at hm hsz hroom
         obtain ⟨g1, g2, g3⟩ := hm
         dsimp only
         rw [hsz, g3]
         rw [g3] at hroom
-        exact ⟨g1, g2, rfl, by omega, by omega⟩
-  · intro r hr
+        refine ⟨g1, g2, rfl, by omega, by omega, rfl, fun h hh => ?_⟩
+        have hn : hls = [] := by
+          rw [← hnone, hmode]
+          rfl
+        rw [hn] at hh
+        cases hh
+  · refine ⟨rfl, fun r hr => ?_⟩
     cases hr
   · intro i hi
     show some ((c.readU8 _).getD 0#8) = _
@@ -248,14 +259,69 @@ theorem checkLeaf_entry_exists
     rfl
   · intro r hr
     cases hr
-  · exact fun i _ => ⟨_, rfl⟩
+  · exact ⟨fun i _ => ⟨_, rfl⟩, rfl⟩
   · intro r hr
     cases hr
   · intro k t v ht hv
     rw [List.getElem?_map, ht] at hv
     cases hv
     have hk : k < hd.params.length := (List.getElem?_eq_some_iff.mp ht).1
-    rw [hreg k (by omega)]
+    rw [hnone] at h8
+    rw [show (quietLayout c sp hint.frameMode).argWord (quiet c lr sp) hd.params.length k = readReg (quiet c lr sp) (BitVec.ofNat 5 k) from
+      argWord_plain hnone _ _ _, hreg k (by simp only [List.length_nil] at h8; omega)]
     exact zeroVal_rep (h9 t (List.mem_of_getElem? ht))
+
+theorem checkLeaf_entry_exists
+    {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv} {f : Ir.FnId}
+    (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
+    (hbase : c.base.toNat % 4 = 0) (hfits : c.base.toNat + c.size ≤ 2 ^ 64)
+    {lr sp : BitVec 64} (hlr : c.inBounds lr 1 = false) (hsp : sp.toNat % 16 = 0)
+    (hroom : hint.frameMode.totalSize ≤ sp.toNat)
+    (hapart : sp.toNat ≤ c.base.toNat ∨ c.base.toNat + c.size + hint.frameMode.totalSize ≤ sp.toNat) :
+    ∃ args : List Ir.Val, EntryRel M f (quietLayout c sp hint.frameMode) c args noMem (quiet c lr sp) := by
+  obtain ⟨M', hM, hck⟩ := accepted_closed hCheck
+  obtain ⟨args, h⟩ := checkClosed_entry_exists hck hbase hfits (accepted_clean hCheck) hlr hsp hroom hapart
+  exact ⟨args, open_entry (close_same hM) h⟩
+
+theorem closed_deep {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv} {f : Ir.FnId}
+    (h : checkClosed cfg M c hint tenv f = .ok ()) (hd : 4096 < hint.frameMode.locals) :
+    ∃ e, Descend.follow c c.base (Descend.Asm.frame hint.frameMode.locals) = some e := by
+  unfold checkClosed checkClosedAt at h
+  dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+  cases hres : resolveCuts M c hint tenv f with
+  | error e => rw [hres] at h; cases h
+  | ok pair =>
+    obtain ⟨fm, cuts⟩ := pair
+    rw [hres] at h
+    dsimp only at h
+    cases hbody : M.body? f with
+    | none => rw [hbody] at h; cases h
+    | some blocks =>
+      rw [hbody] at h
+      dsimp only at h
+      have hfm := (resolveCuts_ok_spec hres hbody).1
+      subst hfm
+      split at h
+      · cases h
+      · split at h
+        · split at h
+          · cases h
+          · rename_i pc hpro
+            unfold checkPrologue at hpro
+            rw [ite_eq_left hd] at hpro
+            split at hpro
+            case isFalse => cases hpro
+            unfold checkDeep at hpro
+            split at hpro
+            · cases hpro
+            · rename_i e he
+              exact ⟨e, he⟩
+        · cases h
+
+theorem accepted_deep {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv} {f : Ir.FnId}
+    (h : checkLeaf cfg M c hint tenv f = .ok ()) (hd : 4096 < hint.frameMode.locals) :
+    ∃ e, Descend.follow c c.base (Descend.Asm.frame hint.frameMode.locals) = some e := by
+  obtain ⟨_, _, hck⟩ := accepted_closed h
+  exact closed_deep hck hd
 
 end A64Leaf

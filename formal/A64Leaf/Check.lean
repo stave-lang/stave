@@ -1,5 +1,6 @@
 import A64Leaf.Map
 import A64Leaf.Sym
+import A64Leaf.Descend
 import Leaf.Arith
 import Leaf.ArithRefute
 
@@ -97,7 +98,7 @@ def isConstSpDelta (spExpr : SymExpr) (spVarId : Nat) : Option Int :=
 def frameAddrRel (fm : FrameMode) (spVarId fpVarId : Nat) (addr : SymExpr) : Option Int :=
   match fm with
   | .frameless => none
-  | .leafFrame _ =>
+  | .leafFrame _ _ =>
     match simpConst addr with
     | .var id =>
       if id == spVarId then some 0
@@ -116,26 +117,29 @@ def frameAddrRel (fm : FrameMode) (spVarId fpVarId : Nat) (addr : SymExpr) : Opt
 def spDeltaWithFp (fm : FrameMode) (spVarId fpVarId : Nat) (spExpr : SymExpr) : Option Int :=
   match fm with
   | .frameless => isConstSpDelta spExpr spVarId
-  | .leafFrame _ => frameAddrRel fm spVarId fpVarId spExpr
+  | .leafFrame _ _ => frameAddrRel fm spVarId fpVarId spExpr
 
 def classifyAddr (fm : FrameMode) (spVarId : Nat) (fpVarId : Nat)
     (addr : SymExpr) (nbytes : Nat) : Option SymSpace :=
   match fm with
   | .frameless => some .irMem
-  | .leafFrame locals =>
+  | .leafFrame locals hls =>
     match frameAddrRel fm spVarId fpVarId addr with
     | none => some .irMem
     | some rel =>
       let lo : Int := -(16 + locals : Nat)
       let hi : Int := -16
-      if decide (lo ≤ rel) && decide (rel + (nbytes : Int) ≤ hi) then some .frame
+      if decide (lo ≤ rel) && decide (rel + (nbytes : Int) ≤ hi) then
+        if hls.apart 0 (rel - lo).toNat nbytes then some .frame
+        else if hls.within 0 (rel - lo).toNat nbytes then some .irMem
+        else none
       else none
 
 def touchesSavedFpLr (fm : FrameMode) (spVarId fpVarId : Nat)
     (addr : SymExpr) (nbytes : Nat) : Bool :=
   match fm with
   | .frameless => false
-  | .leafFrame _ =>
+  | .leafFrame _ _ =>
     match frameAddrRel fm spVarId fpVarId addr with
     | none => false
     | some rel =>
@@ -200,7 +204,7 @@ def wbHasAlias (rt : A64.Reg) (wb : Option (A64.Reg × SymExpr)) : Bool :=
   | some (base, _) => base != A64.Reg.sp && rt == base
   | none => false
 
-def lookupFrameLoad (fm : FrameMode) (spVarId fpVarId : Nat)
+def wholeLoad (fm : FrameMode) (spVarId fpVarId : Nat)
     (writes : List SymWrite) (addr : SymExpr) (mw : A64.MemWidth)
     (signed : Bool) (wd : A64.Width) : Option SymExpr :=
   match frameAddrRel fm spVarId fpVarId addr with
@@ -223,10 +227,74 @@ def lookupFrameLoad (fm : FrameMode) (spVarId fpVarId : Nat)
             else none
     go writes
 
+def partE (d : Nat) (mw : A64.MemWidth) (v : SymExpr) : SymExpr :=
+  simpConst (.un (.zext (8 * mw.bytes)) .x (if d = 0 then v else .bin .lsr .x v (.const (BitVec.ofNat 64 (8 * d)))))
+
+def bothE (k : Nat) : Option SymExpr → Option SymExpr → Option SymExpr
+  | some a, some b => some (simpConst (.bin .or .x a (.bin .lsl .x b (.const (BitVec.ofNat 64 k)))))
+  | _, _ => none
+
+structure OneWrite where
+  start : Int
+  size : Nat
+  val : SymExpr
+
+def OneWrite.covers (w : OneWrite) (mw : A64.MemWidth) (ra : Int) : Bool :=
+  decide (w.start ≤ ra) && decide (ra + (mw.bytes : Int) ≤ w.start + (w.size : Int))
+
+def OneWrite.apart (w : OneWrite) (mw : A64.MemWidth) (ra : Int) : Bool :=
+  decide (ra + (mw.bytes : Int) ≤ w.start) || decide (w.start + (w.size : Int) ≤ ra)
+
+def loadB (w : OneWrite) (rest : A64.MemWidth → Int → Option SymExpr) (ra : Int) : Option SymExpr :=
+  if w.covers .b ra then some (partE (ra - w.start).toNat .b w.val)
+  else if w.apart .b ra then rest .b ra
+  else none
+
+def loadH (w : OneWrite) (rest : A64.MemWidth → Int → Option SymExpr) (ra : Int) : Option SymExpr :=
+  if w.covers .h ra then some (partE (ra - w.start).toNat .h w.val)
+  else if w.apart .h ra then rest .h ra
+  else bothE 8 (loadB w rest ra) (loadB w rest (ra + 1))
+
+def loadW (w : OneWrite) (rest : A64.MemWidth → Int → Option SymExpr) (ra : Int) : Option SymExpr :=
+  if w.covers .w ra then some (partE (ra - w.start).toNat .w w.val)
+  else if w.apart .w ra then rest .w ra
+  else bothE 16 (loadH w rest ra) (loadH w rest (ra + 2))
+
+def loadX (w : OneWrite) (rest : A64.MemWidth → Int → Option SymExpr) (ra : Int) : Option SymExpr :=
+  if w.covers .x ra then some (partE (ra - w.start).toNat .x w.val)
+  else if w.apart .x ra then rest .x ra
+  else bothE 32 (loadW w rest ra) (loadW w rest (ra + 4))
+
+def loadParts (fm : FrameMode) (spVarId fpVarId : Nat) : List SymWrite → A64.MemWidth → Int → Option SymExpr
+  | [], _, _ => none
+  | w :: ws, mw, ra =>
+    if w.space != .frame then loadParts fm spVarId fpVarId ws mw ra
+    else
+      match frameAddrRel fm spVarId fpVarId w.addr with
+      | none => none
+      | some rw =>
+        match mw with
+        | .b => loadB ⟨rw, w.mw.bytes, w.val⟩ (loadParts fm spVarId fpVarId ws) ra
+        | .h => loadH ⟨rw, w.mw.bytes, w.val⟩ (loadParts fm spVarId fpVarId ws) ra
+        | .w => loadW ⟨rw, w.mw.bytes, w.val⟩ (loadParts fm spVarId fpVarId ws) ra
+        | .x => loadX ⟨rw, w.mw.bytes, w.val⟩ (loadParts fm spVarId fpVarId ws) ra
+
+def lookupFrameLoad (fm : FrameMode) (spVarId fpVarId : Nat)
+    (writes : List SymWrite) (addr : SymExpr) (mw : A64.MemWidth)
+    (signed : Bool) (wd : A64.Width) : Option SymExpr :=
+  match wholeLoad fm spVarId fpVarId writes addr mw signed wd with
+  | some e => some e
+  | none =>
+    match frameAddrRel fm spVarId fpVarId addr with
+    | none => none
+    | some ra =>
+      (loadParts fm spVarId fpVarId writes mw ra).map fun e =>
+        simpConst (.un (if signed then .sext (mw.bytes * 8) else .zext (mw.bytes * 8)) wd e)
+
 def atOrAboveSp (fm : FrameMode) (spVarId fpVarId : Nat) (sp addr : SymExpr) : Bool :=
   match fm with
   | .frameless => false
-  | .leafFrame locals =>
+  | .leafFrame locals _ =>
     match frameAddrRel fm spVarId fpVarId sp, frameAddrRel fm spVarId fpVarId addr with
     | some d, some rel => decide (-((16 + locals : Nat) : Int) ≤ d) && decide (d ≤ rel)
     | _, _ => false
@@ -277,6 +345,7 @@ def symStepA64 (fm : FrameMode) (spVarId fpVarId : Nat) (initRegs : Fin 31 → S
   else
     match instr with
     | .hint .nop => .ok (.next ss.advance)
+    | .mrs rt .tpidr_el0 => .ok (.next (ss.writeGpr rt .x (.var threadVar)).advance)
     | .movWide op wd rd imm16 hw =>
       let sh := hw.toNat * 16
       let shifted := imm16.setWidth 64 <<< sh
@@ -415,7 +484,7 @@ def symStepA64 (fm : FrameMode) (spVarId fpVarId : Nat) (initRegs : Fin 31 → S
       | none => .error (.decodeFailed ss.pc word)
       | some res => .ok (.next (ss.writeGpr rd wd (simpConst res)).advance)
     | .condSel op wd rd rn rm cond =>
-      let c := normCond (simpNot (simpNot (mkCondExpr cond ss.flags)))
+      let c := normCond (simpNot (simpNot (condExpr cond ss.flags)))
       let a := ss.readGpr rn wd
       let b := ss.readGpr rm wd
       let els := match op with
@@ -426,47 +495,23 @@ def symStepA64 (fm : FrameMode) (spVarId fpVarId : Nat) (initRegs : Fin 31 → S
       let res := .ite c a els
       .ok (.next (ss.writeGpr rd wd res).advance)
     | .condCmpReg isSub wd rn rm nzcv cond =>
-      let c := normCond (mkCondExpr cond ss.flags)
+      let c := normCond (simpNot (simpNot (condExpr cond ss.flags)))
       let a := ss.readGpr rn wd
       let b := ss.readGpr rm wd
       let tf := if isSub then mkSubFlags wd a b else mkAddFlags wd a b
-      let ff : SymFlags := {
-        n := if nzcv.getLsbD 3 then SymCond.tt else SymCond.ff
-        z := if nzcv.getLsbD 2 then SymCond.tt else SymCond.ff
-        c := if nzcv.getLsbD 1 then SymCond.tt else SymCond.ff
-        v := if nzcv.getLsbD 0 then SymCond.tt else SymCond.ff
-      }
-      let fl : SymFlags := {
-        n := simpOr (simpAnd c tf.n) (simpAnd (simpNot c) ff.n)
-        z := simpOr (simpAnd c tf.z) (simpAnd (simpNot c) ff.z)
-        c := simpOr (simpAnd c tf.c) (simpAnd (simpNot c) ff.c)
-        v := simpOr (simpAnd c tf.v) (simpAnd (simpNot c) ff.v)
-      }
-      .ok (.next { ss with flags := fl }.advance)
+      .ok (.next { ss with flags := ccmpFlags c tf (A64.Nzcv.ofBitVec nzcv) }.advance)
     | .condCmpImm isSub wd rn imm5 nzcv cond =>
-      let c := normCond (mkCondExpr cond ss.flags)
+      let c := normCond (simpNot (simpNot (condExpr cond ss.flags)))
       let a := ss.readGpr rn wd
       let b := SymExpr.const (imm5.setWidth 64)
       let tf := if isSub then mkSubFlags wd a b else mkAddFlags wd a b
-      let ff : SymFlags := {
-        n := if nzcv.getLsbD 3 then SymCond.tt else SymCond.ff
-        z := if nzcv.getLsbD 2 then SymCond.tt else SymCond.ff
-        c := if nzcv.getLsbD 1 then SymCond.tt else SymCond.ff
-        v := if nzcv.getLsbD 0 then SymCond.tt else SymCond.ff
-      }
-      let fl : SymFlags := {
-        n := simpOr (simpAnd c tf.n) (simpAnd (simpNot c) ff.n)
-        z := simpOr (simpAnd c tf.z) (simpAnd (simpNot c) ff.z)
-        c := simpOr (simpAnd c tf.c) (simpAnd (simpNot c) ff.c)
-        v := simpOr (simpAnd c tf.v) (simpAnd (simpNot c) ff.v)
-      }
-      .ok (.next { ss with flags := fl }.advance)
+      .ok (.next { ss with flags := ccmpFlags c tf (A64.Nzcv.ofBitVec nzcv) }.advance)
     | .b imm26 =>
       let target := ss.pc + (imm26.signExtend 64 <<< 2)
       .ok (.jump target { ss with pc := target, steps := ss.steps + 1 })
     | .bCond cond imm19 =>
       let target := ss.pc + (imm19.signExtend 64 <<< 2)
-      let c := normCond (mkCondExpr cond ss.flags)
+      let c := foldCond (normCond (condExpr cond ss.flags))
       .ok (.branch c target (ss.pc + 4#64) { ss with steps := ss.steps + 1 })
     | .cbz wd rt imm19 =>
       let target := ss.pc + (imm19.signExtend 64 <<< 2)
@@ -546,7 +591,7 @@ def symStepA64 (fm : FrameMode) (spVarId fpVarId : Nat) (initRegs : Fin 31 → S
       if rt1 == rt2 then .error (.unmodeledA64 ss.pc)
       else
         match fm, wd, rt1, rt2, addr with
-        | .leafFrame _, .x, 29#5, 30#5, .postIdx 31#5 imm7 =>
+        | .leafFrame _ _, .x, 29#5, 30#5, .postIdx 31#5 imm7 =>
           if imm7.signExtend 64 == 2#64 && spDeltaWithFp fm spVarId fpVarId ss.sp == some (-16) then
             let s1 := { ss with sp := .var spVarId }
             let s2 := s1.writeGpr 29#5 .x (initRegs ⟨29, by decide⟩)
@@ -615,6 +660,66 @@ def widthOfBits : Nat → A64.Width
   | 64 => .x
   | _ => .w
 
+def FnHint.frameMode (hint : FnHint) : FrameMode :=
+  if hint.frameless then .frameless else .leafFrame hint.frame.locals hint.frame.holes
+
+def argLimit (hint : FnHint) : Nat := (if hint.wide then 9 else 8) + hint.frameMode.holes.length
+
+theorem argLimit_le (hint : FnHint) : argLimit hint ≤ 9 + hint.frameMode.holes.length := by unfold argLimit; split <;> omega
+
+def savedReg (s : String) : Option (Fin 31) :=
+  ([("x19", 19), ("x20", 20), ("x21", 21), ("x22", 22), ("x23", 23), ("x24", 24), ("x25", 25),
+    ("x26", 26), ("x27", 27), ("x28", 28)] : List (String × Fin 31)).lookup s
+
+def savedSlots (fm : FrameMode) (hs : List SavedHint) : List (Fin 31 × Nat) :=
+  match fm with
+  | .frameless => []
+  | .leafFrame locals _ => hs.filterMap fun h =>
+    match savedReg h.reg, h.fpOff with
+    | some r, .negSucc n => if 7 ≤ n && n + 1 ≤ locals then some (r, n + 1) else none
+    | _, _ => none
+
+def entryId (saved : List (Fin 31 × Nat)) (i : Nat) : Nat :=
+  if (slotOf saved i).isSome then 10100 + i else 20000 + i
+
+def entryReg (saved : List (Fin 31 × Nat)) (i : Fin 31) : SymExpr := .var (entryId saved i.val)
+
+def slotExpr (spVarId off total : Nat) : SymExpr :=
+  .bin .add .x (.var spVarId) (.const (BitVec.ofNat 64 off - BitVec.ofNat 64 total))
+
+def slotAddr (fpVarId off : Nat) : SymExpr := symAddrOffset (.var fpVarId) (-(BitVec.ofNat 64 off))
+
+def savedWrites (fpVarId : Nat) (saved : List (Fin 31 × Nat)) : List SymWrite :=
+  saved.map fun p =>
+    { id := 0, space := .frame, addr := slotAddr fpVarId p.2, mw := .x, val := entryReg saved p.1 }
+
+def slotWrites (fm : FrameMode) (spVarId fpVarId : Nat) : Nat → List CutBinding → List SymWrite
+  | _, [] => []
+  | k, b :: bs =>
+    (match fm, b.place with
+      | .leafFrame locals _, .slotSp off sz =>
+        match mwOfSize sz with
+        | some mw =>
+          let addr := symAddrOffset (symAddrOffset (.var spVarId) (BitVec.ofInt 64 (-(16 + locals : Nat)))) (BitVec.ofNat 64 off)
+          if classifyAddr fm spVarId fpVarId addr mw.bytes == some .frame then
+            [{ id := 0, space := .frame, addr := addr, mw := mw, val := .var k }]
+          else []
+        | none => []
+      | _, _ => []) ++ slotWrites fm spVarId fpVarId (k + 1) bs
+
+def startWrites (fm : FrameMode) (spVarId fpVarId : Nat) (cs : CutSpec) : List SymWrite :=
+  savedWrites fpVarId cs.saved ++ slotWrites fm spVarId fpVarId 40000 cs.bindings
+
+def savedOk (fm : FrameMode) (spVarId fpVarId : Nat) (cs : CutSpec) : Bool :=
+  cs.saved.isEmpty ||
+  (cs.blk != 0 && cs.saved.all fun p =>
+    19 ≤ p.1.val && p.1.val < 29 && slotOf cs.saved p.1.val == some p.2 &&
+    classifyAddr fm spVarId fpVarId (slotAddr fpVarId p.2) 8 == some .frame)
+
+def strided : ProbeHint → Bool
+  | .reserve .. => true
+  | _ => false
+
 def resolveCuts (M : Ir.Module) (c : Code) (hint : FnHint) (tenv : TrapEnv) (f : Ir.FnId)
     : Except Refusal (FrameMode × List CutSpec) := do
   let h ← match M.head? f with
@@ -631,7 +736,7 @@ def resolveCuts (M : Ir.Module) (c : Code) (hint : FnHint) (tenv : TrapEnv) (f :
     .error (.unsupportedAbi "altstack")
   if !h.hasBody then
     .error (.missingBody f)
-  if h.params.length > 8 then
+  if h.params.length > argLimit hint then
     .error (.unsupportedAbi "more than 8 params")
   if !h.params.all (isScalarTy M.tab.types) then
     .error (.unsupportedAbi "non-scalar param")
@@ -651,7 +756,7 @@ def resolveCuts (M : Ir.Module) (c : Code) (hint : FnHint) (tenv : TrapEnv) (f :
     match hint.relocs with
     | r :: _ => .error (.hasReloc r.off r.kind)
     | [] => pure ()
-  if !hint.probes.isEmpty then
+  if hint.probes.any strided then
     .error .hasProbe
   if hint.altEntry.isSome then
     .error .hasAltEntry
@@ -661,10 +766,10 @@ def resolveCuts (M : Ir.Module) (c : Code) (hint : FnHint) (tenv : TrapEnv) (f :
       let locals := hint.frame.locals
       if locals % 16 != 0 then
         .error (.hasFrame "locals not 16-byte aligned")
-      else if locals > 4096 then
-        .error (.hasFrame "locals > 4096 requires probe")
+      else if locals > 2 ^ 30 then
+        .error (.hasFrame "locals > 2^30")
       else
-        .ok (FrameMode.leafFrame locals)
+        .ok (FrameMode.leafFrame locals hint.frame.holes)
   let entryPc := c.base + BitVec.ofNat 64 hint.entryOff
   if entryPc.toNat % 4 != 0 then
     .error (.unalignedPc entryPc)
@@ -674,7 +779,7 @@ def resolveCuts (M : Ir.Module) (c : Code) (hint : FnHint) (tenv : TrapEnv) (f :
     .error (.badBlockHint 0 "entry pc coincides with trap stub")
   let b0Binds : List CutBinding :=
     (b0.params.zipIdx).map fun ((vid, ty), k) =>
-      { vid := vid, ty := ty, place := .reg (BitVec.ofNat 5 k), mode := .canon }
+      { vid := vid, ty := ty, place := argPlace fm b0.params.length k, mode := .canon }
   let b0Cut : CutSpec := { blk := 0, pc := entryPc, spDelta := fm.bodySpDelta, bindings := b0Binds }
   let mut cuts : List CutSpec := [b0Cut]
   for bi in [1:blocks.size] do
@@ -714,19 +819,24 @@ def resolveCuts (M : Ir.Module) (c : Code) (hint : FnHint) (tenv : TrapEnv) (f :
           | .slotSp soff ssz =>
             match fm with
             | .frameless => .error (.badLocHint bi vid "slotSp in frameless fn")
-            | .leafFrame locals =>
+            | .leafFrame locals hls =>
               if ssz != 1 && ssz != 2 && ssz != 4 && ssz != 8 then
                 .error (.badLocHint bi vid "invalid slot size")
               else if soff + ssz > locals then
                 .error (.badLocHint bi vid "slotSp outside locals")
+              else if !hls.apart 0 soff ssz then
+                .error (.badLocHint bi vid "slotSp in a slot of the program")
               else
                 let mode := if isNarrowSigned M.tab.types ty && ssz < 8 then RepMode.lowBits else RepMode.canon
                 binds := binds ++ [{ vid := vid, ty := ty, place := .slotSp soff ssz, mode := mode }]
           | .const v =>
             binds := binds ++ [{ vid := vid, ty := ty, place := .const v, mode := .canon }]
+          | .slotAddr off =>
+            if fm == .frameless then .error (.badLocHint bi vid "slot address in frameless fn")
+            else binds := binds ++ [{ vid := vid, ty := ty, place := .addr off fm.totalSize, mode := .canon }]
           | _ => .error (.badLocHint bi vid "unsupported place kind")
         | none => .error (.badLocHint bi vid "missing loc hint for block param")
-      cuts := cuts ++ [{ blk := bi, pc := pc, spDelta := fm.bodySpDelta, bindings := binds }]
+      cuts := cuts ++ [{ blk := bi, pc := pc, spDelta := fm.bodySpDelta, bindings := binds, saved := savedSlots fm hint.saved }]
     | none => pure ()
   pure (fm, cuts)
 
@@ -744,6 +854,7 @@ def isAllowedPrologueSetup : A64.Instr → Bool
   | .hint .nop => true
   | .str _ _ (.unsignedOff base _) => base == 29#5 || base == 31#5
   | .str _ _ (.unscaledOff base _) => base == 29#5 || base == 31#5
+  | .stp _ _ _ (.off base _) => base == 29#5 || base == 31#5
   | .logicReg .orr _ rd 31#5 _ .lsl 0#6 => rd != 29#5 && rd != 30#5 && rd != 31#5
   | .addSubImm .add _ rd _ 0#12 false => rd != 29#5 && rd != 30#5 && rd != 31#5
   | .bitfield _ _ rd _ _ _ _ => rd != 29#5 && rd != 30#5 && rd != 31#5
@@ -772,12 +883,12 @@ def checkPrologueSpills (c : Code) (entryPc : BitVec 64) : Nat → BitVec 64 →
         .error (.badPrologue pc "prologue does not reach entry pc")
     | none => .error (.badPrologue pc "invalid instruction in prologue")
 
-def checkPrologue (c : Code) (fm : FrameMode) (entryCut : CutSpec) : Except Refusal (BitVec 64) := do
+def checkShallow (c : Code) (fm : FrameMode) (entryCut : CutSpec) : Except Refusal (BitVec 64) := do
   match fm with
   | .frameless =>
     checkPrologueFrameless c entryCut.pc 16 c.base
     pure entryCut.pc
-  | .leafFrame locals =>
+  | .leafFrame locals _ =>
     let pc0 := c.base
     if !c.inBounds pc0 8 then .error (.badPrologue pc0 "truncated leafFrame prologue")
     match c.decodeAt pc0 with
@@ -801,6 +912,20 @@ def checkPrologue (c : Code) (fm : FrameMode) (entryCut : CutSpec) : Except Refu
     let afterFramePc := pc
     checkPrologueSpills c entryCut.pc 16 afterFramePc
     pure afterFramePc
+
+def checkDeep (c : Code) (locals : Nat) (entryCut : CutSpec) : Except Refusal (BitVec 64) :=
+  match Descend.follow c c.base (Descend.Asm.frame locals) with
+  | none => .error (.badPrologue c.base "a frame over 4096 without a probe of each page")
+  | some pc =>
+    match checkPrologueSpills c entryCut.pc 16 pc with
+    | .error e => .error e
+    | .ok _ => .ok pc
+
+def checkPrologue (c : Code) (fm : FrameMode) (entryCut : CutSpec) : Except Refusal (BitVec 64) :=
+  if 4096 < fm.locals then
+    if fm.holes.isEmpty then checkDeep c fm.locals entryCut
+    else .error (.badPrologue c.base "a frame over 4096 with a slot of the program")
+  else checkShallow c fm entryCut
 
 def runPrologueSpills (c : Code) (fm : FrameMode) (spVarId fpVarId : Nat)
     (initRegs : Fin 31 → SymExpr) (entryPc : BitVec 64) : Nat → SymState → Except Refusal SymState
@@ -839,7 +964,7 @@ def scalarByteWidth (T : Ir.Types) (ty : Ir.Ty) : Option Nat :=
 
 def loadsSized (T : Ir.Types) (blocks : Array Ir.Block) : Bool :=
   blocks.toList.all fun b => b.insts.toList.all fun i =>
-    i.op != .load || scalarByteWidth T (i.ty.getD 0) == some (T.lay (i.ty.getD 0)).size
+    (i.op != .load && i.op != .threadBlock) || scalarByteWidth T (i.ty.getD 0) == some (T.lay (i.ty.getD 0)).size
 
 def checkLeafBodyOps (M : Ir.Module) (blocks : Array Ir.Block) : Except Refusal Unit := do
   if !loadsSized M.tab.types blocks then
@@ -867,7 +992,7 @@ def checkLeafBodyOps (M : Ir.Module) (blocks : Array Ir.Block) : Except Refusal 
           .error (.unsupportedIrOp bi pi op)
       match inst.ty with
       | some t =>
-        if !isScalarTy M.tab.types t then
+        if !(isScalarTy M.tab.types t || inst.op == .total .mulWide) then
           .error (.unsupportedIrType t)
       | none => pure ()
       for tyOpt in inst.tys do
@@ -959,6 +1084,12 @@ def isNonNegArg (nonNegVars : List Nat) : IrSymArg → Bool
   | .typed _ e => isNonNegSym nonNegVars e
   | .lit z _ => decide (0 ≤ z) && decide (z < 2 ^ 63)
 
+def countArg (T : Ir.Types) (nonNegVars : List Nat) (a : IrSymArg) : Bool :=
+  isNonNegArg nonNegVars a ||
+    (match a with
+     | .typed ty _ => match T.key ty with | .int false _ => true | _ => false
+     | .lit _ _ => false)
+
 inductive IrSymEnd where
   | jump (blk : Ir.Bid) (args : List (Ir.Vid × Ir.Ty × SymExpr))
   | ret (val : Option (Ir.Ty × SymExpr))
@@ -1033,8 +1164,18 @@ def totalArgs (x86 : Bool) (T : Ir.Types) (o : Ir.Total) (ty : Option Ir.Ty) (ty
     | _ => none
   | some t, some x, none =>
     match T.key t with
-    | .int s bw => if argMatchesTy T t x then (Leaf.Arith.countOf x86 o bw.bits x.expr).map (fun e => ⟨[], e⟩) else none
+    | .int s bw => if argMatchesTy T t x then (Leaf.Arith.countOf x86 o s bw.bits x.expr).map (fun e => ⟨[], e⟩) else none
+    | .bool => if o = .not ∧ argMatchesTy T t x = true then some ⟨[], .bin .xor .x x.expr (.const 1#64)⟩ else none
     | _ => none
+  | _, _, _ => none
+
+def castArgs (T : Ir.Types) (ty : Option Ir.Ty) (tys : List (Option Ir.Ty)) (a : Option IrSymArg) : Option Leaf.Out :=
+  match ty, a, tys[0]? with
+  | some t, some x, some (some t0) =>
+    match T.key t, T.key t0 with
+    | .int s bw, .int s0 bw0 =>
+      if argMatchesTy T t0 x then some ⟨[], Leaf.Arith.satCast s0 bw0.bits s bw.bits x.expr⟩ else none
+    | _, _ => none
   | _, _, _ => none
 
 @[reducible] def arithStep (x86 : Bool) (T : Ir.Types) (op : Ir.Op) (ty : Option Ir.Ty) (tys : List (Option Ir.Ty))
@@ -1042,6 +1183,7 @@ def totalArgs (x86 : Bool) (T : Ir.Types) (o : Ir.Total) (ty : Option Ir.Ty) (ty
   match op with
   | .arith o => arithArgs x86 T o ty a b
   | .total o => totalArgs x86 T o ty tys a b
+  | .cast .sat => castArgs T ty tys a
   | _ => none
 
 def trapOuts (writes : List SymWrite) (reads : List SymRead) (site : Option Nat) :
@@ -1096,6 +1238,21 @@ def switchOuts (mk : Ir.Target → SymCond → Except Refusal IrSymOutcome) (e :
     let o ← mk t (normCond (simpAnd p (.cmp .eq .x e (.const (BitVec.ofInt 64 z)))))
     let os ← switchOuts mk e d (normCond (simpAnd p (.cmp .ne .x e (.const (BitVec.ofInt 64 z))))) r
     .ok (o :: os)
+
+def plainInt (T : Ir.Types) : Option Ir.Ty → Bool
+  | none => true
+  | some t => match T.key t with | .int _ _ => true | _ => false
+
+def halfOf (T : Ir.Types) (i g : Ir.Inst) : Option (Bool × Ir.IntW × Bool × Ir.Ty) :=
+  match i.ty, g.ty, g.op, g.args with
+  | some p, some r, .get, [.val w, .int k u] =>
+    match T.key p, T.key r with
+    | .tuple [h, l], .int s b =>
+      if i.res = some w ∧ plainInt T u = true ∧ (k = 0 ∨ k = 1) ∧ (b.bits = 32 ∨ b.bits = 64) ∧ (T.key ((i.tys.getD 0 none).getD 0)).it.bits = b.bits ∧
+          (T.key h).it = Ir.IT.mk s b.bits ∧ (T.key l).it = Ir.IT.mk s b.bits then some (s, b, decide (k = 0), r)
+      else none
+    | _, _ => none
+  | _, _, _, _ => none
 
 def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.Block)
     (nonNegVars : List Nat)
@@ -1182,6 +1339,19 @@ def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.B
       .ok (trapOuts writes reads inst.site path o.traps ++ ok)
     | none =>
     match inst.op with
+    | .total .mulWide =>
+      match rest with
+      | [] => .error (.unsupportedIrOp blk pos inst.op)
+      | g :: rest2 =>
+        match halfOf T inst g, argS 0, argS 1 with
+        | some (s, bw, hi, r), some a, some b =>
+          if !argMatchesTy T r a || !argMatchesTy T r b || env.any (fun p => some p.1 == inst.res) then .error (.unsupportedIrOp blk pos inst.op)
+          else
+            runIrInsts M f blk blocks nonNegVars rest2 (pos + 2)
+              (match g.res, g.ty with
+                | some v, some ty => (v, ty, simpConst (if hi then (Leaf.Arith.wideOf s bw.bits a.expr b.expr).1 else (Leaf.Arith.wideOf s bw.bits a.expr b.expr).2)) :: env
+                | _, _ => env) path writes reads memId
+        | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .addWrap =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
       else match inst.ty, argS 0, argS 1 with
@@ -1409,7 +1579,7 @@ def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.B
     | .checkBounds =>
       match argS 0, argS 1 with
       | some a, some b =>
-        if !isNonNegArg nonNegVars a || !isNonNegArg nonNegVars b then
+        if !countArg T nonNegVars a || !countArg T nonNegVars b then
           .error (.trapMismatch blk 0#64 "checkBounds operands not proven non-negative")
         else
           let bad := SymCond.cmp .ule .x b.expr a.expr
@@ -1505,6 +1675,15 @@ def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.B
             runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.bin .add .x base.expr off)) path writes reads memId
         | none => .error (.unsupportedIrOp blk pos inst.op)
       | _, _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
+    | .threadBlock =>
+      match inst.ty with
+      | some ty =>
+        if T.key ty != .int false .size || (T.lay ty).size != 8 then .error (.unsupportedIrOp blk pos inst.op)
+        else if M.tab.selfThread then
+          runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.load memId .x false .x (.var threadVar))) path writes
+            ({ memId := memId, addr := .var threadVar, mw := .x } :: reads) memId
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.var threadVar)) path writes reads memId
+      | none => .error (.unsupportedIrOp blk pos inst.op)
     | op => .error (.unsupportedIrOp blk pos op)
 
 inductive A64OutcomeEnd where
@@ -1518,6 +1697,100 @@ structure A64Outcome where
   steps : Nat
   state : SymState
   end_ : A64OutcomeEnd
+
+def vecAt (c : Code) (pc : BitVec 64) : Option A64.VecInstr :=
+  match c.readU32 pc with
+  | some w => if (A64.decode w).isNone then A64.decodeVec w else none
+  | none => none
+
+def plainAt (c : Code) (tenv : TrapEnv) (pc : BitVec 64) : Bool :=
+  c.inBounds pc 4 && (decodeTrapStub c tenv pc).isNone
+
+def onesAt (c : Code) (tenv : TrapEnv) (pc : BitVec 64) : Option (Bool × A64.Reg × A64.Reg) :=
+  match vecAt c pc, vecAt c (pc + 4#64), vecAt c (pc + 4#64 + 4#64), vecAt c (pc + 4#64 + 4#64 + 4#64) with
+  | some i, some (.cnt8b b b'), some (.addv8b d d'), some (.fmovWS rd e) =>
+    if plainAt c tenv pc && plainAt c tenv (pc + 4#64) && plainAt c tenv (pc + 4#64 + 4#64) &&
+        plainAt c tenv (pc + 4#64 + 4#64 + 4#64) && b == d' && d == e then
+      match i with
+      | .fmovSW a rn => if a == b' then some (false, rd, rn) else none
+      | .fmovDX a rn => if a == b' then some (true, rd, rn) else none
+      | _ => none
+    else none
+  | _, _, _, _ => none
+
+def onesStep (c : Code) (tenv : TrapEnv) (ss : SymState) : Option SymState :=
+  match onesAt c tenv ss.pc with
+  | some (x, rd, rn) =>
+    some { ss.writeGpr rd .x (simpConst (.un .ones (if x then .x else .w) (ss.readGpr rn .x))) with
+      pc := ss.pc + 4#64 + 4#64 + 4#64 + 4#64, steps := ss.steps + 4 }
+  | none => none
+
+def quadAt (c : Code) (tenv : TrapEnv) (pc : BitVec 64) : Option A64.QuadInstr :=
+  if plainAt c tenv pc then
+    match c.readU32 pc with
+    | some w => if (A64.decode w).isNone && (A64.decodeVec w).isNone then A64.decodeQuad w else none
+    | none => none
+  else none
+
+def quadAddrs (e : SymExpr) : List A64.Reg → List SymExpr
+  | [] => []
+  | _ :: rs => e :: symAddrOffset e 8#64 :: quadAddrs (symAddrOffset e 16#64) rs
+
+def quadLoads (fm : FrameMode) (spVarId fpVarId : Nat) (base : A64.Reg)
+    : List SymExpr → SymState → Except Refusal (List SymExpr × SymState)
+  | [], ss => .ok ([], ss)
+  | e :: es, ss =>
+    match symFrameAddrCheck fm spVarId fpVarId ss.pc ss base e 8 with
+    | .error r => .error r
+    | .ok .frame =>
+      match lookupFrameLoad fm spVarId fpVarId ss.writes e .x false .x with
+      | none => .error (.memAliasUnknown 0 ss.pc)
+      | some v =>
+        match quadLoads fm spVarId fpVarId base es ss with
+        | .error r => .error r
+        | .ok (vs, s') => .ok (v :: vs, s')
+    | .ok .irMem =>
+      let rd : SymRead := { memId := ss.memId, addr := simpConst e, mw := .x }
+      match quadLoads fm spVarId fpVarId base es { ss with reads := rd :: ss.reads } with
+      | .error r => .error r
+      | .ok (vs, s') => .ok (.load ss.memId .x false .x e :: vs, s')
+
+def quadStore (sp : SymSpace) (e v : SymExpr) (ss : SymState) : SymState :=
+  { ss with
+    memId := match sp with | .irMem => ss.memId + 1 | .frame => ss.memId
+    writes := { id := ss.memId, space := sp, addr := e, mw := .x, val := v } :: ss.writes }
+
+def quadStores (fm : FrameMode) (spVarId fpVarId : Nat) (base : A64.Reg)
+    : List SymExpr → List SymExpr → SymState → Except Refusal SymState
+  | e :: es, v :: vs, ss =>
+    match symFrameAddrCheck fm spVarId fpVarId ss.pc ss base e 8 with
+    | .error r => .error r
+    | .ok sp => quadStores fm spVarId fpVarId base es vs (quadStore sp e v ss)
+  | _, _, ss => .ok ss
+
+def quadStart (ss : SymState) (q : A64.QuadInstr) : SymExpr :=
+  if q.post then ss.readGprSp q.base .x else symAddrOffset (ss.readGprSp q.base .x) q.off
+
+def quadWb (ss : SymState) (q : A64.QuadInstr) : Option (A64.Reg × SymExpr) :=
+  if q.post then some (q.base, symAddrOffset (ss.readGprSp q.base .x) q.off) else none
+
+def quadStep (fm : FrameMode) (spVarId fpVarId : Nat) (c : Code) (tenv : TrapEnv) (ss : SymState)
+    : Option (Except Refusal SymState) :=
+  match quadAt c tenv ss.pc, quadAt c tenv (ss.pc + 4#64) with
+  | some l, some s =>
+    if !l.store && s.store && l.regs == s.regs && decide l.regs.Nodup && !l.regs.isEmpty then
+      some <|
+        match quadLoads fm spVarId fpVarId l.base
+            (quadAddrs (quadStart ss l) l.regs) ss with
+        | .error r => .error r
+        | .ok (vs, s1) =>
+          let s2 : SymState := { symApplyWb s1 (quadWb ss l) with pc := ss.pc + 4#64 }
+          match quadStores fm spVarId fpVarId s.base
+              (quadAddrs (quadStart s2 s) s.regs) vs s2 with
+          | .error r => .error r
+          | .ok s3 => .ok { symApplyWb s3 (quadWb s2 s) with pc := ss.pc + 4#64 + 4#64, steps := s3.steps + 2 }
+    else none
+  | _, _ => none
 
 def runA64Paths (cfg : CheckConfig) (c : Code) (tenv : TrapEnv) (fm : FrameMode)
     (spVarId fpVarId : Nat) (initRegs : Fin 31 → SymExpr) (cuts : List CutSpec) (blk : Ir.Bid)
@@ -1543,6 +1816,13 @@ def runA64Paths (cfg : CheckConfig) (c : Code) (tenv : TrapEnv) (fm : FrameMode)
         else
           match c.decodeAt ss.pc with
           | none =>
+            match onesStep c tenv ss with
+            | some s' => runA64Paths cfg c tenv fm spVarId fpVarId initRegs cuts blk fuel' s' false
+            | none =>
+            match quadStep fm spVarId fpVarId c tenv ss with
+            | some (.ok s') => runA64Paths cfg c tenv fm spVarId fpVarId initRegs cuts blk fuel' s' false
+            | some (.error e) => .error e
+            | none =>
             match c.readU32 ss.pc with
             | some w => .error (.decodeFailed ss.pc w)
             | none => .error (.badCodeBounds ss.pc)
@@ -1609,6 +1889,7 @@ def readSymPlace (fm : FrameMode) (spVarId fpVarId : Nat) (ss : SymState) (p : C
   match p with
   | .reg r => if r.toNat < 31 then some (ss.readGpr r .x) else none
   | .const v => some (.const v)
+  | .addr off _ => some (symAddrOffset ss.sp (BitVec.ofNat 64 off))
   | .slotSp off sz =>
     match mwOfSize sz with
     | none => none
@@ -1616,33 +1897,43 @@ def readSymPlace (fm : FrameMode) (spVarId fpVarId : Nat) (ss : SymState) (p : C
       let addr := symAddrOffset ss.sp (BitVec.ofNat 64 off)
       match fm with
       | .frameless => none
-      | .leafFrame _ =>
+      | .leafFrame _ _ =>
         match classifyAddr fm spVarId fpVarId addr sz with
         | some .frame => lookupFrameLoad fm spVarId fpVarId ss.writes addr mw false .x
         | _ => none
 
-def checkCalleeSavedState (fm : FrameMode) (spVarId fpVarId : Nat)
-    (initRegs : Fin 31 → SymExpr) (ss : SymState) (isTrapCall : Bool) : Except Refusal Unit := do
-  for r in calleeSavedNoLr do
-    if h : r.toNat < 31 then
-      let cur := simpConst (ss.regs ⟨r.toNat, h⟩)
-      let old := simpConst (initRegs ⟨r.toNat, h⟩)
-      if r == A64.Reg.fp then
-        match fm with
-        | .frameless =>
-          if cur != old then .error (.clobberedCalleeSaved r)
-        | .leafFrame _ =>
-          if cur != simpConst (.var fpVarId) then .error (.clobberedCalleeSaved r)
-      else
-        if cur != old then .error (.clobberedCalleeSaved r)
-  if !isTrapCall then
+def slotHolds (fm : FrameMode) (spVarId fpVarId : Nat) (ws : List SymWrite) (addr old : SymExpr) : Bool :=
+  classifyAddr fm spVarId fpVarId addr 8 == some .frame &&
+  match lookupFrameLoad fm spVarId fpVarId ws addr .x false .x with
+  | some e => simpConst e == simpConst old
+  | none => false
+
+def regKept (fm : FrameMode) (spVarId fpVarId : Nat) (initRegs : Fin 31 → SymExpr) (ss : SymState)
+    (to : Option (List (Fin 31 × Nat))) (i : Fin 31) : Bool :=
+  let same := simpConst (ss.regs i) == simpConst (initRegs i)
+  if i.val == 29 then
     match fm with
-    | .frameless =>
-      if simpConst (ss.regs ⟨30, by decide⟩) != simpConst (initRegs ⟨30, by decide⟩) then
-        .error (.clobberedCalleeSaved A64.Reg.lr)
-    | .leafFrame _ =>
-      let _ := spVarId
-      pure ()
+    | .frameless => same
+    | .leafFrame _ _ => simpConst (ss.regs i) == simpConst (.var fpVarId)
+  else
+    match to with
+    | none => same || ss.writes.any fun w => slotHolds fm spVarId fpVarId ss.writes w.addr (initRegs i)
+    | some saved =>
+      match slotOf saved i.val with
+      | none => same
+      | some off => slotHolds fm spVarId fpVarId ss.writes (slotAddr fpVarId off) (initRegs i)
+
+def calleeSavedIdx : List (Fin 31) := [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+
+def checkCalleeSavedState (fm : FrameMode) (spVarId fpVarId : Nat)
+    (initRegs : Fin 31 → SymExpr) (ss : SymState) (to : Option (List (Fin 31 × Nat))) : Except Refusal Unit :=
+  match calleeSavedIdx.find? fun i => !regKept fm spVarId fpVarId initRegs ss to i with
+  | some i => .error (.clobberedCalleeSaved (BitVec.ofNat 5 i.val))
+  | none =>
+    if fm == .frameless && to.isSome &&
+        simpConst (ss.regs ⟨30, by decide⟩) != simpConst (initRegs ⟨30, by decide⟩) then
+      .error (.clobberedCalleeSaved A64.Reg.lr)
+    else .ok ()
 
 def checkMatchPair (M : Ir.Module) (fm : FrameMode) (spVarId fpVarId : Nat)
     (initRegs : Fin 31 → SymExpr) (canonInts : List (Nat × Bool × Nat)) (blk : Ir.Bid)
@@ -1679,7 +1970,7 @@ def checkMatchPair (M : Ir.Module) (fm : FrameMode) (spVarId fpVarId : Nat)
       if d != cs.spDelta then
         .error (.badSp ao.state.pc "sp delta mismatch at cut")
     | none => .error (.badSp ao.state.pc "non-constant sp at cut")
-    checkCalleeSavedState fm spVarId fpVarId initRegs ao.state false
+    checkCalleeSavedState fm spVarId fpVarId initRegs ao.state (some cs.saved)
     for b in cs.bindings do
       match args.find? (fun (v, _, _) => v == b.vid), readSymPlace fm spVarId fpVarId ao.state b.place with
       | some (_, ty, irE), some a64E =>
@@ -1702,109 +1993,11 @@ def checkMatchPair (M : Ir.Module) (fm : FrameMode) (spVarId fpVarId : Nat)
         if d != fm.bodySpDelta then
           .error (.badSp stubPc "sp mismatch at callHandler trap stub")
       | none => .error (.badSp stubPc "non-constant sp at callHandler trap stub")
-      checkCalleeSavedState fm spVarId fpVarId initRegs ao.state true
+      checkCalleeSavedState fm spVarId fpVarId initRegs ao.state none
     | .brkSite _ _ sOpt | .udfSite _ _ sOpt =>
       if sOpt != site then
         .error (.trapMismatch blk stubPc "trap site differs")
   | _, _ =>
     .error (.symMismatch blk "outcome kind mismatch")
-
-def checkBlock (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (tenv : TrapEnv)
-    (fm : FrameMode) (cuts : List CutSpec) (blocks : Array Ir.Block) (afterFramePc : BitVec 64)
-    (b0HasSetup : Bool) (cs : CutSpec) : Except Refusal Unit := do
-  let b ← match blocks[cs.blk]? with
-    | some blk => .ok blk
-    | none => .error (.badBlockHint cs.blk "block index out of range")
-  let spVarId : Nat := 10000
-  let fpVarId : Nat := 10001
-  let lrCurVarId : Nat := 10002
-  let baseReg (i : Fin 31) : SymExpr := .var (20000 + i.val)
-  let mut regs : Fin 31 → SymExpr := baseReg
-  let mut irEnv : List (Ir.Vid × Ir.Ty × SymExpr) := []
-  let mut nonNegVars : List Nat := []
-  let mut canonInts : List (Nat × Bool × Nat) := []
-  let mut nextVar : Nat := 40000
-  for bind in cs.bindings do
-    let (ve, vidOpt) : SymExpr × Option Nat := match bind.place with
-      | .reg r =>
-        if h : r.toNat < 31 then (baseReg ⟨r.toNat, h⟩, some (20000 + r.toNat))
-        else (.var nextVar, some nextVar)
-      | .const v => (.const v, none)
-      | .slotSp _ _ => (.var nextVar, some nextVar)
-    match vidOpt, bind.mode, M.tab.types.key bind.ty with
-    | some nid, .canon, .int false bw =>
-      if bw.bits < 64 then
-        nonNegVars := nid :: nonNegVars
-        canonInts := (nid, false, bw.bits) :: canonInts
-    | some nid, .canon, .int true bw =>
-      if bw.bits < 64 then
-        canonInts := (nid, true, bw.bits) :: canonInts
-    | some nid, .canon, .bool =>
-      nonNegVars := nid :: nonNegVars
-    | some nid, .canon, .char =>
-      nonNegVars := nid :: nonNegVars
-    | _, _, _ => pure ()
-    let canonVe : SymExpr := match bind.mode, M.tab.types.key bind.ty with
-      | .lowBits, .int true bw => if bw.bits < 64 then .un (.sext bw.bits) .x ve else ve
-      | .lowBits, .int false bw => if bw.bits < 64 then .un (.zext bw.bits) .x ve else ve
-      | .lowBits, .bool => .un (.zext 1) .x ve
-      | .lowBits, .char => .un (.zext 32) .x ve
-      | _, _ => ve
-    nextVar := nextVar + 1
-    irEnv := (bind.vid, bind.ty, canonVe) :: irEnv
-  let initSpExpr : SymExpr := match fm with
-    | .frameless => .var spVarId
-    | .leafFrame locals => symAddrOffset (.var spVarId) (BitVec.ofInt 64 (-(16 + locals : Nat)))
-  match fm with
-  | .leafFrame _ =>
-    regs := fun i =>
-      if i.val == 29 then .var fpVarId
-      else if i.val == 30 then .var lrCurVarId
-      else regs i
-  | .frameless => pure ()
-  let ssInit : SymState := {
-    regs := regs
-    sp := initSpExpr
-    pc := cs.pc
-    flags := { n := .cmp .ne .x (.var 30000) (.const 0#64)
-               z := .cmp .ne .x (.var 30001) (.const 0#64)
-               c := .cmp .ne .x (.var 30002) (.const 0#64)
-               v := .cmp .ne .x (.var 30003) (.const 0#64) }
-    memId := 0
-    writes := []
-    reads := []
-    path := .tt
-    steps := 0
-  }
-  let ss0 ← match cs.blk == 0, fm with
-    | true, .leafFrame _ =>
-      if afterFramePc == cs.pc then .ok ssInit
-      else
-        let sPre := { ssInit with pc := afterFramePc }
-        let sPost ← runPrologueSpills c fm spVarId fpVarId baseReg cs.pc 16 sPre
-        .ok { sPost with steps := 0, reads := [] }
-    | _, _ => .ok ssInit
-  let irOuts ← runIrInsts M f cs.blk blocks nonNegVars b.insts.toList 0 irEnv .tt [] [] 0
-  let a64Outs ← runA64Paths cfg c tenv fm spVarId fpVarId baseReg cuts cs.blk cfg.maxBlockSteps ss0 true
-  if a64Outs.isEmpty then
-    .error (.symMismatch cs.blk "no reachable a64 paths")
-  for ao in a64Outs do
-    for io in irOuts do
-      checkMatchPair M fm spVarId fpVarId baseReg canonInts cs.blk b0HasSetup ao io
-
-def checkLeaf (cfg : CheckConfig) (M : Ir.Module) (c : Code)
-    (hint : FnHint) (tenv : TrapEnv) (f : Ir.FnId) : Except Refusal Unit := do
-  let (fm, cuts) ← resolveCuts M c hint tenv f
-  let blocks ← match M.body? f with
-    | some bs => .ok bs
-    | none => .error (.missingBody f)
-  checkLeafBodyOps M blocks
-  let entryCut ← match cuts.head? with
-    | some cs => .ok cs
-    | none => .error (.badBlockHint 0 "missing entry cut")
-  let afterFramePc ← checkPrologue c fm entryCut
-  let b0HasSetup := fm != .frameless && hasNonNopSetup c entryCut.pc 16 afterFramePc
-  for cs in cuts do
-    checkBlock cfg M f c tenv fm cuts blocks afterFramePc b0HasSetup cs
 
 end A64Leaf

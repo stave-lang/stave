@@ -36,24 +36,35 @@ def decodeAt (c : Code) (pc : BitVec 64) : Option (X64.Instr × Nat) :=
 structure Frame where
   locals : Nat
   saved : List (X64.Reg × Nat)
+  holes : A64Leaf.Holes := []
+  inn : Nat := 0
   deriving DecidableEq, Repr
 
 namespace Frame
 
-def ok (fr : Frame) : Bool :=
-  fr.locals % 16 == 0 && decide (fr.locals ≤ 4080) &&
-  decide (fr.saved.map Prod.fst).Nodup && decide (fr.saved.map Prod.snd).Nodup &&
-  fr.saved.all (fun p => savable.contains p.1 && decide (8 ≤ p.2) && decide (p.2 ≤ fr.locals) && p.2 % 8 == 0)
-
 def low (fr : Frame) : Int := -((24 + fr.locals : Nat) : Int)
-
-def high : Int := 8
-
-def bodySp (fr : Frame) : Int := -((8 + fr.locals : Nat) : Int)
 
 def slot (below : Nat) : Int := -((8 + below : Nat) : Int)
 
-def bytes (fr : Frame) : Nat := 32 + fr.locals
+def clear (fr : Frame) (rel : Int) (n : Nat) : Bool := fr.holes.apart 0 (rel - fr.low).toNat n
+
+def inHole (fr : Frame) (rel : Int) (n : Nat) : Bool := decide (fr.low ≤ rel) && fr.holes.within 0 (rel - fr.low).toNat n
+
+def ok (fr : Frame) : Bool :=
+  fr.locals % 16 == 0 && decide (fr.locals ≤ 2 ^ 30) &&
+  decide (fr.saved.map Prod.fst).Nodup && decide (fr.saved.map Prod.snd).Nodup &&
+  fr.saved.all (fun p => savable.contains p.1 && decide (8 ≤ p.2) && decide (p.2 ≤ fr.locals) && p.2 % 8 == 0) &&
+  (fr.holes.all (fun h => decide (16 ≤ h.1) && decide (h.1 + h.2 ≤ 16 + fr.locals)) &&
+    fr.saved.all (fun p => fr.clear (slot p.2) 8)) &&
+  (decide (fr.inn ≤ 2 ^ 20) && (fr.holes.isEmpty || fr.inn == 0))
+
+def high (fr : Frame) : Int := ((8 + fr.inn : Nat) : Int)
+
+def bodySp (fr : Frame) : Int := -((8 + fr.locals : Nat) : Int)
+
+def arg (off : Nat) : Int := ((8 + off : Nat) : Int)
+
+def bytes (fr : Frame) : Nat := 32 + fr.locals + fr.inn
 
 end Frame
 
@@ -66,7 +77,31 @@ def savedOfHint (s : A64Leaf.SavedHint) : Option (X64.Reg × Nat) :=
   | none => none
 
 def frameOfHint (h : A64Leaf.FnHint) : Frame :=
-  { locals := h.frame.locals, saved := h.saved.filterMap savedOfHint }
+  { locals := h.frame.locals, saved := h.saved.filterMap savedOfHint, holes := h.frame.holes }
+
+def climbs (c : Code) (pc : BitVec 64) : Nat → Bool
+  | 0 => true
+  | k + 1 =>
+    match decodeAt c pc with
+    | some (.alu (.bin .sub .q (.reg r) (.imm v)), n) =>
+      r == X64.Reg.rsp && v == 4096#64 &&
+        match decodeAt c (pc + BitVec.ofNat 64 n) with
+        | some (.alu (.bin .or .q (.mem ⟨.reg q, none, d⟩) (.imm w)), m) =>
+          q == X64.Reg.rsp && d == 0#64 && w == 0#64 &&
+            climbs c (pc + BitVec.ofNat 64 n + BitVec.ofNat 64 m) k
+        | _ => false
+    | _ => false
+
+def Frame.climbed (c : Code) (fr : Frame) : Bool :=
+  match decodeAt c c.base with
+  | some (.mem (.push (.reg r)), n) =>
+    r == X64.Reg.rbp &&
+      match decodeAt c (c.base + BitVec.ofNat 64 n) with
+      | some (.alu (.mov .q (.reg p) (.reg q)), m) =>
+        p == X64.Reg.rbp && q == X64.Reg.rsp &&
+          climbs c (c.base + BitVec.ofNat 64 n + BitVec.ofNat 64 m) (fr.locals / 4096)
+      | _ => false
+  | _ => false
 
 inductive StepsUntil (Stop : X64.State → Prop) : Nat → X64.State → X64.State → Prop where
   | zero {s : X64.State} : StepsUntil Stop 0 s s

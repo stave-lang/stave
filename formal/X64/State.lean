@@ -42,6 +42,8 @@ structure State where
   rip : BitVec 64
   flags : Flags
   mem : MemFn
+  junk : Nat → BitVec 64 := fun _ => 0#64
+  fs : BitVec 64 := 0#64
 
 inductive FaultKind where
   | ud2

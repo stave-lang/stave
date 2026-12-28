@@ -23,11 +23,12 @@ structure Did (a b : X64.State) (pc : BitVec 64) (g : X64.Reg → BitVec 64) (m 
   rip : b.rip = pc
   gprs : b.gprs = g
   mem : b.mem = m
+  fs : b.fs = a.fs
 
 theorem Did.of {c : Code} {a : X64.State} {pc : BitVec 64} {i : X64.Instr} {n : Nat} {b : X64.State}
     (hc : CodeLoaded c a.mem) (hpc : a.rip = pc) (hd : decodeAt c pc = some (i, n))
-    (he : X64.execInstr a (pc + BitVec.ofNat 64 n) i = .ok b) : Did a b b.rip b.gprs b.mem :=
-  ⟨step_at hc hpc hd he, rfl, rfl, rfl⟩
+    (he : X64.execInstr a (pc + BitVec.ofNat 64 n) i = .ok b) (hf : b.fs = a.fs := by rfl) : Did a b b.rip b.gprs b.mem :=
+  ⟨step_at hc hpc hd he, rfl, rfl, rfl, hf⟩
 
 theorem write_ok {a : X64.State} {x v : BitVec 64} (h : X64.mapped a.mem x 8 = true) :
     a.writeMem .q x v = .ok { a with mem := X64.storeRaw a.mem .q x v } := ite_eq_left h
@@ -50,7 +51,7 @@ theorem do_push {r : X64.Reg} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
     (hd : decodeAt c pc = some (.mem (.push (.reg r)), n)) (h : X64.mapped a.mem (sp a - 8#64) 8 = true) :
     ∃ b, Did a b (pc + BitVec.ofNat 64 n) (upd a.gprs X64.Reg.rsp (sp a - 8#64))
       (X64.storeRaw a.mem .q (sp a - 8#64) (a.gprs r)) := by
-  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _⟩) ?_⟩
+  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _, a.junk, a.fs⟩) ?_⟩
   show (a.push64 (a.gprs r)).map (·.go (pc + BitVec.ofNat 64 n)) = _
   unfold X64.State.push64
   rw [write_ok h]
@@ -68,19 +69,19 @@ theorem no_push {r : X64.Reg} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
 theorem do_mov {r q : X64.Reg} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
     (hd : decodeAt c pc = some (.alu (.mov .q (.reg r) (.reg q)), n)) :
     ∃ b, Did a b (pc + BitVec.ofNat 64 n) (upd a.gprs r (a.gprs q)) a.mem :=
-  ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _⟩) rfl⟩
+  ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _, a.junk, a.fs⟩) rfl⟩
 
 theorem do_sub {r : X64.Reg} {v : BitVec 64} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
     (hd : decodeAt c pc = some (.alu (.bin .sub .q (.reg r) (.imm v)), n)) :
     ∃ b, Did a b (pc + BitVec.ofNat 64 n) (upd a.gprs r (a.gprs r - v)) a.mem := by
-  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, (X64.flagsSub .q (a.gprs r) v false).2, _⟩) ?_⟩
+  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, (X64.flagsSub .q (a.gprs r) v false).2, _, a.junk, a.fs⟩) ?_⟩
   rw [← BitVec.sub_zero (a.gprs r - v)]
   rfl
 
 theorem do_test {r : X64.Reg} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
     (hd : decodeAt c pc = some (.alu (.bin .test .q (.reg r) (.reg r)), n)) :
     ∃ b, Did a b (pc + BitVec.ofNat 64 n) a.gprs a.mem ∧ X64.holds .e b.flags = some (decide (a.gprs r = 0#64)) := by
-  refine ⟨⟨a.gprs, a.xmm, _, X64.flagsLogic .q (a.gprs r &&& a.gprs r), a.mem⟩, Did.of hc hpc hd rfl, ?_⟩
+  refine ⟨⟨a.gprs, a.xmm, _, X64.flagsLogic .q (a.gprs r &&& a.gprs r), a.mem, a.junk, a.fs⟩, Did.of hc hpc hd rfl, ?_⟩
   show some (X64.trunc .q (a.gprs r &&& a.gprs r) == 0#64) = _
   rw [BitVec.and_self]
   rfl
@@ -88,7 +89,7 @@ theorem do_test {r : X64.Reg} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
 theorem do_je {rel : BitVec 64} {z : Bool} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
     (hd : decodeAt c pc = some (.flow (.jcc .e rel), n)) (h : X64.holds .e a.flags = some z) :
     ∃ b, Did a b (if z then pc + BitVec.ofNat 64 n + rel else pc + BitVec.ofNat 64 n) a.gprs a.mem := by
-  refine ⟨_, Did.of hc hpc hd (b := ⟨a.gprs, a.xmm, _, a.flags, a.mem⟩) ?_⟩
+  refine ⟨_, Did.of hc hpc hd (b := ⟨a.gprs, a.xmm, _, a.flags, a.mem, a.junk, a.fs⟩) ?_⟩
   show X64.execFlow a (pc + BitVec.ofNat 64 n) (.jcc .e rel) = _
   unfold X64.execFlow
   dsimp only
@@ -99,7 +100,7 @@ theorem do_store {r q : X64.Reg} {d : BitVec 64} (hc : CodeLoaded c a.mem) (hpc 
     (hd : decodeAt c pc = some (.alu (.mov .q (.mem ⟨.reg r, none, d⟩) (.reg q)), n))
     (h : X64.mapped a.mem (a.gprs r + d) 8 = true) :
     ∃ b, Did a b (pc + BitVec.ofNat 64 n) a.gprs (X64.storeRaw a.mem .q (a.gprs r + d) (a.gprs q)) := by
-  refine ⟨_, Did.of hc hpc hd (b := ⟨a.gprs, a.xmm, _, a.flags, _⟩) ?_⟩
+  refine ⟨_, Did.of hc hpc hd (b := ⟨a.gprs, a.xmm, _, a.flags, _, a.junk, a.fs⟩) ?_⟩
   rw [← BitVec.add_zero (a.gprs r)] at h ⊢
   show (a.writeMem .q (a.gprs r + 0#64 + d) (a.gprs q) >>= fun s => pure (s.go (pc + BitVec.ofNat 64 n))) = _
   rw [write_ok h]
@@ -118,7 +119,7 @@ theorem do_addm {r q : X64.Reg} {d v : BitVec 64} (hc : CodeLoaded c a.mem) (hpc
     (hd : decodeAt c pc = some (.alu (.bin .add .q (.reg r) (.mem ⟨.reg q, none, d⟩)), n))
     (h : X64.load64 a.mem (a.gprs q + d) = some v) :
     ∃ b, Did a b (pc + BitVec.ofNat 64 n) (upd a.gprs r (a.gprs r + v)) a.mem := by
-  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, (X64.flagsAdd .q (a.gprs r) v false).2, _⟩) ?_⟩
+  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, (X64.flagsAdd .q (a.gprs r) v false).2, _, a.junk, a.fs⟩) ?_⟩
   rw [← BitVec.add_zero (a.gprs q)] at h
   have h1 := read_ok h
   show (a.readMem .q (a.gprs q + 0#64 + d) >>= fun b =>
@@ -131,7 +132,7 @@ theorem do_zero {r : X64.Reg} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
     (hd : decodeAt c pc = some (.alu (.bin .xor .d (.reg r) (.reg r)), n)) :
     ∃ b, Did a b (pc + BitVec.ofNat 64 n) (upd a.gprs r 0#64) a.mem := by
   let y := X64.trunc .d (a.gprs r)
-  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, X64.flagsLogic .d (y ^^^ y), _⟩) ?_⟩
+  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, X64.flagsLogic .d (y ^^^ y), _, a.junk, a.fs⟩) ?_⟩
   have h : X64.trunc .d (y ^^^ y) = 0#64 := by rw [BitVec.xor_self]; rfl
   rw [← h]
   rfl
@@ -139,7 +140,7 @@ theorem do_zero {r : X64.Reg} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
 theorem do_imm {r : X64.Reg} {v : BitVec 64} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
     (hd : decodeAt c pc = some (.alu (.mov .d (.reg r) (.imm v)), n)) (h : X64.trunc .d (X64.trunc .d v) = v) :
     ∃ b, Did a b (pc + BitVec.ofNat 64 n) (upd a.gprs r v) a.mem := by
-  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _⟩) ?_⟩
+  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _, a.junk, a.fs⟩) ?_⟩
   conv => rhs; rw [← h]
   rfl
 
@@ -147,7 +148,7 @@ theorem do_call {rel : BitVec 64} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
     (hd : decodeAt c pc = some (.flow (.call rel), n)) (h : X64.mapped a.mem (sp a - 8#64) 8 = true) :
     ∃ b, Did a b (pc + BitVec.ofNat 64 n + rel) (upd a.gprs X64.Reg.rsp (sp a - 8#64))
       (X64.storeRaw a.mem .q (sp a - 8#64) (pc + BitVec.ofNat 64 n)) := by
-  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _⟩) ?_⟩
+  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _, a.junk, a.fs⟩) ?_⟩
   show (a.writeMem .q (sp a - 8#64) (pc + BitVec.ofNat 64 n) >>= fun s =>
     pure ((s.setReg X64.Reg.rsp (sp a - 8#64)).go ((pc + BitVec.ofNat 64 n) + rel)) : X64.Exec X64.State) = _
   rw [write_ok h]
@@ -166,7 +167,7 @@ theorem do_leave {v : BitVec 64} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
     (hd : decodeAt c pc = some (.mem .leave, n)) (h : X64.load64 a.mem (a.gprs X64.Reg.rbp) = some v) :
     ∃ b, Did a b (pc + BitVec.ofNat 64 n)
       (upd (upd a.gprs X64.Reg.rsp (a.gprs X64.Reg.rbp + 8#64)) X64.Reg.rbp v) a.mem := by
-  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _⟩) ?_⟩
+  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _, a.junk, a.fs⟩) ?_⟩
   show X64.execMem a (pc + BitVec.ofNat 64 n) .leave = _
   unfold X64.execMem
   dsimp only
@@ -176,7 +177,7 @@ theorem do_leave {v : BitVec 64} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
 theorem do_ret {v : BitVec 64} (hc : CodeLoaded c a.mem) (hpc : a.rip = pc)
     (hd : decodeAt c pc = some (.flow .ret, n)) (h : X64.load64 a.mem (sp a) = some v) :
     ∃ b, Did a b v (upd a.gprs X64.Reg.rsp (sp a + 8#64)) a.mem := by
-  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _⟩) ?_⟩
+  refine ⟨_, Did.of hc hpc hd (b := ⟨_, a.xmm, _, a.flags, _, a.junk, a.fs⟩) ?_⟩
   show (a.readMem .q (sp a) >>= fun v => pure ((a.setReg X64.Reg.rsp (sp a + 8#64)).go v) : X64.Exec X64.State) = _
   rw [read_ok h]
   rfl
@@ -223,7 +224,7 @@ theorem InFrame.open {n k : Nat} (hP : P.Ok) (E : Enter P M f args m0 a0) (hr : 
     rw [D2.gprs, upd_other hr2, D1.gprs, upd_other hr1]
   have hm : b2.mem = X64.storeRaw a0.mem .q (sp a0 - 8#64) (a0.gprs X64.Reg.rbp) := by rw [D2.mem, D1.mem]
   refine ⟨b2, .more D1.step (.more D2.step (.here _)), D2.rip, ?_, hs, ho⟩
-  refine ⟨hbp, ?_, ?_, (fun _ h => nomatch h), fun r hr _ => ?_, ?_, fun r hr => .inl hr, fun r hr _ => hr, ?_, ?_⟩
+  refine ⟨hbp, ?_, ?_, (fun _ h => nomatch h), fun r hr _ => ?_, ?_, fun r hr => .inl hr, fun r hr _ => hr, ?_, ?_, D2.fs.trans D1.fs, rfl⟩
   · rw [hm]; exact load64_same _ _ _
   · rw [hm]; exact load64_other (.inr (by omega)) (by omega) (by omega)
   · exact ho r (saved_not r hr).1 (saved_not r hr).2
@@ -264,7 +265,7 @@ theorem InFrame.finish {pc : BitVec 64} {v : Option Val} {sv : List (X64.Reg × 
     intro q h3 h4
     rw [D2.gprs, upd_other h3, D1.gprs, upd_other h4, upd_other h3]
   refine ⟨b2, .inl ⟨b1, D1.step, .more D2.step (.here _)⟩, ?_⟩
-  refine ⟨by rw [D2.rip]; exact hr, ?_, ?_, hm ▸ F.mem, F.live, F.slots, hm ▸ F.maps, hv b2 ho hm, ?_⟩
+  refine ⟨by rw [D2.rip]; exact hr, ?_, ?_, hm ▸ F.mem, F.live, F.slots, hm ▸ F.maps, hv b2 ho hm, ?_, D2.fs.trans (D1.fs.trans F.fs), F.thread⟩
   · show b2.gprs X64.Reg.rsp = _
     rw [D2.gprs, upd_same, hs1]
   · intro q hq

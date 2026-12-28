@@ -12,18 +12,19 @@ open A64Leaf (Code TrapEnv CheckConfig initLeafIrState ValRep)
 structure Entry (I : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (args : List Ir.Val) (m0 : Ir.Mem)
     (a0 : X64.State) : Prop where
   args : ∃ h, I.head? f = some h ∧ h.params.length = args.length ∧
-    ∀ (k : Nat) (t : Ir.Ty) (v : Ir.Val) (r : X64.Reg), h.params[k]? = some t → args[k]? = some v →
-      argRegs[k]? = some r → ValRep I.tab.types t v (a0.gprs r)
+    ∀ (k : Nat) (t : Ir.Ty) (v : Ir.Val) (w : BitVec 64), h.params[k]? = some t → args[k]? = some v →
+      L.argWord a0 h.params.length k = some w → ValRep I.tab.types t v w
   layout : L.Ok c
   mem : MemRel L c m0 a0.mem
   pc : a0.rip = c.base
   sp : a0.gprs X64.Reg.rsp = L.entrySp
   retOut : c.inBounds (retAddr L a0) 1 = false
+  fs : a0.fs = L.thread
 
 theorem Entry.of_rel {M : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code} {args : List Ir.Val} {m0 : Ir.Mem}
     {a0 : X64.State} (h : EntryRelX64 M f L c args m0 a0) : Entry M f L c args m0 a0 := by
   obtain ⟨hd, b, H⟩ := h.head
-  exact ⟨⟨hd, H.head, H.count, H.args⟩, h.layout, h.mem, h.pc, h.sp, h.retOut⟩
+  exact ⟨⟨hd, H.head, H.count, H.args⟩, h.layout, h.mem, h.pc, h.sp, h.retOut, h.fs⟩
 
 def Returns (W : Ir.World) (I : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (tenv : TrapEnv)
     (a0 : X64.State) (s : Ir.State) : Prop :=
@@ -50,14 +51,12 @@ theorem memAgree_less {n m : Ir.Mem} {g : X64.MemFn} (h : n.Less m) (k : MemAgre
 
 theorem Entry.ok {I : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code} {args : List Ir.Val} {m0 : Ir.Mem}
     {a0 : X64.State} (h : Entry I f L c args m0 a0)
-    (few : ∀ hd, I.head? f = some hd → hd.params.length ≤ argRegs.length) : Ir.ArgsOk I f args := by
+    (few : ∀ hd, I.head? f = some hd → hd.params.length ≤ argRegs.length + L.frame.holes.length) : Ir.ArgsOk I f args := by
   obtain ⟨hd, h1, h2, h3⟩ := h.args
   refine ⟨hd, h1, h2, fun i t v ht hv => ?_⟩
-  have hi : i < argRegs.length := by
-    have := (List.getElem?_eq_some_iff.mp ht).1
-    have := few hd h1
-    omega
-  have := h3 i t v _ ht hv (List.getElem?_eq_getElem hi)
+  have hi := (List.getElem?_eq_some_iff.mp ht).1
+  obtain ⟨w, hw⟩ := argWord_some (a0 := a0) hi (few hd h1)
+  have := h3 i t v w ht hv hw
   unfold ValRep at this
   unfold Ir.Types.ok Ir.Types.depth Ir.Types.has
   split at this <;> simp_all
@@ -65,7 +64,7 @@ theorem Entry.ok {I : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code} {args : L
 theorem exit_back {I M : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code} {a0 a' : X64.State} {v : Option Ir.Val}
     {m : Ir.Mem} (tab : I.tab = M.tab) (hh : I.head? f = M.head? f)
     (k : ExitRelX64 M f L c a0 v m a') : ExitRelX64 I f L c a0 v m a' := by
-  refine ⟨k.pc, k.sp, k.regs, k.mem, ?_⟩
+  refine ⟨k.pc, k.sp, k.regs, k.mem, ?_, k.fs⟩
   rw [hh, tab]
   exact k.value
 
@@ -75,10 +74,11 @@ theorem matched_from (G : Goals) {Z : Ir.Starts} {cfg : CheckConfig} {W : Ir.Wor
     (hL : L.frame = frameOfHint hint) (hE : Entry I f L c args m0 a0) :
     ∃ ch s, Ir.start I ch f args m0 = some s ∧ Matched W I f L c tenv a0 s := by
   obtain ⟨⟨hd, b0, S⟩, _⟩ := accepted_parts hck
+  have S : Shape M f L.frame.holes.length hd b0 := by rw [hL]; exact S
   obtain ⟨hd', h1, h2, h3⟩ := hE.args
   cases S.head.symm.trans (ref.head f args m0 hd' z h1)
   have hR : EntryRelX64 M f L c args m0 a0 :=
-    ⟨⟨hd, b0, S.entry h2 (ref.tab ▸ h3)⟩, hE.layout, hE.mem, hE.pc, hE.sp, hE.retOut⟩
+    ⟨⟨hd, b0, S.entry h2 (ref.tab ▸ h3)⟩, hE.layout, hE.mem, hE.pc, hE.sp, hE.retOut, hE.fs⟩
   have hOk : Ir.ArgsOk I f args := hE.ok fun x hx => by cases h1.symm.trans hx; exact S.few
   obtain ⟨ch, s, hs, F⟩ := ref.run f args m0 ⟨false, [], fun _ => 0⟩ _ z hOk hE.mem.ok (entry_start hR _ rfl)
   refine ⟨ch, s, hs, ?_⟩

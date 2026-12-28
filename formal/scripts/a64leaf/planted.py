@@ -78,6 +78,14 @@ def encode_str_uoff(size, rt, rn, imm12):
     return (size << 30) | 0x39000000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rt
 
 
+def encode_stur(rt, rn, off):
+    return 0xF8000000 | ((off & 0x1FF) << 12) | (rn << 5) | rt
+
+
+def encode_ldur(rt, rn, off):
+    return 0xF8400000 | ((off & 0x1FF) << 12) | (rn << 5) | rt
+
+
 def encode_ret(rn=30):
     return 0xD65F0000 | (rn << 5)
 
@@ -150,7 +158,7 @@ VERDICTS = {
 }
 
 
-def run_checker(exe, ir_path, code_bytes, map_text=None, trap_text=None, base="0x1000", handler=None):
+def run_checker(exe, ir_path, code_bytes, map_text=None, trap_text=None, base="0x1000", handler=None, calls=False):
     with tempfile.TemporaryDirectory() as td:
         bin_path = os.path.join(td, "code.bin")
         with open(bin_path, "wb") as f:
@@ -168,6 +176,8 @@ def run_checker(exe, ir_path, code_bytes, map_text=None, trap_text=None, base="0
             cmd.extend(["--trap-table", trap_path])
         if handler is not None:
             cmd.extend(["--linked", handler])
+        if calls:
+            cmd.append("--calls")
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         out = (r.stdout + r.stderr).strip()
         if not out.startswith(VERDICTS.get(r.returncode, ())):
@@ -200,6 +210,324 @@ def make_map(sym, size, entry_off=0, blocks=None, locs=None, frameless=True, loc
     return "\n".join(lines) + "\n"
 
 
+SPLIT_TYPES = "\n".join([
+    "type t0 int u 8", "type t1 int u size", "type t2 bool", "type t3 ptr const t2", "type t4 ptr const t0",
+    "type t5 slice t0", "type t6 ref t5", "type t7 tuple t1 t1",
+    "type t8 ptr const t1", "type t9 tuple t1 t1 t1",
+])
+
+
+def split_cases():
+    nop = 0xD503201F
+    ret = encode_ret(30)
+    cset_ne = 0x1A9F07E0
+    cset_eq = 0x1A9F17E0
+
+    def move(rd, rm):
+        return encode_orr_reg(1, rd, 31, rm)
+
+    def case(name, text, ws, faults):
+        return (name, make_ir(f"fn @0 {name}" + text, SPLIT_TYPES), words(ws), make_map(name, 4 * len(ws)), None,
+                [(fault, patch(edits), None) for fault, edits in faults])
+
+    return [
+        case("load_bool", "(t3) -> t2 {\nb0(%0: t3):\n  %1 = load t2 %0\n  ret %1\n}",
+             [encode_ldr_uoff(0, 9, 0, 0), 0x7100013F, cset_ne, ret], [
+                 ("bool_compare_left_out", {0: encode_ldr_uoff(0, 0, 0, 0), 1: nop, 2: nop}),
+                 ("bool_condition_inverted", {2: cset_eq}),
+                 ("bool_compared_with_one", {1: 0x7100053F}),
+                 ("bool_of_the_next_byte", {0: encode_ldr_uoff(0, 9, 0, 1)}),
+                 ("bool_of_two_bytes", {0: encode_ldr_uoff(1, 9, 0, 0)}),
+             ]),
+        case("slice_len", "(t6) -> t1 {\nb0(%0: t6):\n  %1 = slice.len t1 %0\n  ret %1\n}", [move(0, 1), ret], [
+            ("length_is_the_pointer", {0: nop}),
+            ("length_from_a_free_register", {0: move(0, 2)}),
+        ]),
+        case("slice_of", "(t1, t4) -> t6 {\nb0(%0: t1, %1: t4):\n  %2 = slice.make t6 %1 %0\n  ret %2\n}",
+             [move(9, 0), move(0, 1), move(1, 9), ret], [
+                 ("result_words_swapped", {0: nop, 1: nop, 2: nop}),
+                 ("result_length_lost", {2: nop}),
+                 ("result_pointer_lost", {1: nop}),
+                 ("result_length_from_a_free_register", {2: move(1, 2)}),
+             ]),
+        case("second_len", "(t6, t6) -> t1 {\nb0(%0: t6, %1: t6):\n  %2 = slice.len t1 %1\n  ret %2\n}", [move(0, 3), ret], [
+            ("argument_of_the_first_slice", {0: move(0, 1)}),
+            ("argument_pointer_for_length", {0: move(0, 2)}),
+        ]),
+        case("pair_second", "(t1, t1) -> t1 {\nb0(%0: t1, %1: t1):\n  %2 = make t7 %0 %1\n  %3 = get t1 %2 1\n  ret %3\n}",
+             [move(0, 1), ret], [
+                 ("field_zero_for_field_one", {0: nop}),
+             ]),
+        case("triple", "(t1, t1, t1) -> t9 {\nb0(%0: t1, %1: t1, %2: t1):\n  %3 = make t9 %0 %1 %2\n  ret %3\n}",
+             [encode_str_uoff(3, 0, 8, 0), encode_str_uoff(3, 1, 8, 1), encode_str_uoff(3, 2, 8, 2), ret], [
+                 ("stored_fields_swapped", {0: encode_str_uoff(3, 1, 8, 0), 1: encode_str_uoff(3, 0, 8, 1)}),
+                 ("stored_field_left_out", {2: nop}),
+                 ("stored_field_too_far", {2: encode_str_uoff(3, 2, 8, 3)}),
+                 ("stored_field_too_narrow", {2: encode_str_uoff(2, 2, 8, 4)}),
+                 ("stored_field_from_a_free_register", {2: encode_str_uoff(3, 3, 8, 2)}),
+                 ("stored_through_an_argument", {0: encode_str_uoff(3, 0, 1, 0)}),
+             ]),
+    ]
+
+
+FIELD_TYPES = "\n".join([
+    "decl d0 struct main.Pair", "decl d1 enum main.Choice", "decl d2 struct main.Tagged",
+    SPLIT_TYPES, "type t10 int u 32", "type t11 adt d0", "type t12 adt d1", "type t13 ptr const t7", "type t14 ptr mut t7",
+    "type t15 adt d2", "type t16 ptr mut t10", "type t17 int u 16", "type t18 ptr mut t1",
+    "shape t11 struct t10 t10", "shape t12 enum | | t10", "shape t15 struct t10 t12",
+])
+
+
+def field_cases():
+    nop = 0xD503201F
+    ret = encode_ret(30)
+    ldr_x9_x0 = 0xF9400009
+    mov_w0_w0 = encode_orr_reg(0, 0, 31, 0)
+    lsr_x0_x9_32 = 0xD360FD20
+    lsr_x0_x9_16 = 0xD350FD20
+    lsr_x9_x9_32 = 0xD360FD29
+    orr_x9_x10_lsl_32 = 0xAA0A8129
+    cmp_w9_one = 0x7100053F
+    cmp_w9_zero = 0x7100013F
+    ldr_q31_x0 = 0x3DC0001F
+    ldr_q31_x0_16 = 0x3DC0041F
+    ldr_d31_x0 = 0xFD40001F
+    str_q31_x1 = 0x3D80003F
+    str_q31_x1_16 = 0x3D80043F
+    str_q31_x0 = 0x3D80001F
+    str_d31_x1 = 0xFD00003F
+
+    def case(name, text, ws, faults, entry=0, blocks=None, locals_sz=None):
+        frame = {} if locals_sz is None else {"frameless": False, "locals_sz": locals_sz}
+        return (name, make_ir(f"fn @0 {name}" + text, FIELD_TYPES), words(ws),
+                make_map(name, 4 * len(ws), entry_off=entry, blocks=blocks, **frame), None,
+                [(fault, patch(edits), None) for fault, edits in faults])
+
+    return [
+        case("field_high", "(t11) -> t10 {\nb0(%0: t11):\n  %1 = get t10 %0 1\n  ret %1\n}", [ldr_x9_x0, lsr_x0_x9_32, mov_w0_w0, ret], [
+            ("field_shift_left_out", {1: encode_orr_reg(0, 0, 31, 9)}),
+            ("field_shift_by_two_bytes", {1: lsr_x0_x9_16}),
+            ("field_word_from_the_next_place", {0: encode_ldr_uoff(3, 9, 0, 1)}),
+            ("field_word_too_narrow", {0: encode_ldr_uoff(2, 9, 0, 0)}),
+            ("field_through_a_free_register", {0: encode_ldr_uoff(3, 9, 1, 0)}),
+            ("field_is_the_pointer", {0: encode_orr_reg(1, 9, 31, 0)}),
+        ]),
+        case("second_struct", "(t11, t11) -> t10 {\nb0(%0: t11, %1: t11):\n  %2 = get t10 %1 0\n  ret %2\n}",
+             [encode_ldr_uoff(3, 9, 1, 0), encode_orr_reg(0, 0, 31, 9), ret], [
+                 ("field_of_the_first_struct", {0: ldr_x9_x0}),
+             ]),
+        case("pack_pair", "(t10, t10) -> t11 {\nb0(%0: t10, %1: t10):\n  %2 = make t11 %0 %1\n  ret %2\n}",
+             [encode_str_uoff(2, 0, 8, 0), encode_str_uoff(2, 1, 8, 1), ret], [
+                 ("packed_fields_swapped", {0: encode_str_uoff(2, 1, 8, 0), 1: encode_str_uoff(2, 0, 8, 1)}),
+                 ("packed_field_left_out", {1: nop}),
+                 ("packed_field_too_narrow", {1: encode_str_uoff(1, 1, 8, 2)}),
+                 ("packed_field_too_far", {1: encode_str_uoff(2, 1, 8, 2)}),
+             ]),
+        case("enum_tag", "(t12) -> t10 {\nb0(%0: t12):\n  %1 = enum.tag t10 %0\n  ret %1\n}",
+             [ldr_x9_x0, encode_orr_reg(0, 0, 31, 9), ret], [
+                 ("payload_for_the_tag", {1: lsr_x0_x9_32}),
+                 ("tag_cut_to_a_byte", {1: encode_uxtb(0, 9)}),
+             ]),
+        case("enum_make", "(t10) -> t12 {\nb0(%0: t10):\n  %1 = enum.make t12 1 %0\n  ret %1\n}",
+             [0xA9BF7BFD, 0x910003FD, encode_sub_imm(1, 31, 31, 16), encode_movz(0, 9, 1), encode_str_uoff(2, 9, 31, 0),
+              encode_str_uoff(2, 0, 31, 1), encode_ldr_uoff(3, 9, 31, 0), encode_str_uoff(3, 9, 8, 0), encode_add_imm(1, 31, 31, 16),
+              0xA8C17BFD, ret], [
+                 ("tag_of_another_variant", {3: encode_movz(0, 9, 2)}),
+                 ("tag_left_out", {4: nop}),
+                 ("tag_too_narrow", {4: encode_str_uoff(1, 9, 31, 0)}),
+                 ("payload_left_out", {5: nop}),
+                 ("payload_over_the_tag", {5: encode_str_uoff(2, 0, 31, 0)}),
+                 ("result_stored_by_half", {7: encode_str_uoff(2, 9, 8, 0)}),
+             ], entry=12, locals_sz=16),
+        case("enum_match", "(t12) -> t10 {\nb0(%0: t12):\n  %1 = enum.tag t10 %0\n  switch %1 1:b1() _:b2()\nb1():\n"
+             "  %2 = enum.get t10 %0 1 0\n  ret %2\nb2():\n  ret 0\n}",
+             [ldr_x9_x0, cmp_w9_one, encode_bcond(1, 4), lsr_x0_x9_32, mov_w0_w0, ret, encode_movz(0, 0, 0), ret], [
+                 ("match_arms_swapped", {2: encode_bcond(0, 4)}),
+                 ("match_on_another_tag", {1: cmp_w9_zero}),
+                 ("match_payload_is_the_tag", {3: encode_orr_reg(0, 0, 31, 9)}),
+             ], blocks=["block b0 0x0", "block b1 0xc", "block b2 0x18"]),
+        case("nested_enum", "(t15) -> t12 {\nb0(%0: t15):\n  %1 = get t12 %0 1\n  ret %1\n}",
+             [ldr_x9_x0, encode_ldr_uoff(2, 10, 0, 2), lsr_x9_x9_32, orr_x9_x10_lsl_32, encode_str_uoff(3, 9, 8, 0), ret], [
+                 ("second_word_left_out", {3: nop}),
+                 ("second_word_not_shifted", {3: encode_orr_reg(1, 9, 9, 10)}),
+                 ("first_word_not_shifted", {2: nop}),
+                 ("second_word_from_the_next_place", {1: encode_ldr_uoff(2, 10, 0, 3)}),
+                 ("enum_stored_by_half", {4: encode_str_uoff(2, 9, 8, 0)}),
+             ]),
+        case("copy_whole", "(t13, t14) {\nb0(%0: t13, %1: t14):\n  %2 = load t7 %0\n  store () %1 %2\n  ret\n}",
+             [ldr_q31_x0, str_q31_x1, ret], [
+                 ("copy_loads_half", {0: ldr_d31_x0}),
+                 ("copy_stores_half", {1: str_d31_x1}),
+                 ("copy_from_the_next_place", {0: ldr_q31_x0_16}),
+                 ("copy_to_the_next_place", {1: str_q31_x1_16}),
+                 ("copy_to_its_source", {1: str_q31_x0}),
+                 ("copy_left_out", {1: nop}),
+             ]),
+        case("pack_in_the_frame", "(t10, t10) -> t11 {\nb0(%0: t10, %1: t10):\n  %2 = make t11 %0 %1\n  ret %2\n}",
+             [0xA9BF7BFD, 0x910003FD, encode_sub_imm(1, 31, 31, 16), encode_str_uoff(2, 0, 31, 0), encode_str_uoff(2, 1, 31, 1),
+              encode_ldr_uoff(3, 9, 31, 0), encode_str_uoff(3, 9, 8, 0), encode_add_imm(1, 31, 31, 16), 0xA8C17BFD, ret], [
+                 ("frame_pieces_swapped", {3: encode_str_uoff(2, 1, 31, 0), 4: encode_str_uoff(2, 0, 31, 1)}),
+                 ("frame_piece_left_out", {4: nop}),
+                 ("frame_piece_too_narrow", {4: encode_str_uoff(1, 1, 31, 2)}),
+                 ("frame_piece_over_the_first", {4: encode_str_uoff(2, 1, 31, 0)}),
+                 ("frame_word_from_the_next_place", {5: encode_ldr_uoff(3, 9, 31, 1)}),
+             ], entry=12, locals_sz=16),
+    ]
+
+
+CALL_TYPES = "type t0 int u 64\ntype t1 bool"
+
+
+def map_entry(fid, sym, lo, size, frame=None, saved=(), blocks=(), locs=(), entry=0):
+    lines = [f"fn @{fid} {sym} text [0x{lo:x}, 0x{lo + size:x}) vaddr 0x{0x1000 + lo:x} size {size} entry 0x{entry:x} frameless {int(frame is None)}",
+             "epilogue none", f"frame {0 if frame is None else 16 + frame} locals {frame or 0} below 0"]
+    if frame is not None:
+        lines += ["saved x29 [x29+0]", "saved x30 [x29+8]"] + [f"saved x{r} [x29-{off}]" for r, off in saved]
+    return lines + [f"block b{b} 0x{at:x}" for b, at in blocks] + list(locs)
+
+
+def map_text(*entries):
+    head = ["stave.map 1", "target aarch64-none", "mode release", "text_vaddr 0x1000"]
+    return "\n".join(head + [l for e in entries for l in e]) + "\n"
+
+
+def call_cases():
+    nop, ret = 0xD503201F, encode_ret(30)
+    push, link, unlink, pop = 0xA9BF7BFD, 0x910003FD, 0x910003BF, 0xA8C17BFD
+    table = "stub 0x{:x} stack_overflow\n"
+
+    def move(rd, rm):
+        return encode_orr_reg(1, rd, 31, rm)
+
+    def less(n):
+        return encode_sub_imm(1, 31, 31, n)
+
+    def ldr(rd, at):
+        return encode_ldr_uoff(3, rd, 31, at)
+
+    def put(rt, at):
+        return encode_str_uoff(3, rt, 31, at)
+
+    small = [push, link, encode_add_reg(1, 0, 0, 1), pop, ret]
+    down_ir = ("fn @{0} main.down(t0, t0) -> t0 {{\nb0(%0: t0, %1: t0):\n  %2 = eq t1 %0 0\n  cbr %2 b1() b2()\nb1():\n  ret %1\nb2():\n"
+               "  %3 = sub.wrap t0 %0 1\n  %4 = add.wrap t0 %1 %0\n  %5 = call t0 @{0} %3 %4\n  %6 = xor t0 %5 %0\n  ret %6\n}}\n")
+    pair_ir = "fn @{0} main.{1}(t0, t0) -> t0 {{\nb0(%0: t0, %1: t0):\n  %2 = add.wrap t0 %0 %1\n  ret %2\n}}\n"
+
+    def small_at(fid, sym, lo):
+        return map_entry(fid, sym, lo, 4 * len(small), frame=0, blocks=[(0, 8)], entry=8,
+                         locs=["loc %0 reg x0 [0x8, 0xc)", "loc %1 reg x1 [0x8, 0xc)", "loc %2 reg x0 [0xc, 0x14)"])
+
+    twice = [push, link, less(32), put(0, 0), put(1, 1), ldr(0, 0), ldr(1, 1), encode_bl(11), put(0, 2), move(1, 0), ldr(0, 1),
+             encode_bl(7), ldr(9, 2), encode_add_reg(1, 10, 9, 0), move(0, 10), unlink, pop, ret]
+    twice_ir = ("fn @0 main.twice(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = call t0 @1 %0 %1\n  %3 = call t0 @1 %1 %2\n"
+                "  %4 = add.wrap t0 %2 %3\n  ret %4\n}\n" + pair_ir.format(1, "first") + pair_ir.format(2, "second"))
+
+    def twice_map(frame=32, first=True):
+        locs = ["loc %0 slot [sp+0] 8 [0x14, 0x48)", "loc %1 slot [sp+8] 8 [0x14, 0x48)", "loc %2 reg x0 [0x20, 0x30)", "loc %2 reg x9 [0x34, 0x38)",
+                "loc %2 slot [sp+16] 8 [0x24, 0x48)", "loc %3 reg x0 [0x30, 0x38)", "loc %4 reg x10 [0x38, 0x48)"]
+        own = map_entry(0, "main.twice", 0, 72, frame=frame, blocks=[(0, 0x14)], entry=0x14, locs=locs)
+        return map_text(own, *([small_at(1, "main.first", 72)] if first else []), small_at(2, "main.second", 92))
+
+    down = [push, link, less(16), encode_stur(19, 29, -8), move(19, 0), move(18, 1), encode_cbz(1, 19, 12), encode_sub_imm(1, 9, 19, 1),
+            encode_add_reg(1, 10, 18, 19), move(0, 9), move(1, 10), encode_bl(-11), encode_eor_reg(1, 9, 0, 19), move(0, 9),
+            encode_ldur(19, 29, -8), unlink, pop, ret, move(0, 18), encode_ldur(19, 29, -8), unlink, pop, ret]
+
+    def down_map(frame=16, saved=((19, 8),)):
+        locs = ["loc %0 reg x19 [0x18, 0x1c)", "loc %1 reg x18 [0x18, 0x1c)", "loc %3 reg x9 [0x20, 0x30)", "loc %4 reg x10 [0x24, 0x30)",
+                "loc %5 reg x0 [0x30, 0x34)", "loc %6 reg x9 [0x34, 0x48)"]
+        return map_text(map_entry(0, "main.down", 0, 92, frame=frame, saved=saved, blocks=[(0, 0x18), (1, 0x48), (2, 0x1C)], entry=0x18, locs=locs))
+
+    nine_ir = ("fn @1 main.nine(" + ", ".join(["t0"] * 9) + ") -> t0 {\nb0(" + ", ".join(f"%{i}: t0" for i in range(9)) + "):\n  ret %8\n}\n")
+    nine = [push, link, encode_ldr_uoff(3, 0, 29, 2), pop, ret]
+    ten = [push, link, less(32), put(0, 2), put(1, 3), ldr(9, 2), ldr(10, 3), encode_add_reg(1, 11, 9, 10), put(11, 0), move(0, 9), move(1, 10)]
+    ten += [encode_movz(1, i, i) for i in range(2, 8)]
+    ten += [encode_bl(7), ldr(9, 3), encode_add_reg(1, 10, 0, 9), move(0, 10), unlink, pop, ret]
+    ten_ir = ("fn @0 main.ten(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = add.wrap t0 %0 %1\n  %3 = call t0 @1 %0 %1 2 3 4 5 6 7 %2\n"
+              "  %4 = add.wrap t0 %3 %1\n  ret %4\n}\n" + nine_ir)
+    ten_map = map_text(
+        map_entry(0, "main.ten", 0, 96, frame=32, blocks=[(0, 0x14)], entry=0x14, locs=[
+            "loc %0 reg x9 [0x18, 0x48)", "loc %0 slot [sp+16] 8 [0x14, 0x60)", "loc %1 reg x9 [0x4c, 0x50)", "loc %1 reg x10 [0x1c, 0x48)",
+            "loc %1 slot [sp+24] 8 [0x14, 0x60)", "loc %2 reg x11 [0x20, 0x48)", "loc %3 reg x0 [0x48, 0x50)", "loc %4 reg x10 [0x50, 0x60)"]),
+        map_entry(1, "main.nine", 96, 20, frame=0, blocks=[(0, 8)], entry=8))
+
+    flag = [push, link, less(16), encode_stur(19, 29, -8), move(19, 0), encode_add_reg(1, 0, 0, 1), encode_bl(9), encode_cmp_reg(1, 0, 19), 0x1A9F17E0,
+            encode_ldur(19, 29, -8), unlink, pop, ret, nop, nop]
+    flag_ir = ("fn @0 main.flag(t0, t0) -> t1 {\nb0(%0: t0, %1: t0):\n  %2 = add.wrap t0 %0 %1\n  %3 = call t0 @1 %2 %1\n  %4 = eq t1 %3 %0\n  ret %4\n}\n"
+               + pair_ir.format(1, "first"))
+    flag_map = map_text(
+        map_entry(0, "main.flag", 0, 60, frame=16, saved=((19, 8),), blocks=[(0, 0x14)], entry=0x14, locs=[
+            "loc %0 reg x19 [0x14, 0x24)", "loc %1 reg x1 [0x14, 0x1c)", "loc %2 reg x0 [0x18, 0x1c)", "loc %3 reg x0 [0x1c, 0x24)",
+            "loc %4 reg x0 [0x24, 0x3c)"]),
+        small_at(1, "main.first", 60))
+
+    first = [push, link, less(16), encode_stur(19, 29, -8), move(19, 0), encode_bl(9), encode_eor_reg(1, 9, 0, 19), move(0, 9),
+             encode_ldur(19, 29, -8), unlink, pop, ret, nop, nop]
+    first_ir = ("fn @0 main.early(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = call t0 @1 %0 %1\n  %3 = xor t0 %2 %0\n  ret %3\n}\n"
+                + pair_ir.format(1, "first"))
+    first_map = map_text(
+        map_entry(0, "main.early", 0, 56, frame=16, saved=((19, 8),), blocks=[(0, 0x14)], entry=0x14, locs=[
+            "loc %0 reg x19 [0x14, 0x1c)", "loc %1 reg x1 [0x14, 0x18)", "loc %2 reg x0 [0x18, 0x1c)", "loc %3 reg x9 [0x1c, 0x38)"]),
+        small_at(1, "main.first", 56))
+
+    return [
+        ("call_twice", make_ir(twice_ir.rstrip(), CALL_TYPES), words(twice + small + small), twice_map(), "calls=main.first size=48 own=48", [
+            ("wrong_callee", {7: encode_bl(16)}, None, None),
+            ("callee_inside", {7: encode_bl(12)}, None, None),
+            ("callee_unknown", {}, twice_map(first=False), None),
+            ("argument_registers_swapped", {5: ldr(1, 0), 6: ldr(0, 1)}, None, None),
+            ("argument_left_out", {9: nop}, None, None),
+            ("result_from_another_register", {8: put(1, 2)}, None, None),
+            ("live_slot_overwritten", {8: put(0, 1)}, None, None),
+            ("slot_over_the_frame_record", {3: put(0, 4), 5: ldr(0, 4)}, None, None),
+            ("slot_over_the_frame_of_the_caller", {3: put(0, 6), 5: ldr(0, 6)}, None, None),
+            ("frame_not_taken", {2: nop}, None, None),
+            ("frame_smaller_than_the_map", {2: less(16)}, None, None),
+            ("frame_larger_than_the_map", {2: less(48)}, None, None),
+            ("map_frame_larger", {}, twice_map(frame=48), None),
+            ("map_frame_smaller", {}, twice_map(frame=16), None),
+            ("frame_address_returned", {14: move(0, 29)}, None, None),
+            ("call_left_out", {11: nop}, None, None),
+            ("trap_in_place_of_call", {7: encode_brk(0)}, None, table.format(0x101C)),
+            ("undefined_in_place_of_call", {7: 0}, None, table.format(0x101C)),
+        ]),
+        ("call_down", make_ir(down_ir.format(0).rstrip(), CALL_TYPES), words(down), down_map(), "calls=main.down size=32 own=32", [
+            ("saved_register_not_saved", {3: nop}, None, None),
+            ("saved_register_not_restored", {14: nop}, None, None),
+            ("saved_register_not_restored_on_the_other_way", {19: nop}, None, None),
+            ("saved_register_restored_from_another_place", {14: encode_ldur(19, 29, -16)}, None, None),
+            ("saved_over_the_frame_of_the_caller", {3: encode_stur(19, 29, 16), 14: encode_ldur(19, 29, 16), 19: encode_ldur(19, 29, 16)}, None, None),
+            ("return_address_overwritten", {3: encode_stur(19, 29, 8)}, None, None),
+            ("frame_pointer_overwritten", {3: encode_stur(19, 29, 0)}, None, None),
+            ("live_value_in_a_register_of_the_callee", {4: move(17, 0), 6: encode_cbz(1, 17, 12), 7: encode_sub_imm(1, 9, 17, 1),
+                                                        8: encode_add_reg(1, 10, 18, 17), 12: encode_eor_reg(1, 9, 0, 17)}, None, None),
+            ("saved_register_not_in_the_map", {}, down_map(saved=()), None),
+            ("result_from_another_register", {12: encode_eor_reg(1, 9, 1, 19)}, None, None),
+            ("call_after_the_frame_is_given_back", {10: unlink}, None, None),
+        ]),
+        ("call_ten", make_ir(ten_ir.rstrip(), CALL_TYPES), words(ten + nine), ten_map, "calls=main.nine size=48 own=48", [
+            ("stack_argument_left_out", {8: nop}, None, None),
+            ("stack_argument_in_another_place", {8: put(11, 1)}, None, None),
+            ("stack_argument_too_narrow", {8: encode_str_uoff(2, 11, 31, 0)}, None, None),
+            ("stack_argument_of_another_value", {8: put(10, 0)}, None, None),
+            ("live_slot_in_the_stack_arguments", {4: put(1, 0), 6: ldr(10, 0), 18: ldr(9, 0)}, None, None),
+            ("callee_without_a_frame_record", {24: nop}, None, None),
+        ]),
+        ("call_early", make_ir(first_ir.rstrip(), CALL_TYPES), words(first + small), first_map, "calls=main.first size=32 own=32", [
+            ("saved_register_not_saved", {3: nop}, None, None),
+            ("saved_after_the_copy", {3: move(19, 0), 4: encode_stur(19, 29, -8)}, None, None),
+            ("copy_of_the_other_argument", {4: move(19, 1)}, None, None),
+            ("argument_overwritten_by_the_copy", {4: move(1, 0)}, None, None),
+            ("return_address_overwritten", {3: encode_stur(19, 29, 8)}, None, None),
+        ]),
+        ("call_flag", make_ir(flag_ir.rstrip(), CALL_TYPES), words(flag + small), flag_map, "calls=main.first size=32 own=32", [
+            ("bool_compare_left_out", {7: nop, 8: nop}, None, None),
+            ("bool_condition_inverted", {8: 0x1A9F07E0}, None, None),
+            ("bool_compared_with_another_value", {7: encode_cmp_reg(1, 0, 1)}, None, None),
+            ("bool_compared_before_the_call", {5: encode_cmp_reg(1, 0, 19), 7: encode_add_reg(1, 0, 0, 1)}, None, None),
+        ]),
+    ]
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(2)
@@ -211,6 +539,8 @@ def main():
     ldp_fp_lr = 0xA8C17BFD
     dmb_ish = 0xD5033BBF
     mrs_tpidr = 0xD53BD040
+    u64_bool = "type t0 int u 64\ntype t1 int u 32\ntype t2 bool"
+    s64_bool = "type t0 int s 64\ntype t1 int u 32\ntype t2 bool"
 
     cases = [
         ("add_i64", make_ir("fn @0 add_i64(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = add.wrap t0 %0 %1\n  ret %2\n}"),
@@ -514,7 +844,212 @@ def main():
              ("spill_reload_of_a_released_slot", patch({5: 0xF85F03AA, 7: 0xF85E03A9}), None),
              ("spill_reload_after_sp_moved_past_it", patch({6: 0x910083FF}), None),
          ]),
+        ("value_of_other_block", make_ir("fn @0 kept(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = eq t2 %0 0\n  cbr %2 b1() b2()\nb1():\n  %3 = add.wrap t0 %1 1\n  ret %3\nb2():\n  %4 = sub.wrap t0 %1 %0\n  ret %4\n}", u64_bool),
+         words([encode_cbnz(1, 0, 3), encode_add_imm(1, 0, 1, 1), ret, encode_sub_reg(1, 0, 1, 0), ret]),
+         make_map("kept", 20, blocks=["block b1 0x4", "block b2 0xc"], locs=["loc %0 reg x0 [0x0, 0xc)", "loc %1 reg x1 [0x0, 0x14)", "loc %0 reg x0 [0xc, 0x10)"]), None,
+         [
+             ("kept_value_from_another_register", patch({1: encode_add_imm(1, 0, 2, 1)}), None),
+             ("kept_value_operands_swapped", patch({3: encode_sub_reg(1, 0, 0, 1)}), None),
+             ("kept_value_clobbered_by_the_branch_test", patch({0: encode_cbnz(1, 1, 3)}), None),
+             ("map_kept_value_in_another_register", lambda bs: bs, make_map("kept", 20, blocks=["block b1 0x4", "block b2 0xc"], locs=["loc %0 reg x0 [0x0, 0xc)", "loc %1 reg x2 [0x4, 0x14)", "loc %0 reg x0 [0xc, 0x10)"])),
+             ("map_kept_value_without_a_place", lambda bs: bs, make_map("kept", 20, blocks=["block b1 0x4", "block b2 0xc"], locs=["loc %0 reg x0 [0x0, 0x14)"])),
+         ]),
+        ("fact_at_a_cut", make_ir("fn @0 below(t0) -> t0 {\nb0(%0: t0):\n  %1 = lt t2 %0 100\n  cbr %1 b1() b2()\nb1():\n  %2 = add t0 %0 1 !0\n  ret %2\nb2():\n  ret 0\n}", u64_bool, "site 0 \"a.stv\" 1 1 below"),
+         words([0xF101901F, encode_bcond(0x2, 3), encode_add_imm(1, 0, 0, 1), ret, encode_movz(1, 0, 0), ret]),
+         make_map("below", 24, blocks=["block b1 0x8", "block b2 0x10"], locs=["loc %0 reg x0 [0x0, 0x10)"]), None,
+         [
+             ("fact_from_the_other_side", patch({1: encode_bcond(0x3, 3)}), None),
+             ("fact_from_a_signed_test", patch({1: encode_bcond(0xA, 3)}), None),
+             ("fact_from_another_register", patch({0: 0xF101903F}), None),
+             ("fact_from_a_narrow_test", patch({0: 0x7101901F}), None),
+             ("fact_without_the_test", patch({1: nop}), None),
+         ]),
+        ("blocks_without_code", make_ir("fn @0 pick(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = eq t2 %0 0\n  cbr %2 b1() b2()\nb1():\n  br b3(%1)\nb2():\n  br b3(%0)\nb3(%3: t0):\n  %4 = add.wrap t0 %3 1\n  ret %4\n}", u64_bool),
+         words([0xF100001F, encode_csel(1, 0, 1, 0, 0x0), encode_add_imm(1, 0, 0, 1), ret]),
+         make_map("pick", 16, blocks=["block b1 bypassed", "block b2 bypassed", "block b3 0x8"], locs=["loc %3 reg x0 [0x8, 0xc)"]), None,
+         [
+             ("bypassed_arms_swapped", patch({1: encode_csel(1, 0, 0, 1, 0x0)}), None),
+             ("bypassed_test_flipped", patch({1: encode_csel(1, 0, 1, 0, 0x1)}), None),
+             ("bypassed_select_dropped", patch({1: nop}), None),
+         ]),
+        ("empty_block_with_a_place", make_ir("fn @0 pick(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = eq t2 %0 0\n  cbr %2 b1() b2()\nb1():\n  br b3(%1)\nb2():\n  br b3(%0)\nb3(%3: t0):\n  %4 = add.wrap t0 %3 1\n  ret %4\n}", u64_bool),
+         words([encode_cbnz(1, 0, 2), encode_orr_reg(1, 0, 31, 1), encode_add_imm(1, 0, 0, 1), ret]),
+         make_map("pick", 16, blocks=["block b1 0x4", "block b2 0x8", "block b3 0x8"], locs=["loc %1 reg x1 [0x0, 0x8)", "loc %0 reg x0 [0x0, 0x4)", "loc %3 reg x0 [0x8, 0xc)"]), None,
+         [
+             ("empty_block_move_dropped", patch({1: nop}), None),
+             ("empty_block_move_from_another_register", patch({1: encode_orr_reg(1, 0, 31, 2)}), None),
+             ("empty_block_branch_flipped", patch({0: encode_cbz(1, 0, 2)}), None),
+         ]),
+        ("test_behind_a_test", make_ir("fn @0 both(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = eq t2 %0 0\n  cbr %2 b1() b3()\nb1():\n  %3 = eq t2 %1 0\n  cbr %3 b2() b3()\nb2():\n  ret 1\nb3():\n  ret %0\n}", u64_bool),
+         words([0xF100001F, 0xFA400820, encode_bcond(0x1, 3), encode_movz(1, 0, 1), ret, ret]),
+         make_map("both", 24, blocks=["block b1 bypassed", "block b2 0xc", "block b3 0x14"], locs=["loc %0 reg x0 [0x0, 0x18)"]), None,
+         [
+             ("second_test_of_another_register", patch({1: 0xFA400840}), None),
+             ("second_test_dropped", patch({1: nop}), None),
+             ("second_test_under_the_other_condition", patch({1: 0xFA401820}), None),
+             ("second_test_joined_by_or", patch({1: 0xFA401824}), None),
+         ]),
+        ("panic_block", make_ir("fn @0 bound(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = lt t2 %0 %1\n  cbr %2 b1() b2()\nb1():\n  %3 = add.wrap t0 %0 %1\n  ret %3\nb2():\n  panic.bounds () !0\n  unreachable\n}", u64_bool, "site 0 \"a.stv\" 1 1 bound"),
+         words([encode_cmp_reg(1, 0, 1), encode_bcond(0x2, 3), encode_add_reg(1, 0, 0, 1), ret, encode_brk(0x100)]),
+         make_map("bound", 20, blocks=["block b1 0x8", "block b2 0x10"], locs=["loc %0 reg x0 [0x0, 0xc)", "loc %1 reg x1 [0x0, 0xc)"]), "stub 0x1010 bounds 0\n",
+         [
+             ("panic_of_another_kind", patch({4: encode_brk(0x101)}), None),
+             ("panic_on_the_other_side", patch({1: encode_bcond(0x3, 3)}), None),
+             ("panic_branch_dropped", patch({1: nop}), None),
+             ("panic_replaced_by_a_return", patch({4: ret}), None),
+         ]),
+        ("place_missing_in_the_map", make_ir("fn @0 kept(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = eq t2 %0 0\n  cbr %2 b1() b2()\nb1():\n  %3 = add.wrap t0 %1 1\n  ret %3\nb2():\n  %4 = sub.wrap t0 %1 %0\n  ret %4\n}", u64_bool),
+         words([encode_cbnz(1, 0, 3), encode_add_imm(1, 0, 1, 1), ret, encode_sub_reg(1, 0, 1, 0), ret]),
+         make_map("kept", 20, blocks=["block b1 0x4", "block b2 0xc"], locs=["loc %0 reg x0 [0x0, 0x4)", "loc %1 reg x1 [0x0, 0x4)"]), None,
+         [
+             ("missing_place_of_a_value_from_another_register", patch({1: encode_add_imm(1, 0, 2, 1)}), None),
+             ("missing_place_operands_swapped", patch({3: encode_sub_reg(1, 0, 0, 1)}), None),
+             ("missing_place_near_a_wrong_one", lambda bs: bs, make_map("kept", 20, blocks=["block b1 0x4", "block b2 0xc"], locs=["loc %0 reg x0 [0x0, 0x4)", "loc %1 reg x1 [0x0, 0x4)", "loc %1 reg x2 [0x8, 0xc)"])),
+         ]),
+        ("equal_to_a_negative_constant", make_ir("fn @0 same(t0) -> t0 {\nb0(%0: t0):\n  %1 = eq t2 %0 -12\n  cbr %1 b1() b2()\nb1():\n  ret 1\nb2():\n  ret 0\n}", s64_bool),
+         words([0xB100301F, encode_bcond(0x1, 3), encode_movz(1, 0, 1), ret, encode_movz(1, 0, 0), ret]),
+         make_map("same", 24, blocks=["block b1 0x8", "block b2 0x10"], locs=["loc %0 reg x0 [0x0, 0x8)"]), None,
+         [
+             ("cmn_constant_off_by_one", patch({0: 0xB100341F}), None),
+             ("cmn_changed_to_cmp", patch({0: 0xF100301F}), None),
+             ("cmn_narrow", patch({0: 0x3100301F}), None),
+             ("cmn_of_another_register", patch({0: 0xB100303F}), None),
+             ("cmn_branch_flipped", patch({1: encode_bcond(0x0, 3)}), None),
+         ]),
+        ("less_than_a_negative_constant", make_ir("fn @0 low(t0) -> t0 {\nb0(%0: t0):\n  %1 = lt t2 %0 -128\n  cbr %1 b1() b2()\nb1():\n  ret 1\nb2():\n  ret 0\n}", s64_bool),
+         words([0xB102001F, encode_bcond(0xA, 3), encode_movz(1, 0, 1), ret, encode_movz(1, 0, 0), ret]),
+         make_map("low", 24, blocks=["block b1 0x8", "block b2 0x10"], locs=["loc %0 reg x0 [0x0, 0x8)"]), None,
+         [
+             ("cmn_unsigned_condition", patch({1: encode_bcond(0x2, 3)}), None),
+             ("cmn_strict_condition", patch({1: encode_bcond(0xC, 3)}), None),
+             ("cmn_sign_condition", patch({1: encode_bcond(0x5, 3)}), None),
+             ("cmn_less_constant_off_by_one", patch({0: 0xB102041F}), None),
+         ]),
+        ("scaled_index", make_ir("fn @0 at(t1, t0) -> t0 {\nb0(%0: t1, %1: t0):\n  %2 = addr.elem t1 %0 %1\n  %3 = load t0 %2\n  ret %3\n}", "type t0 int u 64\ntype t1 ptr const t0"),
+         words([0xF8617800, ret]), make_map("at", 8), None,
+         [
+             ("index_not_scaled", patch({0: 0xF8616800}), None),
+             ("index_and_base_swapped", patch({0: 0xF8607820}), None),
+             ("index_from_the_low_half", patch({0: 0xF861D800}), None),
+             ("index_load_narrow", patch({0: 0xB8617800}), None),
+             ("index_of_another_register", patch({0: 0xF8627800}), None),
+         ]),
+        ("index_below_a_limit", make_ir("fn @0 at(t1, t0) -> t0 {\nb0(%0: t1, %1: t0):\n  check.bounds () %1 512 !0\n  %2 = addr.elem t1 %0 %1\n  %3 = load t0 %2\n  ret %3\n}", "type t0 int u 64\ntype t1 ptr const t0", "site 0 \"a.stv\" 1 1 at"),
+         words([0xF108003F, encode_bcond(0x2, 3), 0xF8617800, ret, encode_brk(0x100)]),
+         make_map("at", 20), "stub 0x1010 bounds 0\n",
+         [
+             ("limit_off_by_one", patch({0: 0xF108043F}), None),
+             ("limit_let_through", patch({1: encode_bcond(0x8, 3)}), None),
+             ("limit_signed", patch({1: encode_bcond(0xA, 3)}), None),
+             ("limit_test_narrow", patch({0: 0x7108003F}), None),
+             ("limit_test_of_the_base", patch({0: 0xF108001F}), None),
+             ("limit_branch_dropped", patch({1: nop}), None),
+         ]),
+        ("constant_kept_in_a_register", make_ir("fn @0 up(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  br b1(%0)\nb1(%2: t0):\n  %3 = lt t2 %2 %1\n  cbr %3 b2() b3()\nb2():\n  %4 = add.wrap t0 %2 7\n  br b1(%4)\nb3():\n  ret %2\n}", u64_bool),
+         words([encode_movz(1, 9, 7), encode_cmp_reg(1, 0, 1), encode_bcond(0x2, 4), encode_add_reg(1, 0, 0, 9), nop, encode_b(-4), ret]),
+         make_map("up", 28, blocks=["block b1 0x4", "block b2 0xc", "block b3 0x18"], locs=["loc %0 reg x0 [0x0, 0x4)", "loc %1 reg x1 [0x0, 0x18)", "loc %2 reg x0 [0x4, 0x1c)"]), None,
+         [
+             ("kept_constant_off_by_one", patch({0: encode_movz(1, 9, 8)}), None),
+             ("kept_constant_never_set", patch({0: nop}), None),
+             ("kept_constant_changed_in_the_loop", patch({4: encode_add_imm(1, 9, 9, 1)}), None),
+             ("kept_constant_overwritten_in_the_loop", patch({4: encode_movz(1, 9, 6)}), None),
+             ("kept_constant_read_from_another_register", patch({3: encode_add_reg(1, 0, 0, 10)}), None),
+             ("kept_constant_overwritten_by_an_argument", patch({4: encode_orr_reg(1, 9, 31, 1)}), None),
+         ]),
     ]
+
+    thread_types = "type t0 int u 64\ntype t1 int u size\ntype t2 ptr mut t0\ntype t3 ref mut t0"
+    thread_block = "  %1 = intrinsic.thread_block t1\n  %2 = cast t2 %1\n  %3 = cast t3 %2\n"
+    mrs_x9 = mrs_tpidr | 9
+    thread_faults = [
+        ("thread_read_only_register", patch({0: 0xD53BD069}), None),
+        ("thread_register_of_the_kernel", patch({0: 0xD538D089}), None),
+        ("thread_flags_instead", patch({0: 0xD53B4209}), None),
+        ("thread_counter_instead", patch({0: 0xD53BE049}), None),
+        ("thread_register_written", patch({0: 0xD51BD049}), None),
+        ("thread_read_into_another_register", patch({0: mrs_tpidr | 10}), None),
+        ("thread_read_dropped", patch({0: nop}), None),
+        ("thread_from_the_platform_register", patch({0: encode_orr_reg(1, 9, 31, 18)}), None),
+    ]
+    cases += [
+        ("thread_word_get", make_ir("fn @0 thread_word_get(t0) -> t0 {\nb0(%0: t0):\n" + thread_block + "  %4 = load t0 %3\n  ret %4\n}", thread_types),
+         words([mrs_x9, encode_ldr_uoff(3, 0, 9, 0), ret]), make_map("thread_word_get", 12), None, thread_faults + [
+             ("thread_word_after_the_first", patch({1: encode_ldr_uoff(3, 0, 9, 1)}), None),
+             ("thread_word_lower_half", patch({1: encode_ldr_uoff(2, 0, 9, 0)}), None),
+             ("thread_address_returned", patch({1: encode_orr_reg(1, 0, 31, 9)}), None),
+             ("thread_word_of_the_argument", patch({1: encode_ldr_uoff(3, 0, 0, 0)}), None),
+         ]),
+        ("thread_word_set", make_ir("fn @0 thread_word_set(t0) {\nb0(%0: t0):\n" + thread_block + "  store () %3 %0\n  ret\n}", thread_types),
+         words([mrs_x9, encode_str_uoff(3, 0, 9, 0), ret]), make_map("thread_word_set", 12), None, thread_faults + [
+             ("thread_store_dropped", patch({1: nop}), None),
+             ("thread_store_to_the_second_word", patch({1: encode_str_uoff(3, 0, 9, 1)}), None),
+             ("thread_store_narrow", patch({1: encode_str_uoff(2, 0, 9, 0)}), None),
+             ("thread_store_of_the_address", patch({1: encode_str_uoff(3, 9, 9, 0)}), None),
+         ]),
+    ]
+
+    x19_slot, x20_slot = "saved x19 [x29-8]", "saved x20 [x29-16]"
+
+    def saved_map(*saved):
+        return make_map("climb", 72, entry_off=20, blocks=["block b1 0x1c", "block b2 0x24", "block b3 0x30"],
+                        locs=["loc %0 reg x0 [0x14, 0x18)", "loc %1 reg x1 [0x14, 0x1c)", "loc %1 reg x20 [0x1c, 0x30)", "loc %2 reg x19 [0x1c, 0x34)"] + list(saved),
+                        frameless=False, locals_sz=16)
+
+    cases.append(
+        ("saved_registers_over_a_loop", make_ir("fn @0 climb(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  br b1(%0)\nb1(%2: t0):\n  %3 = lt t2 %2 %1\n  cbr %3 b2() b3()\nb2():\n  %4 = add.wrap t0 %2 7\n  br b1(%4)\nb3():\n  ret %2\n}", u64_bool),
+         words([stp_fp_lr, mov_fp_sp, encode_sub_imm(1, 31, 31, 16), encode_stur(19, 29, -8), encode_stur(20, 29, -16),
+                encode_orr_reg(1, 19, 31, 0), encode_orr_reg(1, 20, 31, 1),
+                encode_cmp_reg(1, 19, 20), encode_bcond(0x2, 4), encode_add_imm(1, 19, 19, 7), nop, encode_b(-4),
+                encode_orr_reg(1, 0, 31, 19), encode_ldur(19, 29, -8), encode_ldur(20, 29, -16), 0x910003BF, ldp_fp_lr, ret]),
+         saved_map(x19_slot, x20_slot), None,
+         [
+             ("saved_register_not_restored", patch({13: nop}), None),
+             ("second_saved_register_not_restored", patch({14: nop}), None),
+             ("saved_register_restored_from_the_other_slot", patch({13: encode_ldur(19, 29, -16)}), None),
+             ("saved_registers_restored_crosswise", patch({13: encode_ldur(19, 29, -16), 14: encode_ldur(20, 29, -8)}), None),
+             ("saved_register_restored_from_the_link", patch({13: encode_ldur(19, 29, 8)}), None),
+             ("saved_register_never_stored", patch({3: nop}), None),
+             ("another_register_stored", patch({3: encode_stur(21, 29, -8)}), None),
+             ("both_registers_stored_in_one_slot", patch({4: encode_stur(20, 29, -8)}), None),
+             ("slot_overwritten_in_the_loop", patch({10: encode_stur(0, 29, -8)}), None),
+             ("slot_half_overwritten_in_the_loop", patch({10: 0xB81F83A0}), None),
+             ("register_without_a_slot_changed_in_the_loop", patch({10: encode_orr_reg(1, 21, 31, 0)}), None),
+             ("saved_register_restored_in_the_loop", patch({10: encode_ldur(19, 29, -8)}), None),
+             ("other_saved_register_restored_in_the_loop", patch({10: encode_ldur(20, 29, -16)}), None),
+             ("map_with_the_slots_exchanged", patch({}), saved_map("saved x19 [x29-16]", "saved x20 [x29-8]")),
+             ("map_without_a_saved_register", patch({}), saved_map(x19_slot)),
+             ("map_without_saved_registers", patch({}), saved_map()),
+             ("map_with_two_registers_in_one_slot", patch({}), saved_map(x19_slot, "saved x20 [x29-8]")),
+             ("map_with_a_slot_below_the_frame", patch({}), saved_map(x19_slot, "saved x20 [x29-24]")),
+             ("map_with_a_slot_between_two", patch({}), saved_map(x19_slot, "saved x20 [x29-12]")),
+         ]))
+
+    page, touch, rest = 0xD14007FF, 0xF90003FF, encode_sub_imm(1, 31, 31, 128)
+
+    def deep_map(locals_sz=8320, pages=2, left=128):
+        return make_map("deep", 44, entry_off=28, locs=[f"probe fixed unroll pages {pages} rest {left} pc [0x8, 0x1c)"],
+                        frameless=False, locals_sz=locals_sz)
+
+    cases.append(
+        ("frame_with_a_probe_of_each_page", make_ir("fn @0 deep(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = add.wrap t0 %0 %1\n  ret %2\n}", "type t0 int u 64"),
+         words([stp_fp_lr, mov_fp_sp, page, touch, page, touch, rest, encode_add_reg(1, 0, 0, 1), 0x910003BF, ldp_fp_lr, ret]),
+         deep_map(), None,
+         [
+             ("first_probe_dropped", patch({3: nop}), None),
+             ("second_probe_dropped", patch({5: nop}), None),
+             ("frame_in_one_leap", patch({2: 0xD1400BFF, 3: nop, 4: nop, 5: nop}), None),
+             ("frame_in_one_leap_and_one_probe", patch({2: 0xD1400BFF, 4: nop, 5: nop}), None),
+             ("step_of_two_pages", patch({2: 0xD1400BFF}), None),
+             ("step_up", patch({2: 0x914007FF}), None),
+             ("probe_before_the_step", patch({2: touch, 3: page}), None),
+             ("probe_of_another_address", patch({5: 0xF900001F}), None),
+             ("rest_of_the_frame_dropped", patch({6: nop}), None),
+             ("rest_of_the_frame_too_small", patch({6: encode_sub_imm(1, 31, 31, 112)}), None),
+             ("probed_frame_not_opened", patch({0: nop}), None),
+             ("probed_frame_not_released", patch({8: nop}), None),
+             ("map_with_one_page_less", patch({}), deep_map(4224, 1)),
+             ("map_with_one_page_more", patch({}), deep_map(12416, 3)),
+         ]))
 
     trap_ir = make_ir(
         "fn @0 checked_add(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = add t0 %0 %1 !0\n  ret %2\n}\n"
@@ -570,9 +1105,12 @@ def main():
         ("comparison_of_two_types", u64_u32, [0xEB02001F, 0x9A813000, ret],
          "(t0, t0, t0) -> t0 {\nb0(%0: t0, %1: t0, %2: t0):\n  %3 = lt t2 %0 %2\n  %4 = select t0 %3 %0 %1\n  ret %4\n}",
          "(t0, t0, t1) -> t0 {\nb0(%0: t0, %1: t0, %2: t1):\n  %3 = lt t2 %0 %2\n  %4 = select t0 %3 %0 %1\n  ret %4\n}"),
-        ("comparison_of_two_literals", u64_u32, [0xD2800020, ret],
+        ("comparison_of_two_literals", u64_u32, [0xD2800000, ret],
+         "() -> t0 {\nb0():\n  ret 0\n}",
+         "() -> t0 {\nb0():\n  %0 = lt t2 -1 2\n  %1 = cast t0 %0\n  ret %1\n}"),
+        ("comparison_of_two_large_literals", u64_u32, [0xD2800020, ret],
          "() -> t0 {\nb0():\n  ret 1\n}",
-         "() -> t0 {\nb0():\n  %0 = lt t2 1 2\n  %1 = cast t0 %0\n  ret %1\n}"),
+         "() -> t0 {\nb0():\n  %0 = lt t2 18446744073709551615 2\n  %1 = cast t0 %0\n  ret %1\n}"),
         ("store_through_an_integer", u64_u32, [0xF9000001, ret],
          "(t3, t0) {\nb0(%0: t3, %1: t0):\n  store () %0 %1\n  ret\n}",
          "(t0, t0) {\nb0(%0: t0, %1: t0):\n  store () %0 %1\n  ret\n}"),
@@ -607,10 +1145,12 @@ def main():
          None),
     ]
 
+    cases += split_cases() + field_cases()
     total = 0
     refused = 0
     passed_clean = 0
-    bases = len(cases) + len(typed_cases) + 1
+    with_calls = call_cases()
+    bases = len(cases) + len(typed_cases) + len(with_calls) + 1
     with tempfile.TemporaryDirectory() as td:
         for name, ir_text, code_bytes, map_text, trap_text, mutations in cases:
             ir_path = os.path.join(td, f"{name}.ir")
@@ -661,6 +1201,26 @@ def main():
                 print(f"PLANTED {rname} REFUSED {mout}")
             else:
                 print(f"PLANTED {rname} ACCEPTED {mout}")
+        for name, ir_text, code_bytes, call_map, shown, faults in with_calls:
+            ir_path = os.path.join(td, f"{name}.ir")
+            with open(ir_path, "w") as f:
+                f.write(ir_text)
+            ok, out = run_checker(exe, ir_path, code_bytes, call_map, calls=True)
+            ok = ok and out.endswith(shown + " by=calls")
+            if ok:
+                passed_clean += 1
+            print(f"BASE {name} {'OK' if ok else 'SKIP'} {out}")
+            for fault, edits, fault_map, traps in faults:
+                total += 1
+                changed = patch(edits)(code_bytes)
+                if edits and changed == code_bytes:
+                    sys.exit(f"planted: {name} {fault} changes nothing")
+                mok, mout = run_checker(exe, ir_path, changed, fault_map or call_map, traps, calls=True)
+                if not mok:
+                    refused += 1
+                    print(f"PLANTED {name}.{fault} REFUSED {mout}")
+                else:
+                    print(f"PLANTED {name}.{fault} ACCEPTED {mout}")
         ir_path = os.path.join(td, "linked.ir")
         with open(ir_path, "w") as f:
             f.write(trap_ir)
@@ -677,7 +1237,7 @@ def main():
             else:
                 print(f"PLANTED {name} ACCEPTED {mout}")
     print(f"PLANTED_SUMMARY refused={refused} total={total} base_ok={passed_clean}/{bases}")
-    if refused != total or passed_clean != bases:
+    if total == 0 or refused != total or passed_clean != bases:
         sys.exit(1)
 
 

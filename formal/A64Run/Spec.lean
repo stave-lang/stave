@@ -30,6 +30,29 @@ def at64 : Val → BitVec 64
 
 end Val
 
+def step (s : State) : StepOut :=
+  if !isAligned s.pc 4 then
+    .fault .pcAlign s
+  else
+    match s.readU32 s.pc with
+    | none => .fault (.memUnmapped s.pc) s
+    | some w =>
+      match decode w with
+      | none => .unmodeled w s
+      | some i => execInstr s w i
+
+theorem step_eq {s : State} (h : ∀ w, s.readU32 s.pc = some w → decode w = none → decodeVec w = none ∧ decodeQuad w = none) :
+    step s = A64.step s := by
+  unfold step A64.step
+  split
+  · rfl
+  · cases hr : s.readU32 s.pc with
+    | none => simp only
+    | some w =>
+      cases hd : decode w with
+      | none => simp only [hd, (h w hr hd).1, (h w hr hd).2]
+      | some i => simp only [hd]
+
 def next1 (s : State) : Option State :=
   match step s with
   | .next t => some t

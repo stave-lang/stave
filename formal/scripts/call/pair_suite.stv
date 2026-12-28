@@ -1,0 +1,27 @@
+import std.env;
+import std.io;
+
+pub rec fn pair_low(p: &mut u64, n: u64, b: u64, c: u64, d: u64, e: u64, k: u64) -> u64 {
+    let mut x: u64 = k;
+    let r = pair_high(&mut x, n);
+    return (r ^ x) +% n;
+}
+
+pub rec fn pair_high(p: &mut u64, n: u64) -> u64 {
+    if n == 0 {
+        return n;
+    }
+    let v = *p;
+    return pair_low(p, n -% 1, 0, 0, 0, 0, v) ^ n;
+}
+
+fn main() -> i32 {
+    let n = env.count();
+    let mut x: u64 = 3;
+    let at_low: [fn(&mut u64, u64, u64, u64, u64, u64, u64) -> u64; 1] = [pair_low];
+    let at_high: [fn(&mut u64, u64) -> u64; 1] = [pair_high];
+    let r = at_low[n - 1](&mut x, 5, 1, 2, 3, 4, 9);
+    let s = at_high[n - 1](&mut x, 4);
+    io.print(f"{r} {s} {x}\n");
+    return 0;
+}

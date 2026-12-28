@@ -14,6 +14,21 @@ static void put(uint32_t w) {
     word[words++] = w;
 }
 
+static void threads(void) {
+    static const uint32_t text[] = {0xd53bd049u, 0xd51bd040u, 0xd53bd040u, 0xd51bd049u, 0xd65f03c0u};
+    uint32_t *code = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (code == MAP_FAILED)
+        return;
+    memcpy(code, text, sizeof text);
+    __builtin___clear_cache((char *)code, (char *)code + sizeof text);
+    if (mprotect(code, 4096, PROT_READ | PROT_EXEC))
+        return;
+    Fn f;
+    memcpy(&f, &code, sizeof f);
+    for (int i = 0; i < ROWS; i++)
+        printf("tls %x %llx %llx\n", text[2], (unsigned long long)row[i][0], (unsigned long long)f(row[i][0], 0, 0, 0));
+}
+
 static uint64_t next(uint64_t *s) {
     *s ^= *s << 13;
     *s ^= *s >> 7;
@@ -79,5 +94,6 @@ int main(void) {
             printf(" %llx", (unsigned long long)f(row[j][0], row[j][1], row[j][2], row[j][3]));
         printf("\n");
     }
+    threads();
     return 0;
 }

@@ -37,6 +37,11 @@ structure Prog.Ok (P : Prog Reg) : Prop where
 
 def Below (P : Prog Reg) (top : Nat) (x : BitVec 64) : Prop := P.lo ≤ x.toNat + P.guard ∧ x.toNat < top
 
+def Low (P : Prog Reg) (top : Nat) (x : BitVec 64) : Prop :=
+  P.lo ≤ x.toNat + P.guard ∧ (x.toNat < P.lo ∨ x.toNat < top)
+
+def Touch (r : Ir.Region) (x : BitVec 64) : Prop := r.has x 1 = true ∨ (r.size = 0 ∧ x = r.base)
+
 structure MemOk (P : Prog Reg) (top : Nat) (m : Mem) (g : X64.MemFn) : Prop where
   ok : m.Ok
   code : CodeLoaded P.code g
@@ -46,17 +51,20 @@ structure MemOk (P : Prog Reg) (top : Nat) (m : Mem) (g : X64.MemFn) : Prop wher
   guard : ∀ x : BitVec 64, P.InGuard x → g x = none
   off : ∀ r ∈ m.live, ∀ x : BitVec 64, r.has x 1 = true →
     ¬ Below P top x ∧ (r.kind ≠ .text → P.code.inBounds x 1 = false)
+  bare : ∀ r ∈ m.live, r.size = 0 → ¬ Low P top r.base
 
 def outSize (M : Module) (f : FnId) : Nat := (((M.head? f).bind (·.ret)).map fun t => (M.tab.types.lay t).size).getD 0
 
 def Fresh (m0 : Mem) (g0 : X64.MemFn) (m : Mem) : Prop :=
-  ∀ r ∈ m.live, r ∈ m0.live ∨ ∀ x : BitVec 64, r.has x 1 = true → g0 x = none ∨ ∃ q ∈ m0.live, q.has x 1 = true
+  ∀ r ∈ m.live, r ∈ m0.live ∨ ∀ x : BitVec 64, Touch r x → g0 x = none ∨ ∃ q ∈ m0.live, q.has x 1 = true
 
 def Maps (m0 : Mem) (g0 g : X64.MemFn) : Prop :=
   ∀ (x : BitVec 64) (b : BitVec 8), g0 x = some b → (∀ r ∈ m0.live, r.has x 1 = false) → ∃ c : BitVec 8, g x = some c
 
 theorem MemOk.less {P : Prog Reg} {t u : Nat} {m : Mem} {g : X64.MemFn} (h : MemOk P t m g) (k : u ≤ t) : MemOk P u m g :=
-  { h with off := fun r hr x hx => ⟨fun hb => (h.off r hr x hx).1 ⟨hb.1, Nat.lt_of_lt_of_le hb.2 k⟩, (h.off r hr x hx).2⟩ }
+  { h with
+    off := fun r hr x hx => ⟨fun hb => (h.off r hr x hx).1 ⟨hb.1, Nat.lt_of_lt_of_le hb.2 k⟩, (h.off r hr x hx).2⟩
+    bare := fun r hr hz hb => h.bare r hr hz ⟨hb.1, hb.2.imp_right fun h1 => Nat.lt_of_lt_of_le h1 k⟩ }
 
 theorem has_byte {m : Mem} (h : m.Ok) {r : Ir.Region} (hr : r ∈ m.live) {i : Nat} (hi : i < r.size) :
     r.has (r.base + BitVec.ofNat 64 i) 1 = true := by
@@ -81,7 +89,18 @@ theorem MemOk.live_mapped {P : Prog Reg} {t : Nat} {m : Mem} {g : X64.MemFn} (h 
 
 theorem MemOk.fresh {P : Prog Reg} {t : Nat} {m0 m : Mem} {g0 g : X64.MemFn} {u : Nat}
     (h : MemOk P t m0 g0) (ht : t ≤ P.hi) (k : MemOk P u m g) (hf : Fresh m0 g0 m) : MemOk P t m g := by
-  refine { k with off := fun r hr x hx => ⟨fun hb => ?_, (k.off r hr x hx).2⟩ }
+  refine { k with off := fun r hr x hx => ⟨fun hb => ?_, (k.off r hr x hx).2⟩, bare := fun r hr hz hb => ?_ }
+  rotate_left
+  · rcases hf r hr with h1 | h1
+    · exact h.bare r h1 hz hb
+    · by_cases h3 : P.lo ≤ r.base.toNat
+      · have hb2 : r.base.toNat < t := by have := hb.2; omega
+        rcases h1 _ (.inr ⟨hz, rfl⟩) with h4 | ⟨q, hq, h4⟩
+        · obtain ⟨c, hc⟩ := h.stack _ h3 (Nat.lt_of_lt_of_le hb2 ht)
+          rw [h4] at hc
+          cases hc
+        · exact (h.off q hq _ h4).1 ⟨hb.1, hb2⟩
+      · exact k.bare r hr hz ⟨hb.1, .inl (by omega)⟩
   rcases hf r hr with h1 | h1
   · exact (h.off r h1 x hx).1 hb
   · have h2 := (k.off r hr x hx).1
@@ -91,7 +110,7 @@ theorem MemOk.fresh {P : Prog Reg} {t : Nat} {m0 m : Mem} {g0 g : X64.MemFn} {u 
       · obtain ⟨c, hc⟩ := k.live_mapped hr hx
         rw [k.guard x ⟨hb.1, by omega⟩] at hc
         cases hc
-    rcases h1 x hx with h4 | ⟨q, hq, h4⟩
+    rcases h1 x (.inl hx) with h4 | ⟨q, hq, h4⟩
     · obtain ⟨c, hc⟩ := h.stack x h3 (Nat.lt_of_lt_of_le hb.2 ht)
       rw [h4] at hc
       cases hc
@@ -166,7 +185,7 @@ theorem MemOk.store {P : Prog Reg} (hP : P.Ok) {t : Nat} {m : Mem} {g : X64.MemF
     unfold Below
     rw [off_add hf hj]
     omega
-  refine ⟨h.ok, ?_, h.text, ?_, ?_, ?_, h.off⟩
+  refine ⟨h.ok, ?_, h.text, ?_, ?_, ?_, h.off, h.bare⟩
   · intro i hi
     rw [store_other _ _ _ _ ?_]
     · exact h.code i hi

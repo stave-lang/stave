@@ -106,9 +106,10 @@ theorem codeLoaded_of_mem_eq_code {c : Code} {a b : A64.State}
 theorem frameMapped_of_mem_eq {L : Layout} {a b : A64.State}
     (hFM : FrameMapped L a)
     (heq : ∀ i : Nat, i < L.frameSpan.size →
-      b.mem (L.frameSpan.base + BitVec.ofNat 64 i) = a.mem (L.frameSpan.base + BitVec.ofNat 64 i)) :
+      b.mem (L.frameSpan.base + BitVec.ofNat 64 i) = a.mem (L.frameSpan.base + BitVec.ofNat 64 i))
+    (hsys : b.sysregs = a.sysregs) :
     FrameMapped L b := by
-  intro i hi
+  refine ⟨fun i hi => ?_, by rw [hsys]; exact hFM.block⟩
   rw [heq i hi]
   exact hFM i hi
 
@@ -117,11 +118,11 @@ theorem isConstSpDelta_frameAddrRel_eq (fm : FrameMode) (spVarId fpVarId : Nat) 
     spDeltaWithFp fm spVarId fpVarId e = frameAddrRel fm spVarId fpVarId e := by
   cases fm with
   | frameless => exact absurd rfl hfm
-  | leafFrame _ => rfl
+  | leafFrame _ _ => rfl
 
-theorem frameAddrRel_eval {fm : FrameMode} {locals spVarId fpVarId : Nat}
+theorem frameAddrRel_eval {fm : FrameMode} {locals spVarId fpVarId : Nat} {hls : Holes}
     {L : Layout} {c : Code} {ρ : SymEnv} {e : SymExpr} {rel : Int}
-    (hfm : fm = .leafFrame locals)
+    (hfm : fm = .leafFrame locals hls)
     (hLfm : L.frameMode = fm)
     (hLOk : L.Ok c)
     (hsp : ρ.vars spVarId = L.entrySp)
@@ -246,8 +247,8 @@ theorem spDeltaWithFp_eval {fm : FrameMode} {spVarId fpVarId : Nat}
           simp [evalSymExpr, evalSymBin, A64.State.maskWidth, hsp, hneg, BitVec.sub_eq_add_neg]
         · rw [ite_eq_right h1] at hd; cases hd
     | _ => rw [hs] at hd; cases hd
-  | leafFrame locals =>
-    have hLfm' : L.frameMode = .leafFrame locals := hLfm.trans h
+  | leafFrame locals hls =>
+    have hLfm' : L.frameMode = .leafFrame locals hls := hLfm.trans h
     unfold spDeltaWithFp at hd; rw [h] at hd
     exact frameAddrRel_eval rfl hLfm' hLOk hsp (hfp (by intro hc; rw [h] at hc; cases hc)) hd
 
@@ -262,10 +263,10 @@ theorem classifyAddr_frame_contains {fm : FrameMode} {spVarId fpVarId : Nat}
   cases h : fm with
   | frameless =>
     rw [h] at hcls; simp [classifyAddr] at hcls
-  | leafFrame locals =>
+  | leafFrame locals hls =>
     rw [h] at hcls
     unfold classifyAddr at hcls
-    cases hrel : frameAddrRel (.leafFrame locals) spVarId fpVarId addr with
+    cases hrel : frameAddrRel (.leafFrame locals hls) spVarId fpVarId addr with
     | none => rw [hrel] at hcls; simp at hcls
     | some rel =>
       rw [hrel] at hcls
@@ -275,12 +276,16 @@ theorem classifyAddr_frame_contains {fm : FrameMode} {spVarId fpVarId : Nat}
         simp only [Bool.and_eq_true, decide_eq_true_eq] at hbounds
         have hm := hLOk.2.2.2.2.2.2.2.2.2.2
         rw [hLfm, h] at hm
-        have hLfm' : L.frameMode = .leafFrame locals := hLfm.trans h
+        split at hcls
+        rotate_left
+        · split at hcls <;> cases hcls
+        rename_i hap
+        have hLfm' : L.frameMode = .leafFrame locals hls := hLfm.trans h
         have heval := frameAddrRel_eval rfl hLfm' hLOk hsp (hfp (by intro hc; rw [h] at hc; cases hc)) hrel
         have hlo : -((16 + locals : Nat) : Int) ≤ rel := hbounds.1
         have hhi : rel + (nbytes : Int) ≤ -16 := hbounds.2
         have hfb := hm.2.2.2.1
-        have h16 := hm.2.2.2.2
+        have h16 := hm.2.2.2.2.1
         have hspLt := L.entrySp.isLt
         have htoNat : ((L.entrySp + BitVec.ofInt 64 rel).toNat : Int) = (L.entrySp.toNat : Int) + rel := by
           rw [BitVec.toNat_add, BitVec.toNat_ofInt]
@@ -291,7 +296,9 @@ theorem classifyAddr_frame_contains {fm : FrameMode} {spVarId fpVarId : Nat}
         have hbase_le : L.frameSpan.base.toNat ≤ (L.entrySp + BitVec.ofInt 64 rel).toNat := by omega
         have hhi_le : (L.entrySp + BitVec.ofInt 64 rel).toNat + nbytes ≤ L.frameSpan.base.toNat + locals := by omega
         have h64_le : (L.entrySp + BitVec.ofInt 64 rel).toNat + nbytes ≤ 2 ^ 64 := by omega
-        exact ⟨⟨hbase_le, decide_eq_true hhi_le⟩, h64_le⟩
+        refine ⟨⟨hbase_le, decide_eq_true hhi_le⟩, h64_le, ?_⟩
+        rw [hm.2.2.2.2.2.1]
+        exact Holes.apart_move hap (by omega)
       · cases hcls
 
 theorem spDelta_mod16_align {entrySp : BitVec 64} {d : Int}
@@ -339,9 +346,9 @@ theorem isConstSpDelta_eval_eq {ρ : SymEnv} {e : SymExpr} {spVarId : Nat} {d : 
       · rw [ite_eq_right h1] at h; cases h
   | _ => rw [hs] at h; cases h
 
-theorem frameAddrRel_eval_entrySp_int {fm : FrameMode} {locals spVarId fpVarId : Nat}
+theorem frameAddrRel_eval_entrySp_int {fm : FrameMode} {locals spVarId fpVarId : Nat} {hls : Holes}
     {L : Layout} {c : Code} {ρ : SymEnv} {e : SymExpr} {rel : Int}
-    (hfm : fm = .leafFrame locals)
+    (hfm : fm = .leafFrame locals hls)
     (hLfm : L.frameMode = fm)
     (hLOk : L.Ok c)
     (hsp : ρ.vars spVarId = L.entrySp)

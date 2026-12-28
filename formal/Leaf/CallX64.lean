@@ -20,6 +20,8 @@ def place (g : X64.State) : Loc X64.Reg → Option (BitVec 64)
 def InOut (P : Prog X64.Reg) (M : Module) (f : FnId) (a0 : X64.State) (x : BitVec 64) : Prop :=
   ∃ r, (P.abi f).out = some r ∧ ∃ i, i < outSize M f ∧ x = a0.gprs r + BitVec.ofNat 64 i
 
+def Block (m : Mem) (a : X64.State) : Prop := a.fs = m.thread
+
 structure Enter (P : Prog X64.Reg) (M : Module) (f : FnId) (args : List Val) (m : Mem) (a : X64.State) : Prop where
   head : ∃ h b, M.head? f = some h ∧ M.block? f 0 = some b ∧ h.hasBody = true ∧ h.variadic = false ∧
     b.params.map Prod.snd = h.params ∧
@@ -31,8 +33,10 @@ structure Enter (P : Prog X64.Reg) (M : Module) (f : FnId) (args : List Val) (m 
   high : P.top f (sp a).toNat ≤ P.hi
   mem : MemOk P (P.top f (sp a).toNat) m a.mem
   back : P.loops f = false → ∀ r, X64.load64 a.mem (sp a) = some r → (P.body f).inBounds r 1 = false
-  out : ∀ x, InOut P M f a x → (∃ b : BitVec 8, a.mem x = some b) ∧ ¬ Below P (P.top f (sp a).toNat) x ∧
-    P.code.inBounds x 1 = false ∧ ∀ r ∈ m.live, r.has x 1 = false
+  out : (∀ r, (P.abi f).out = some r → (a.gprs r).toNat + outSize M f ≤ 2 ^ 64) ∧
+    ∀ x, InOut P M f a x → (∃ b : BitVec 8, a.mem x = some b) ∧ ¬ Below P (P.top f (sp a).toNat) x ∧
+      P.code.inBounds x 1 = false ∧ ∀ r ∈ m.live, r.has x 1 = false
+  block : Block m a
 
 structure Leave (P : Prog X64.Reg) (M : Module) (f : FnId) (m0 : Mem) (a0 : X64.State) (v : Option Val) (m : Mem)
     (a : X64.State) : Prop where
@@ -52,6 +56,8 @@ structure Leave (P : Prog X64.Reg) (M : Module) (f : FnId) (m0 : Mem) (a0 : X64.
     | _, _ => False
   kept : ∀ (x : BitVec 64) (b : BitVec 8), a0.mem x = some b → ¬ Below P (P.top f (Leaf.X.sp a0).toNat) x →
     (∀ r ∈ m0.live, r.has x 1 = false) → ¬ InOut P M f a0 x → a.mem x = some b
+  fs : a.fs = a0.fs
+  thread : m.thread = m0.thread
 
 def Trapped (P : Prog X64.Reg) (k : Ir.TrapKind) (st : Option Nat) (m : Mem) (a : X64.State) : Prop :=
   CodeLoaded P.code a.mem ∧ MemAgree m a.mem ∧
@@ -106,6 +112,11 @@ structure InFrame (P : Prog X64.Reg) (M : Module) (f : FnId) (sv : List (X64.Reg
   maps : Maps m0 a0.mem a.mem
   kept : ∀ (x : BitVec 64) (b : BitVec 8), a0.mem x = some b → ¬ Below P (P.top f (sp a0).toNat) x →
     (∀ r ∈ m0.live, r.has x 1 = false) → ¬ InOut P M f a0 x → a.mem x = some b
+  fs : a.fs = a0.fs
+  thread : m.thread = m0.thread
+
+theorem InFrame.block {P : Prog X64.Reg} {M : Module} {f : FnId} {sv : List (X64.Reg × Nat)} {m0 m : Mem} {a0 a : X64.State}
+    (F : InFrame P M f sv m0 a0 m a) (h : Block m0 a0) : Block m a := F.fs.trans (Eq.trans h F.thread.symm)
 
 theorem Leave.word {P : Prog X64.Reg} (hP : P.Ok) {M : Module} {g : FnId} {t : Nat} {m0 m : Mem} {b0 b : X64.State}
     {v : Option Val} (h : MemOk P t m0 b0.mem) (ht : t ≤ P.hi) (L : Leave P M g m0 b0 v m b)
@@ -145,7 +156,7 @@ theorem InFrame.call {P : Prog X64.Reg} (hP : P.Ok) {M : Module} {f g : FnId} {s
     omega
   have h8 : (sp a0 - 8#64).toNat = (sp a0).toNat - 8 := hsub 8 (by omega)
   have hbp : X64.Reg.rbp ∈ calleeSaved := by decide
-  refine ⟨(L.regs _ hbp).trans F.rbp, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨(L.regs _ hbp).trans F.rbp, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, L.fs.trans F.fs, L.thread.trans F.thread⟩
   · rw [L.word hP F.mem hhi ho hs (by omega) (by omega)]; exact F.old
   · rw [L.word hP F.mem hhi ho hs (by omega) (by omega)]; exact F.ret
   · intro p hp
@@ -174,7 +185,7 @@ theorem InFrame.call {P : Prog X64.Reg} (hP : P.Ok) {M : Module} {f g : FnId} {s
           cases hc'
       · rcases F.live q hq with h3 | h3
         · exact .inr ⟨q, h3, h2⟩
-        · exact h3 x h2
+        · exact h3 x (.inl h2)
   · exact fun r hr hk => L.slots r (F.slots r hr hk) hk
   · intro x b hb hn
     obtain ⟨c, hc⟩ := F.maps x b hb hn
@@ -184,7 +195,7 @@ theorem InFrame.call {P : Prog X64.Reg} (hP : P.Ok) {M : Module} {f g : FnId} {s
     | true =>
       rcases F.live r hr with h1 | h1
       · rw [hn r h1] at hz; cases hz
-      · rcases h1 x hz with h2 | ⟨q, hq, h2⟩
+      · rcases h1 x (.inl hz) with h2 | ⟨q, hq, h2⟩
         · rw [hb] at h2; cases h2
         · rw [hn q hq] at h2; cases h2
   · intro x b hb h1 h2 h3
@@ -194,7 +205,7 @@ theorem InFrame.call {P : Prog X64.Reg} (hP : P.Ok) {M : Module} {f g : FnId} {s
       | true =>
         rcases F.live r hr with h5 | h5
         · rw [h2 r h5] at hz; cases hz
-        · rcases h5 x hz with h6 | ⟨q, hq, h6⟩
+        · rcases h5 x (.inl hz) with h6 | ⟨q, hq, h6⟩
           · rw [hb] at h6; cases h6
           · rw [h2 q hq] at h6; cases h6
     · obtain ⟨r, hr, _⟩ := h4
@@ -204,7 +215,7 @@ theorem InFrame.call {P : Prog X64.Reg} (hP : P.Ok) {M : Module} {f g : FnId} {s
 theorem InFrame.store {P : Prog X64.Reg} (hP : P.Ok) {M : Module} {f : FnId} {sv : List (X64.Reg × Nat)} {m0 m : Mem}
     {a0 a b : X64.State} (F : InFrame P M f sv m0 a0 m a) (hhi : P.top f (sp a0).toNat ≤ P.hi) {x v : BitVec 64}
     (h1 : P.lo ≤ x.toNat) (h2 : x.toNat + 16 ≤ (sp a0).toNat) (hv : ∀ p ∈ sv, x.toNat + 16 + p.2 ≤ (sp a0).toNat)
-    (hm : b.mem = X64.storeRaw a.mem .q x v) (hr : ∀ r ∈ calleeSaved, b.gprs r = a.gprs r) :
+    (hm : b.mem = X64.storeRaw a.mem .q x v) (hr : ∀ r ∈ calleeSaved, b.gprs r = a.gprs r) (hfs : b.fs = a.fs) :
     InFrame P M f sv m0 a0 m b := by
   have hh := hP.hi
   have ht : P.top f (sp a0).toNat = (sp a0).toNat + 8 + (P.abi f).stack := rfl
@@ -215,7 +226,7 @@ theorem InFrame.store {P : Prog X64.Reg} (hP : P.Ok) {M : Module} {f : FnId} {sv
     omega
   have h8 : (sp a0 - 8#64).toNat = (sp a0).toNat - 8 := hsub 8 (by omega)
   have hbp : X64.Reg.rbp ∈ calleeSaved := by decide
-  refine ⟨(hr _ hbp).trans F.rbp, ?_, ?_, ?_, ?_, ?_, F.live, F.slots, ?_, ?_⟩
+  refine ⟨(hr _ hbp).trans F.rbp, ?_, ?_, ?_, ?_, ?_, F.live, F.slots, ?_, ?_, hfs.trans F.fs, F.thread⟩
   · rw [hm, load64_other (.inr (by omega)) (by omega) (by omega)]; exact F.old
   · rw [hm, load64_other (.inr (by omega)) (by omega) (by omega)]; exact F.ret
   · intro p hp
@@ -240,10 +251,10 @@ theorem InFrame.store {P : Prog X64.Reg} (hP : P.Ok) {M : Module} {f : FnId} {sv
 
 theorem InFrame.regs_only {P : Prog X64.Reg} {M : Module} {f : FnId} {sv : List (X64.Reg × Nat)} {m0 m : Mem}
     {a0 a b : X64.State} (F : InFrame P M f sv m0 a0 m a) (hm : b.mem = a.mem)
-    (hr : ∀ r ∈ calleeSaved, b.gprs r = a.gprs r) : InFrame P M f sv m0 a0 m b := by
+    (hr : ∀ r ∈ calleeSaved, b.gprs r = a.gprs r) (hfs : b.fs = a.fs) : InFrame P M f sv m0 a0 m b := by
   have hbp : X64.Reg.rbp ∈ calleeSaved := by decide
   exact ⟨(hr _ hbp).trans F.rbp, hm ▸ F.old, hm ▸ F.ret, fun p hp => hm ▸ F.saved p hp,
     fun r h1 h2 => (hr r (List.mem_cons_of_mem _ h1)).trans (F.regs r h1 h2), hm ▸ F.mem, F.live, F.slots, hm ▸ F.maps,
-    fun x c h1 h2 h3 h4 => hm ▸ F.kept x c h1 h2 h3 h4⟩
+    fun x c h1 h2 h3 h4 => hm ▸ F.kept x c h1 h2 h3 h4, hfs.trans F.fs, F.thread⟩
 
 end Leaf.X

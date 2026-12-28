@@ -11,7 +11,7 @@ def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
 
 def resultConsts : List Name := [``Ir.Gives, ``Ir.Code.Spec]
 
-def runConsts : List Name := [``Ir.step, `A64.step]
+def runConsts : List Name := [``Ir.step, `A64.step, `A64Run.step]
 
 def liftConsts : List Name := [`A64Stave.Same, `A64Stave.Refined, `A64Run.Returns, `A64Stave.Endless]
 

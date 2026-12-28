@@ -135,7 +135,7 @@ private theorem wbHasAlias_map_eq (ρ : SymEnv) (rt : A64.Reg) (wb : Option (A64
     A64.wbHasAlias rt (wb.map (fun p => (p.1, evalSymExpr ρ p.2))) = wbHasAlias rt wb := by
   cases wb <;> rfl
 
-private theorem hmw_write_eq (ρ : SymEnv) (mem : BitVec 64 → Option (BitVec 8))
+theorem hmw_write_eq (ρ : SymEnv) (mem : BitVec 64 → Option (BitVec 8))
     (mw1 mw2 : A64.MemWidth) (a1 a2 v1 v2 : SymExpr)
     (ha : evalSymExpr ρ a1 = evalSymExpr ρ a2) (hm : mw1 = mw2)
     (hv : writeValEq mw1 v1 v2 = true) :
@@ -152,7 +152,7 @@ private theorem checkMapped_frame_ok {L : Layout} {c : Code} {a : A64.State}
     A64.checkMapped a addr n = true :=
   frame_bytes_mapped hOk hFM hcont
 
-private theorem irMem_write_mapped {L : Layout} {c : Code} {ρ : SymEnv} {a : A64.State} {mid : Nat}
+theorem irMem_write_mapped {L : Layout} {c : Code} {ρ : SymEnv} {a : A64.State} {mid : Nat}
     {addr : BitVec 64} {n : Nat}
     (hOk : L.Ok c)
     (hmir : ∀ p : BitVec 64, L.localsSpan.contains p 1 = false → a.mem p = ρ.memAt mid p)
@@ -169,7 +169,7 @@ private theorem irMem_write_mapped {L : Layout} {c : Code} {ρ : SymEnv} {a : A6
   obtain ⟨b, hb⟩ := hmap j hj
   exact ⟨b, (hmir _ hnot_loc).trans hb⟩
 
-private theorem frame_load_readMem {L : Layout} {c : Code} {spVarId fpVarId : Nat}
+theorem frame_load_readMem {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     {initRegs : Fin 31 → SymExpr} {ρ : SymEnv} {ss : SymState} {a : A64.State}
     {eff : SymExpr} {mw : A64.MemWidth} {signed : Bool} {wd : A64.Width} {v : SymExpr}
     (hOk : L.Ok c)
@@ -181,9 +181,9 @@ private theorem frame_load_readMem {L : Layout} {c : Code} {spVarId fpVarId : Na
     (hlook : lookupFrameLoad L.frameMode spVarId fpVarId ss.writes eff mw signed wd = some v) :
     (if signed then A64.readMemSigned a mw wd (evalSymExpr ρ eff)
      else A64.readMem a mw (evalSymExpr ρ eff)) = some (evalSymExpr ρ v) := by
-  obtain ⟨locals, ra, hfm, hr, hlo, hhi, hcont⟩ :=
+  obtain ⟨locals, hls, ra, hfm, hr, hlo, hhi, hcont⟩ :=
     classifyAddr_frame_spec rfl hOk hsp_var hfp_var hcl
-  exact hrel.2.2.2.2.2.2.2.1 eff ra mw signed wd v hwd hr (by rw [hfm]; exact hlo) hhi hcont hlook
+  exact hrel.2.2.2.2.2.2.2.1.load hfm rfl hOk hsp_var (hfp_var (by rw [hfm]; exact nofun)) eff ra mw signed wd v hwd hr (by rw [hfm]; exact hlo) hhi hcont hlook
 
 theorem symStepA64_ldr_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     {initRegs : Fin 31 → SymExpr} {ρ : SymEnv} {ss s' : SymState} {a : A64.State}
@@ -244,7 +244,7 @@ theorem symStepA64_ldr_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
       obtain ⟨ir, hir, hid, haddr, hmw⟩ := readsCovered_mem hcov hmem_rd
       have haddr' : evalSymExpr ρ eff = evalSymExpr ρ ir.addr :=
         (eval_simpConst ρ eff).symm.trans haddr
-      have ⟨_, hrm⟩ := readMem_irMem_eq_sym (signed := false) (wd := mw.toWidth) hOk hrel.2.2.2.2.1 ⟨ir, hir, hid, haddr', hmw⟩ hmem_step.2.2.2 hread_disj
+      have ⟨_, hrm⟩ := readMem_irMem_eq_sym (signed := false) (wd := mw.toWidth) hOk hrel.2.2.2.2.1 ⟨ir, hir, hid, haddr', hmw⟩ hmem_step.2.2.2.1 hread_disj
       simp only [Bool.false_eq_true, ite_false] at hrm
       refine ⟨_, ?_, ((hrel.applyWb wb).with_reads (rdLog :: (symApplyWb ss wb).reads)).writeGpr_advance rt mw.toWidth _ _ rfl, ?_⟩
       · unfold A64.execInstr; rw [hEA]
@@ -312,7 +312,7 @@ theorem symStepA64_ldrs_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
       obtain ⟨ir, hir, hid, haddr, hmw⟩ := readsCovered_mem hcov hmem_rd
       have haddr' : evalSymExpr ρ eff = evalSymExpr ρ ir.addr :=
         (eval_simpConst ρ eff).symm.trans haddr
-      have ⟨_, hrm⟩ := readMem_irMem_eq_sym (signed := true) (wd := wd) hOk hrel.2.2.2.2.1 ⟨ir, hir, hid, haddr', hmw⟩ hmem_step.2.2.2 hread_disj
+      have ⟨_, hrm⟩ := readMem_irMem_eq_sym (signed := true) (wd := wd) hOk hrel.2.2.2.2.1 ⟨ir, hir, hid, haddr', hmw⟩ hmem_step.2.2.2.1 hread_disj
       simp only [ite_true] at hrm
       refine ⟨_, ?_, ((hrel.applyWb wb).with_reads (rdLog :: (symApplyWb ss wb).reads)).writeGpr_advance rt wd _ _ rfl, ?_⟩
       · unfold A64.execInstr; rw [hEA]
@@ -360,11 +360,11 @@ theorem symStepA64_str_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
       have hval_eq := hrel.readGpr rt mw.toWidth
       cases sp with
       | frame =>
-        obtain ⟨locals, ra, hfm, hr, hlo, hhi, hcont⟩ :=
+        obtain ⟨locals, hls, ra, hfm, hr, hlo, hhi, hcont⟩ :=
           classifyAddr_frame_spec rfl hOk hsp_var hfp_var hcl
         have hmapped := frame_bytes_mapped hOk hrel.2.2.2.2.2.2.1 hcont
         have hrel1 := (hrel.applyWb wb).write_frame hOk hsp_var
-          (fun l hl => hfp_var (by intro hc; rw [hl] at hc; cases hc))
+          (fun l _ hl => hfp_var (by intro hc; rw [hl] at hc; cases hc))
           mw eff (ss.readGpr rt mw.toWidth) ra locals hfm (by rwa [← hfm]) hlo hhi hcont
         refine ⟨_, ?_, hrel1.advance_only, ?_⟩
         · unfold A64.execInstr; rw [hEA]
@@ -507,9 +507,9 @@ theorem symStepA64_ldp_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
           obtain ⟨ir1, hir1, hid1, ha1, hmw1⟩ := readsCovered_mem hcov hm1
           obtain ⟨ir2, hir2, hid2, ha2, hmw2⟩ := readsCovered_mem hcov hm2
           have ⟨_, hr1⟩ := readMem_irMem_eq_sym (signed := false) (wd := wd) hOk hrel.2.2.2.2.1
-            ⟨ir1, hir1, hid1, (eval_simpConst ρ eff).symm.trans ha1, hmw1⟩ hmem_step.2.2.2 hread_disj
+            ⟨ir1, hir1, hid1, (eval_simpConst ρ eff).symm.trans ha1, hmw1⟩ hmem_step.2.2.2.1 hread_disj
           have ⟨_, hr2⟩ := readMem_irMem_eq_sym (signed := false) (wd := wd) hOk hrel.2.2.2.2.1
-            ⟨ir2, hir2, hid2, (eval_simpConst ρ _).symm.trans ha2, hmw2⟩ hmem_step.2.2.2 hread_disj
+            ⟨ir2, hir2, hid2, (eval_simpConst ρ _).symm.trans ha2, hmw2⟩ hmem_step.2.2.2.1 hread_disj
           simp only [Bool.false_eq_true, ite_false] at hr1 hr2
           rw [eval_symAddrOffset] at hr2
           refine ⟨_, ?_, ((((hrel.applyWb wb).with_reads (r2 :: r1 :: (symApplyWb ss wb).reads)).writeGpr_no_advance rt1 wd _ _ rfl).writeGpr_no_advance rt2 wd _ _ rfl).advance_only, ?_⟩
@@ -521,11 +521,11 @@ theorem symStepA64_ldp_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
               rw [hr1, hr2])
           · simp [SymState.advance, memId_writeGpr, symWriteIr_writeGpr, symApplyWb_memId_eq, symApplyWb_writes_eq, hmid_inv]
   by_cases hep_shape : (match L.frameMode, wd, rt1, rt2, addr with
-      | .leafFrame _, .x, 29#5, 30#5, .postIdx 31#5 _ => true
+      | .leafFrame _ _, .x, 29#5, 30#5, .postIdx 31#5 _ => true
       | _, _, _, _, _ => false) = true
   · cases hfm : L.frameMode with
     | frameless => simp [hfm] at hep_shape
-    | leafFrame locals =>
+    | leafFrame locals hls =>
       rw [hfm] at hstep hfp_var hep_shape
       cases wd with
       | w => simp at hep_shape
@@ -536,7 +536,7 @@ theorem symStepA64_ldp_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
         | postIdx b imm7 =>
           by_cases hcond : rt1 = 29#5 ∧ rt2 = 30#5 ∧ b = 31#5
           · obtain ⟨rfl, rfl, rfl⟩ := hcond
-            by_cases hep : (imm7.signExtend 64 == 2#64 && spDeltaWithFp (.leafFrame locals) spVarId fpVarId ss.sp == some (-16)) = true
+            by_cases hep : (imm7.signExtend 64 == 2#64 && spDeltaWithFp (.leafFrame locals hls) spVarId fpVarId ss.sp == some (-16)) = true
             · simp only [hep, ite_true, Except.ok.injEq, SymA64Step.next.injEq] at hstep
               subst hstep
               simp only [Bool.and_eq_true, beq_iff_eq] at hep
@@ -566,7 +566,7 @@ theorem symStepA64_ldp_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
                 unfold A64.evalPairAddr A64.isAligned
                 simp only [show a.readGprSp 31#5 .x = a.sp from rfl, hsp_16, beq_self_eq_true,
                   Bool.not_true, Bool.and_false, Bool.false_eq_true, ite_false, hoff16, hsp_add16]
-              have ⟨hfp_r, hlr_r⟩ := hrel.2.2.2.2.2.2.2.2 locals hfm
+              have ⟨hfp_r, hlr_r⟩ := hrel.2.2.2.2.2.2.2.2 locals hls hfm
               have hr1 : A64.readMem a .x a.sp = some (evalSymExpr ρ (initRegs ⟨29, by decide⟩)) := by
                 unfold A64.readMem; rw [hsp_eq_fp]; exact hfp_r
               have hr2 : A64.readMem a .x (a.sp + 8#64) = some (evalSymExpr ρ (initRegs ⟨30, by decide⟩)) := by
@@ -574,7 +574,7 @@ theorem symStepA64_ldp_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
               have hsp_rel : A64FrameRel L c spVarId fpVarId initRegs ρ { ss with sp := .var spVarId }
                   (A64.applyWb a (some (31#5, L.entrySp))) := by
                 refine ⟨hrel.1, ?_, hrel.2.2.1, hrel.2.2.2.1, hrel.2.2.2.2.1, hrel.2.2.2.2.2.1,
-                  hrel.2.2.2.2.2.2.1, hrel.2.2.2.2.2.2.2.1, hrel.2.2.2.2.2.2.2.2⟩
+                  ⟨hrel.2.2.2.2.2.2.1.mapped, hrel.2.2.2.2.2.2.1.block⟩, hrel.2.2.2.2.2.2.2.1, hrel.2.2.2.2.2.2.2.2⟩
                 change (a.writeGprSp 31#5 .x L.entrySp).sp = ρ.vars spVarId
                 simp [A64.State.writeGprSp, A64.State.maskWidth, hsp_var]
               refine ⟨_, ?_, ((hsp_rel.writeGpr_no_advance 29#5 .x _ _ rfl).writeGpr_no_advance 30#5 .x _ _ rfl).advance_only, ?_⟩
@@ -595,27 +595,27 @@ theorem symStepA64_ldp_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
       | frameless =>
         rw [hfm] at hstep; dsimp only at hstep
         cases wd <;> cases addr <;> exact hgeneral .frameless eff wb _ _ _ hfm rfl rfl rfl hpair hstep
-      | leafFrame locals =>
+      | leafFrame locals hls =>
         rw [hfm] at hstep hep_shape; dsimp only at hstep
         cases wd with
-        | w => cases addr <;> exact hgeneral (.leafFrame locals) eff wb _ _ _ hfm rfl rfl rfl hpair hstep
+        | w => cases addr <;> exact hgeneral (.leafFrame locals hls) eff wb _ _ _ hfm rfl rfl rfl hpair hstep
         | x =>
           cases addr with
           | off _ _ =>
             split at hstep
-            · exact hgeneral (.leafFrame locals) eff wb _ _ _ hfm rfl rfl rfl hpair (by simp_all)
-            · exact hgeneral (.leafFrame locals) eff wb _ _ _ hfm rfl rfl rfl hpair hstep
+            · exact hgeneral (.leafFrame locals hls) eff wb _ _ _ hfm rfl rfl rfl hpair (by simp_all)
+            · exact hgeneral (.leafFrame locals hls) eff wb _ _ _ hfm rfl rfl rfl hpair hstep
           | preIdx _ _ =>
             split at hstep
-            · exact hgeneral (.leafFrame locals) eff wb _ _ _ hfm rfl rfl rfl hpair (by simp_all)
-            · exact hgeneral (.leafFrame locals) eff wb _ _ _ hfm rfl rfl rfl hpair hstep
+            · exact hgeneral (.leafFrame locals hls) eff wb _ _ _ hfm rfl rfl rfl hpair (by simp_all)
+            · exact hgeneral (.leafFrame locals hls) eff wb _ _ _ hfm rfl rfl rfl hpair hstep
           | postIdx b imm7 =>
             by_cases hcond : rt1 = 29#5 ∧ rt2 = 30#5 ∧ b = 31#5
             · obtain ⟨rfl, rfl, rfl⟩ := hcond
               simp at hep_shape
             · split at hstep
               · rename_i hc; simp_all
-              · exact hgeneral (.leafFrame locals) eff wb _ _ _ hfm rfl rfl rfl hpair hstep
+              · exact hgeneral (.leafFrame locals hls) eff wb _ _ _ hfm rfl rfl rfl hpair hstep
 
 theorem symStepA64_stp_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     {initRegs : Fin 31 → SymExpr} {ρ : SymEnv} {ss s' : SymState} {a : A64.State}
@@ -672,9 +672,9 @@ theorem symStepA64_stp_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
         have hv2 := hrel.readGpr rt2 wd
         cases sp1 with
         | frame =>
-          obtain ⟨locals, ra1, hfm, hr1, hlo1, hhi1, hcont1⟩ :=
+          obtain ⟨locals, hls, ra1, hfm, hr1, hlo1, hhi1, hcont1⟩ :=
             classifyAddr_frame_spec rfl hOk hsp_var hfp_var hcl1
-          obtain ⟨locals2, ra2, hfm2, hr2, hlo2, hhi2, hcont2⟩ :=
+          obtain ⟨locals2, hls2, ra2, hfm2, hr2, hlo2, hhi2, hcont2⟩ :=
             classifyAddr_frame_spec rfl hOk hsp_var hfp_var hcl2
           rw [hfm] at hfm2; cases hfm2
           rw [hfm] at hr1 hr2
@@ -684,11 +684,11 @@ theorem symStepA64_stp_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
             have hmap2 := frame_bytes_mapped hOk hrel.2.2.2.2.2.2.1 hcont2
             rw [eval_symAddrOffset] at hmap2 hcont2
             have hrel1 := (hrel.applyWb wb).write_frame hOk hsp_var
-              (fun l hl => hfp_var (by intro hc; rw [hl] at hc; cases hc))
+              (fun l _ hl => hfp_var (by intro hc; rw [hl] at hc; cases hc))
               mw eff (ss.readGpr rt1 .w) ra1 locals hfm hr1 hlo1
               (by rw [hmw_def]; exact hhi1) (by rw [hmw_def]; exact hcont1)
             have hrel2 := hrel1.write_frame hOk hsp_var
-              (fun l hl => hfp_var (by intro hc; rw [hl] at hc; cases hc))
+              (fun l _ hl => hfp_var (by intro hc; rw [hl] at hc; cases hc))
               mw (symAddrOffset eff off2) (ss.readGpr rt2 .w) ra2 locals hfm
               (by rw [hoff_def]; exact hr2) hlo2 (by rw [hmw_def]; exact hhi2)
               (by rw [eval_symAddrOffset, hmw_def, hoff_def]; exact hcont2)
@@ -702,11 +702,11 @@ theorem symStepA64_stp_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
             have hmap2 := frame_bytes_mapped hOk hrel.2.2.2.2.2.2.1 hcont2
             rw [eval_symAddrOffset] at hmap2 hcont2
             have hrel1 := (hrel.applyWb wb).write_frame hOk hsp_var
-              (fun l hl => hfp_var (by intro hc; rw [hl] at hc; cases hc))
+              (fun l _ hl => hfp_var (by intro hc; rw [hl] at hc; cases hc))
               mw eff (ss.readGpr rt1 .x) ra1 locals hfm hr1 hlo1
               (by rw [hmw_def]; exact hhi1) (by rw [hmw_def]; exact hcont1)
             have hrel2 := hrel1.write_frame hOk hsp_var
-              (fun l hl => hfp_var (by intro hc; rw [hl] at hc; cases hc))
+              (fun l _ hl => hfp_var (by intro hc; rw [hl] at hc; cases hc))
               mw (symAddrOffset eff off2) (ss.readGpr rt2 .x) ra2 locals hfm
               (by rw [hoff_def]; exact hr2) hlo2 (by rw [hmw_def]; exact hhi2)
               (by rw [eval_symAddrOffset, hmw_def, hoff_def]; exact hcont2)
@@ -846,6 +846,9 @@ theorem symStepA64_ctrl_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     | hint k =>
       cases k <;> simp [symStepA64, isLeafA64Instr] at hl hs
       subst hs; exact hnn
+    | mrs rt sr =>
+      cases sr <;> simp [symStepA64, isLeafA64Instr] at hl hs
+      subst hs; exact hnn
     | movWide _ _ _ _ _ | addSubImm _ _ _ _ _ _ | addSubReg _ _ _ _ _ _ _ | addSubExt _ _ _ _ _ _ _
     | logicReg _ _ _ _ _ _ _ | extr _ _ _ _ _ _ | shiftReg _ _ _ _ _
     | madd _ _ _ _ _ | msub _ _ _ _ _ | smaddl _ _ _ _ | smsubl _ _ _ _
@@ -883,7 +886,7 @@ theorem symStepA64_ctrl_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
   have hsetPc : ∀ (npc : BitVec 64) (nst : Nat),
       A64FrameRel L c spVarId fpVarId initRegs ρ { ss with pc := npc, steps := nst } (a.setPc npc) := fun npc nst =>
     ⟨rfl, hrel.2.1, hrel.2.2.1, hrel.2.2.2.1, hrel.2.2.2.2.1, hrel.2.2.2.2.2.1,
-     hrel.2.2.2.2.2.2.1, hrel.2.2.2.2.2.2.2.1, hrel.2.2.2.2.2.2.2.2⟩
+     ⟨hrel.2.2.2.2.2.2.1.mapped, hrel.2.2.2.2.2.2.1.block⟩, hrel.2.2.2.2.2.2.2.1, hrel.2.2.2.2.2.2.2.2⟩
   refine ⟨?_, ?_, ?_⟩
   · intro target hs
     have hctrl := hnot_next hs trivial
@@ -917,7 +920,7 @@ theorem symStepA64_ctrl_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
         have hlr : a.readGpr 30#5 .x = evalSymExpr ρ (ss.regs ⟨30, by decide⟩) := hrel.readGpr 30#5 .x
         refine ⟨a.setPc (a.readGpr 30#5 .x), rfl, hlr, ?_⟩
         exact ⟨rfl, hrel.2.1, hrel.2.2.1, hrel.2.2.2.1, hrel.2.2.2.2.1, hrel.2.2.2.2.2.1,
-          hrel.2.2.2.2.2.2.1, hrel.2.2.2.2.2.2.2.1, hrel.2.2.2.2.2.2.2.2⟩
+          ⟨hrel.2.2.2.2.2.2.1.mapped, hrel.2.2.2.2.2.2.1.block⟩, hrel.2.2.2.2.2.2.2.1, hrel.2.2.2.2.2.2.2.2⟩
     | b _ | bCond _ _ | cbz _ _ _ | cbnz _ _ _ | tbz _ _ _ | tbnz _ _ _ =>
       simp only [symStepA64, isLeafA64Instr, Bool.not_true, Bool.false_eq_true, ite_false] at hs; cases hs
     | _ => cases hctrl
@@ -928,8 +931,8 @@ theorem symStepA64_ctrl_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
       simp only [symStepA64, isLeafA64Instr, Bool.not_true, Bool.false_eq_true, ite_false] at hs
       simp only [Except.ok.injEq, SymA64Step.branch.injEq] at hs
       obtain ⟨rfl, rfl, rfl, rfl⟩ := hs
-      have hc : A64.Nzcv.condHolds cc a.nzcv = evalSymCond ρ (normCond (mkCondExpr cc ss.flags)) := by
-        rw [eval_normCond, eval_mkCondExpr, hrel.2.2.1]
+      have hc : A64.Nzcv.condHolds cc a.nzcv = evalSymCond ρ (foldCond (normCond (condExpr cc ss.flags))) := by
+        rw [eval_foldCond, eval_normCond, eval_condExpr, hrel.2.2.1]
       refine ⟨fun ht => ⟨a.setPc (a.pc + (imm19.signExtend 64 <<< 2)), by unfold A64.execInstr; rw [hc, ht]; rfl, by simpa [SymState.advance, hrel.1] using hsetPc (a.pc + (imm19.signExtend 64 <<< 2)) (ss.steps + 1)⟩,
               fun hf => ⟨a.setPc (a.pc + 4#64), by unfold A64.execInstr; rw [hc, hf]; rfl, by simpa [SymState.advance, hrel.1] using hsetPc (a.pc + 4#64) (ss.steps + 1)⟩⟩
     | cbz wd rt imm19 =>

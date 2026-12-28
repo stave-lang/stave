@@ -1,4 +1,4 @@
-import A64Leaf.WholeDefs
+import A64Leaf.Parts
 
 set_option autoImplicit false
 
@@ -267,7 +267,7 @@ theorem readMem_eq_of_bytes_eq (s1 s2 : A64.State) (mw : A64.MemWidth) (addr : B
     cases signed <;> simp [A64.readMem, A64.readMemSigned, A64.State.readU64, A64.State.readU32,
       h0, h1, h2, h3, h4, h5, h6, h7]
 
-def FrameWritesRel (fm : FrameMode) (L : Layout) (spVarId fpVarId : Nat)
+def WholeRel (fm : FrameMode) (L : Layout) (spVarId fpVarId : Nat)
     (ρ : SymEnv) (writes : List SymWrite) (a : A64.State) : Prop :=
   ∀ (addr : SymExpr) (ra : Int) (mw : A64.MemWidth) (signed : Bool) (wd : A64.Width) (e : SymExpr),
     (mw = .x → wd = .x) →
@@ -275,22 +275,22 @@ def FrameWritesRel (fm : FrameMode) (L : Layout) (spVarId fpVarId : Nat)
     -((16 + L.frameMode.locals : Nat) : Int) ≤ ra →
     ra + (mw.bytes : Int) ≤ -16 →
     L.localsSpan.contains (evalSymExpr ρ addr) mw.bytes = true →
-    lookupFrameLoad fm spVarId fpVarId writes addr mw signed wd = some e →
+    wholeLoad fm spVarId fpVarId writes addr mw signed wd = some e →
     let aAddr := evalSymExpr ρ addr
     (if signed then A64.readMemSigned a mw wd aAddr else A64.readMem a mw aAddr) = some (evalSymExpr ρ e)
 
-theorem FrameWritesRel.empty {fm : FrameMode} {L : Layout} {spVarId fpVarId : Nat}
+theorem WholeRel.empty {fm : FrameMode} {L : Layout} {spVarId fpVarId : Nat}
     {ρ : SymEnv} {a : A64.State} :
-    FrameWritesRel fm L spVarId fpVarId ρ [] a := by
+    WholeRel fm L spVarId fpVarId ρ [] a := by
   intro addr ra mw signed wd e _ hrel _ _ _ hlook
-  unfold lookupFrameLoad at hlook
+  unfold wholeLoad at hlook
   rw [hrel] at hlook
-  simp [lookupFrameLoad.go] at hlook
+  simp [wholeLoad.go] at hlook
 
-theorem FrameWritesRel.cons_frame {fm : FrameMode} {locals spVarId fpVarId : Nat}
+theorem WholeRel.cons_frame {fm : FrameMode} {locals spVarId fpVarId : Nat} {hls : Holes}
     {L : Layout} {c : Code} {ρ : SymEnv} {ws : List SymWrite} {w : SymWrite}
     {rw : Int} {a : A64.State}
-    (hfm : fm = .leafFrame locals)
+    (hfm : fm = .leafFrame locals hls)
     (hLfm : L.frameMode = fm)
     (hLOk : L.Ok c)
     (hsp : ρ.vars spVarId = L.entrySp)
@@ -299,15 +299,15 @@ theorem FrameWritesRel.cons_frame {fm : FrameMode} {locals spVarId fpVarId : Nat
     (hwrel : frameAddrRel fm spVarId fpVarId w.addr = some rw)
     (hwlo : -((16 + locals : Nat) : Int) ≤ rw)
     (hwhi : rw + (w.mw.bytes : Int) ≤ -16)
-    (hprev : FrameWritesRel fm L spVarId fpVarId ρ ws a) :
-    FrameWritesRel fm L spVarId fpVarId ρ (w :: ws)
+    (hprev : WholeRel fm L spVarId fpVarId ρ ws a) :
+    WholeRel fm L spVarId fpVarId ρ (w :: ws)
       (A64.writeMem a w.mw (evalSymExpr ρ w.addr) (evalSymExpr ρ w.val)) := by
   intro addr ra mw signed wd e hwd hrel hlo hhi hcont hlook
   rw [hLfm, hfm] at hlo
-  unfold lookupFrameLoad at hlook
+  unfold wholeLoad at hlook
   rw [hrel] at hlook
   dsimp only at hlook
-  unfold lookupFrameLoad.go at hlook
+  unfold wholeLoad.go at hlook
   simp only [hwsp, bne_self_eq_false, Bool.false_eq_true, ite_false, hwrel] at hlook
   by_cases hsame : (ra == rw && mw == w.mw) = true
   · rw [ite_eq_left hsame] at hlook
@@ -324,8 +324,8 @@ theorem FrameWritesRel.cons_frame {fm : FrameMode} {locals spVarId fpVarId : Nat
     by_cases hdisj : (ra + (mw.bytes : Int) ≤ rw || rw + (w.mw.bytes : Int) ≤ ra) = true
     · rw [ite_eq_left hdisj] at hlook
       simp only [Bool.or_eq_true, decide_eq_true_eq] at hdisj
-      have hlook' : lookupFrameLoad fm spVarId fpVarId ws addr mw signed wd = some e := by
-        unfold lookupFrameLoad; rw [hrel]; exact hlook
+      have hlook' : wholeLoad fm spVarId fpVarId ws addr mw signed wd = some e := by
+        unfold wholeLoad; rw [hrel]; exact hlook
       have hm := hLOk.2.2.2.2.2.2.2.2.2.2
       rw [hLfm, hfm] at hm
       have h16 := hm.2.2.2.2
@@ -345,53 +345,155 @@ theorem FrameWritesRel.cons_frame {fm : FrameMode} {locals spVarId fpVarId : Nat
       exact hprev addr ra mw signed wd e hwd hrel (by rw [hLfm, hfm]; exact hlo) hhi hcont hlook'
     · rw [ite_eq_right hdisj] at hlook; cases hlook
 
-theorem FrameWritesRel.cons_irMem {fm : FrameMode} {spVarId fpVarId : Nat}
+theorem WholeRel.cons_irMem {fm : FrameMode} {spVarId fpVarId : Nat}
     {L : Layout} {ρ : SymEnv} {ws : List SymWrite} {w : SymWrite} {a a' : A64.State}
     (hwsp : w.space = .irMem)
     (hmem_frame : ∀ addr : BitVec 64, L.localsSpan.contains addr 1 = true → a'.mem addr = a.mem addr)
-    (hprev : FrameWritesRel fm L spVarId fpVarId ρ ws a) :
-    FrameWritesRel fm L spVarId fpVarId ρ (w :: ws) a' := by
+    (hprev : WholeRel fm L spVarId fpVarId ρ ws a) :
+    WholeRel fm L spVarId fpVarId ρ (w :: ws) a' := by
   intro addr ra mw signed wd e hwd hrel hlo hhi hcont hlook
-  have hlook' : lookupFrameLoad fm spVarId fpVarId ws addr mw signed wd = some e := by
-    unfold lookupFrameLoad at hlook ⊢
+  have hlook' : wholeLoad fm spVarId fpVarId ws addr mw signed wd = some e := by
+    unfold wholeLoad at hlook ⊢
     rw [hrel] at hlook ⊢
     dsimp only at hlook ⊢
-    unfold lookupFrameLoad.go at hlook
+    unfold wholeLoad.go at hlook
     simp [hwsp] at hlook
     exact hlook
   have hbytes : ∀ j : Nat, j < mw.bytes →
       a'.mem (evalSymExpr ρ addr + BitVec.ofNat 64 j) = a.mem (evalSymExpr ρ addr + BitVec.ofNat 64 j) := by
     intro j hj
     apply hmem_frame
-    unfold Span.contains at hcont ⊢
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hcont ⊢
-    have hadd : (evalSymExpr ρ addr + BitVec.ofNat 64 j).toNat = (evalSymExpr ρ addr).toNat + j := by
-      rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
-    rw [hadd]
-    omega
+    exact Span.contains_byte hcont hj
   dsimp only
   rw [readMem_eq_of_bytes_eq a' a mw (evalSymExpr ρ addr) signed wd hbytes]
   exact hprev addr ra mw signed wd e hwd hrel hlo hhi hcont hlook'
 
-theorem FrameWritesRel.mono_mem {fm : FrameMode} {spVarId fpVarId : Nat}
+theorem WholeRel.mono_mem {fm : FrameMode} {spVarId fpVarId : Nat}
     {L : Layout} {ρ : SymEnv} {ws : List SymWrite} {a a' : A64.State}
     (hmem_frame : ∀ addr : BitVec 64, L.localsSpan.contains addr 1 = true → a'.mem addr = a.mem addr)
-    (hprev : FrameWritesRel fm L spVarId fpVarId ρ ws a) :
-    FrameWritesRel fm L spVarId fpVarId ρ ws a' := by
+    (hprev : WholeRel fm L spVarId fpVarId ρ ws a) :
+    WholeRel fm L spVarId fpVarId ρ ws a' := by
   intro addr ra mw signed wd e hwd hrel hlo hhi hcont hlook
   have hbytes : ∀ j : Nat, j < mw.bytes →
       a'.mem (evalSymExpr ρ addr + BitVec.ofNat 64 j) = a.mem (evalSymExpr ρ addr + BitVec.ofNat 64 j) := by
     intro j hj
     apply hmem_frame
-    unfold Span.contains at hcont ⊢
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hcont ⊢
-    have hadd : (evalSymExpr ρ addr + BitVec.ofNat 64 j).toNat = (evalSymExpr ρ addr).toNat + j := by
-      rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
-    rw [hadd]
-    omega
+    exact Span.contains_byte hcont hj
   dsimp only
   rw [readMem_eq_of_bytes_eq a' a mw (evalSymExpr ρ addr) signed wd hbytes]
   exact hprev addr ra mw signed wd e hwd hrel hlo hhi hcont hlook
+
+theorem HasBytes.mono {a a' : A64.State} {L : Layout} {ra : Int} {n : Nat} {v : BitVec 64}
+    (h : HasBytes a L ra n v) (hs : ∀ p : Int, ra ≤ p → p < ra + (n : Int) →
+      a'.mem (L.entrySp + BitVec.ofInt 64 p) = a.mem (L.entrySp + BitVec.ofInt 64 p)) : HasBytes a' L ra n v := by
+  refine ⟨h.1, fun j hj => ?_⟩
+  rw [place_at, hs _ (by omega) (by omega), ← place_at]
+  exact h.2 j hj
+
+theorem entry_place {L : Layout} {c : Code} {locals : Nat} {hls : Holes} {p : Int} (hfm : L.frameMode = .leafFrame locals hls) (hOk : L.Ok c)
+    (h1 : -((16 + locals : Nat) : Int) ≤ p) (h2 : p ≤ 0) :
+    ((L.entrySp + BitVec.ofInt 64 p).toNat : Int) = (L.entrySp.toNat : Int) + p := by
+  have hm := hOk.2.2.2.2.2.2.2.2.2.2
+  rw [hfm] at hm
+  have h16 := hm.2.2.2.2.1
+  have hspLt := L.entrySp.isLt
+  rw [BitVec.toNat_add, BitVec.toNat_ofInt]
+  omega
+
+theorem HasBytes.read {a : A64.State} {L : Layout} {ra : Int} {mw : A64.MemWidth} {v : BitVec 64} (signed : Bool) (wd : A64.Width)
+    (hwd : mw = .x → wd = .x) (h : HasBytes a L ra mw.bytes v) :
+    (if signed then A64.readMemSigned a mw wd (L.entrySp + BitVec.ofInt 64 ra) else A64.readMem a mw (L.entrySp + BitVec.ofInt 64 ra)) =
+      some (evalSymUn (if signed then .sext (mw.bytes * 8) else .zext (mw.bytes * 8)) wd v) := by
+  rw [← readMem_writeMem_same a mw (L.entrySp + BitVec.ofInt 64 ra) v signed wd hwd]
+  refine readMem_eq_of_bytes_eq _ _ mw _ signed wd fun j hj => ?_
+  rw [h.2 j hj, writeMem_mem_eq, applyMemWrite_byte_at _ _ _ _ _ hj]
+  rfl
+
+def FrameWritesRel (fm : FrameMode) (L : Layout) (spVarId fpVarId : Nat)
+    (ρ : SymEnv) (writes : List SymWrite) (a : A64.State) : Prop :=
+  WholeRel fm L spVarId fpVarId ρ writes a ∧ PartsRel fm L spVarId fpVarId ρ writes a
+
+theorem FrameWritesRel.load {fm : FrameMode} {locals spVarId fpVarId : Nat} {hls : Holes} {L : Layout} {c : Code} {ρ : SymEnv} {writes : List SymWrite}
+    {a : A64.State} (hfm : fm = .leafFrame locals hls) (hLfm : L.frameMode = fm) (hLOk : L.Ok c) (hsp : ρ.vars spVarId = L.entrySp)
+    (hfp : ρ.vars fpVarId = L.savedFpAddr) (H : FrameWritesRel fm L spVarId fpVarId ρ writes a) :
+  ∀ (addr : SymExpr) (ra : Int) (mw : A64.MemWidth) (signed : Bool) (wd : A64.Width) (e : SymExpr),
+    (mw = .x → wd = .x) →
+    frameAddrRel fm spVarId fpVarId addr = some ra →
+    -((16 + L.frameMode.locals : Nat) : Int) ≤ ra →
+    ra + (mw.bytes : Int) ≤ -16 →
+    L.localsSpan.contains (evalSymExpr ρ addr) mw.bytes = true →
+    lookupFrameLoad fm spVarId fpVarId writes addr mw signed wd = some e →
+    let aAddr := evalSymExpr ρ addr
+    (if signed then A64.readMemSigned a mw wd aAddr else A64.readMem a mw aAddr) = some (evalSymExpr ρ e) := by
+  intro addr ra mw signed wd e hwd hrel hlo hhi hcont hlook
+  unfold lookupFrameLoad at hlook
+  split at hlook
+  · rename_i e' hw
+    cases hlook
+    exact H.1 addr ra mw signed wd _ hwd hrel hlo hhi hcont hw
+  · rw [hrel] at hlook
+    obtain ⟨x, hx, rfl⟩ := Option.map_eq_some_iff.mp hlook
+    dsimp only
+    rw [frameAddrRel_eval hfm hLfm hLOk hsp hfp hrel, eval_simpConst, (H.2 mw ra x hlo (.of hhi (by rwa [frameAddrRel_eval hfm hLfm hLOk hsp hfp hrel] at hcont)) hx).read signed wd hwd]
+    rfl
+
+theorem FrameWritesRel.empty {fm : FrameMode} {L : Layout} {spVarId fpVarId : Nat}
+    {ρ : SymEnv} {a : A64.State} :
+    FrameWritesRel fm L spVarId fpVarId ρ [] a := by
+  refine ⟨WholeRel.empty, fun mw ra e _ _ h => ?_⟩
+  unfold loadParts at h
+  cases h
+
+theorem FrameWritesRel.cons_frame {fm : FrameMode} {locals spVarId fpVarId : Nat} {hls : Holes}
+    {L : Layout} {c : Code} {ρ : SymEnv} {ws : List SymWrite} {w : SymWrite}
+    {rw : Int} {a : A64.State}
+    (hfm : fm = .leafFrame locals hls)
+    (hLfm : L.frameMode = fm)
+    (hLOk : L.Ok c)
+    (hsp : ρ.vars spVarId = L.entrySp)
+    (hfp : ρ.vars fpVarId = L.savedFpAddr)
+    (hwsp : w.space = .frame)
+    (hwrel : frameAddrRel fm spVarId fpVarId w.addr = some rw)
+    (hwlo : -((16 + locals : Nat) : Int) ≤ rw)
+    (hwhi : rw + (w.mw.bytes : Int) ≤ -16)
+    (hprev : FrameWritesRel fm L spVarId fpVarId ρ ws a) :
+    FrameWritesRel fm L spVarId fpVarId ρ (w :: ws)
+      (A64.writeMem a w.mw (evalSymExpr ρ w.addr) (evalSymExpr ρ w.val)) := by
+  refine ⟨WholeRel.cons_frame hfm hLfm hLOk hsp hfp hwsp hwrel hwlo hwhi hprev.1, .cons hwsp hwrel ?_⟩
+  have hfm' : L.frameMode = .leafFrame locals hls := hLfm.trans hfm
+  have hb : ∀ j : Nat, j < w.mw.bytes → (A64.writeMem a w.mw (evalSymExpr ρ w.addr) (evalSymExpr ρ w.val)).mem
+      (L.entrySp + BitVec.ofInt 64 rw + BitVec.ofNat 64 j) = some (byteOf (evalSymExpr ρ w.val) j) := by
+    intro j hj
+    rw [← frameAddrRel_eval hfm hLfm hLOk hsp hfp hwrel, writeMem_mem_eq, applyMemWrite_byte_at _ _ _ _ _ hj]
+    rfl
+  refine ⟨by dsimp only; cases w.mw <;> decide, hb, fun mw ra e h1 h2 hap h => ?_⟩
+  refine (hprev.2 mw ra e h1 h2 h).mono fun p h3 h4 => ?_
+  rw [writeMem_mem_eq]
+  refine writeMem_mem_other _ _ _ _ _ fun k hk heq => ?_
+  unfold OneWrite.apart at hap
+  rw [Bool.or_eq_true, decide_eq_true_eq, decide_eq_true_eq] at hap
+  dsimp only at hap
+  rw [hfm'] at h1
+  simp only [FrameMode.locals] at h1
+  have h2' := h2.1
+  have t1 := entry_place hfm' hLOk (p := p) (by omega) (by omega)
+  have t2 := entry_place hfm' hLOk (p := rw + (k : Int)) (by omega) (by omega)
+  rw [heq, frameAddrRel_eval hfm hLfm hLOk hsp hfp hwrel, place_at, t2] at t1
+  omega
+
+theorem FrameWritesRel.cons_irMem {fm : FrameMode} {spVarId fpVarId : Nat}
+    {L : Layout} {c : Code} {ρ : SymEnv} {ws : List SymWrite} {w : SymWrite} {a a' : A64.State}
+    (hwsp : w.space = .irMem)
+    (hLOk : L.Ok c)
+    (hmem_frame : ∀ addr : BitVec 64, L.localsSpan.contains addr 1 = true → a'.mem addr = a.mem addr)
+    (hprev : FrameWritesRel fm L spVarId fpVarId ρ ws a) :
+    FrameWritesRel fm L spVarId fpVarId ρ (w :: ws) a' := by
+  refine ⟨WholeRel.cons_irMem hwsp hmem_frame hprev.1, .skip hwsp fun mw ra e h1 h2 h => ?_⟩
+  exact (hprev.2 mw ra e h1 h2 h).mono fun p h3 h4 => hmem_frame _ (h2.2 p h3 h4)
+
+theorem FrameWritesRel.still {fm : FrameMode} {spVarId fpVarId : Nat} {L : Layout} {ρ : SymEnv} {ws : List SymWrite} {a a' : A64.State}
+    (hm : a'.mem = a.mem) (H : FrameWritesRel fm L spVarId fpVarId ρ ws a) : FrameWritesRel fm L spVarId fpVarId ρ ws a' :=
+  ⟨WholeRel.mono_mem (fun _ _ => congrFun hm _) H.1, fun mw ra e h1 h2 h => (H.2 mw ra e h1 h2 h).mono fun _ _ _ => congrFun hm _⟩
 
 theorem readSlot_eq_readMem (a : A64.State) (addr : BitVec 64) (sz : Nat) (mw : A64.MemWidth)
     (hmw : mwOfSize sz = some mw) :
@@ -448,5 +550,154 @@ theorem readMemFromFn_eq_readMem (a : A64.State) (mem : BitVec 64 → Option (Bi
       rw [BitVec.add_assoc, show (4#64 + 3#64 : BitVec 64) = 7#64 from rfl]; exact h 7 (by decide)
     cases signed <;> simp [readMemFromFn, A64.readMem, A64.readMemSigned, A64.State.readU64, A64.State.readU32,
       h0, h1, h2, h3, h4, h5, h6, h7]
+
+theorem writeByte_same {s : A64.State} {addr : BitVec 64} {b : BitVec 8} (h : s.mem addr = some b) :
+    s.writeByte addr b = s := by
+  have hm : (fun a => if a = addr then some b else s.mem a) = s.mem := by
+    funext a
+    by_cases ha : a = addr
+    · rw [ite_eq_left ha, ha, h]
+    · rw [ite_eq_right ha]
+  unfold A64.State.writeByte
+  rw [hm]
+
+theorem writeU32_same {s : A64.State} {addr : BitVec 64} {v : BitVec 32} (h : s.readU32 addr = some v) :
+    s.writeU32 addr v = s := by
+  unfold A64.State.readU32 at h
+  cases h0 : s.mem addr with
+  | none => simp [h0] at h
+  | some b0 =>
+  cases h1 : s.mem (addr + 1#64) with
+  | none => simp [h0, h1] at h
+  | some b1 =>
+  cases h2 : s.mem (addr + 2#64) with
+  | none => simp [h0, h1, h2] at h
+  | some b2 =>
+  cases h3 : s.mem (addr + 3#64) with
+  | none => simp [h0, h1, h2, h3] at h
+  | some b3 =>
+  simp only [h0, h1, h2, h3, Bind.bind, Option.bind, Pure.pure, Option.some.injEq] at h
+  subst h
+  have e0 : ((b3.setWidth 32 <<< 24) ||| (b2.setWidth 32 <<< 16) ||| (b1.setWidth 32 <<< 8) |||
+      b0.setWidth 32).setWidth 8 = b0 := by
+    ext i hi; have : i < 24 := by omega
+    have : i < 16 := by omega
+    simp_all
+  have e1 : (((b3.setWidth 32 <<< 24) ||| (b2.setWidth 32 <<< 16) ||| (b1.setWidth 32 <<< 8) |||
+      b0.setWidth 32) >>> 8).setWidth 8 = b1 := by
+    ext i hi; have : 8 + i < 24 := by omega
+    have : 8 + i < 16 := by omega
+    have : 8 + i < 32 := by omega
+    simp_all
+  have e2 : (((b3.setWidth 32 <<< 24) ||| (b2.setWidth 32 <<< 16) ||| (b1.setWidth 32 <<< 8) |||
+      b0.setWidth 32) >>> 16).setWidth 8 = b2 := by
+    ext i hi; have : 16 + i < 24 := by omega
+    have : 16 + i < 32 := by omega
+    have : ¬ 16 + i < 8 := by omega
+    have : 16 + i - 8 = 8 + i := by omega
+    simp_all
+  have e3 : (((b3.setWidth 32 <<< 24) ||| (b2.setWidth 32 <<< 16) ||| (b1.setWidth 32 <<< 8) |||
+      b0.setWidth 32) >>> 24).setWidth 8 = b3 := by
+    ext i hi; have : ¬ 24 + i < 16 := by omega
+    have : 24 + i < 32 := by omega
+    have : ¬ 24 + i < 8 := by omega
+    have : ¬ 24 + i < 24 := by omega
+    have : 24 + i - 8 = 16 + i := by omega
+    have : 24 + i - 16 = 8 + i := by omega
+    have : b1.getLsbD (16 + i) = false := BitVec.getLsbD_of_ge _ _ (by omega)
+    simp_all
+  unfold A64.State.writeU32
+  dsimp only
+  rw [e0, e1, e2, e3, writeByte_same h0, writeByte_same h1, writeByte_same h2, writeByte_same h3]
+
+theorem writeU64_same {s : A64.State} {addr v : BitVec 64} (h : s.readU64 addr = some v) :
+    s.writeU64 addr v = s := by
+  unfold A64.State.readU64 at h
+  cases hl : s.readU32 addr with
+  | none => simp [hl] at h
+  | some lo =>
+  cases hh : s.readU32 (addr + 4#64) with
+  | none => simp [hl, hh] at h
+  | some hi =>
+  simp only [hl, hh, Bind.bind, Option.bind, Pure.pure, Option.some.injEq] at h
+  subst h
+  have e0 : ((hi.setWidth 64 <<< 32) ||| lo.setWidth 64).setWidth 32 = lo := by
+    ext i hi; have : i < 64 := by omega
+    simp_all
+  have e1 : (((hi.setWidth 64 <<< 32) ||| lo.setWidth 64) >>> 32).setWidth 32 = hi := by
+    ext i hi; have : 32 + i < 64 := by omega
+    simp_all
+  unfold A64.State.writeU64
+  dsimp only
+  rw [e0, e1, writeU32_same hl, writeU32_same hh]
+
+theorem writeMem_same {a : A64.State} {mw : A64.MemWidth} {addr v : BitVec 64} (h : A64.readMem a mw addr = some v) :
+    A64.writeMem a mw addr v = a := by
+  cases mw with
+  | x => exact writeU64_same h
+  | w =>
+    obtain ⟨x, h1, h2⟩ := Option.map_eq_some_iff.mp h
+    subst h2
+    show a.writeU32 addr ((x.setWidth 64).setWidth 32) = a
+    rw [show (x.setWidth 64).setWidth 32 = x from by ext i hi; have : i < 64 := by omega
+                                                     simp_all]
+    exact writeU32_same h1
+  | b =>
+    obtain ⟨x, h1, h2⟩ := Option.map_eq_some_iff.mp h
+    subst h2
+    show a.writeU8 addr ((x.setWidth 64).setWidth 8) = a
+    rw [show (x.setWidth 64).setWidth 8 = x from by ext i hi; have : i < 64 := by omega
+                                                    simp_all]
+    exact writeByte_same h1
+  | h =>
+    obtain ⟨x, h1, h2⟩ := Option.map_eq_some_iff.mp h
+    subst h2
+    show a.writeU16 addr ((x.setWidth 64).setWidth 16) = a
+    rw [show (x.setWidth 64).setWidth 16 = x from by ext i hi; have : i < 64 := by omega
+                                                     simp_all]
+    unfold A64.State.readU16 at h1
+    cases h2 : a.mem addr with
+    | none => simp [h2] at h1
+    | some b0 =>
+    cases h3 : a.mem (addr + 1#64) with
+    | none => simp [h2, h3] at h1
+    | some b1 =>
+    simp only [h2, h3, Bind.bind, Option.bind, Pure.pure, Option.some.injEq] at h1
+    subst h1
+    have e0 : ((b1.setWidth 16 <<< 8) ||| b0.setWidth 16).setWidth 8 = b0 := by
+      ext i hi; have : i < 16 := by omega
+      simp_all
+    have e1 : (((b1.setWidth 16 <<< 8) ||| b0.setWidth 16) >>> 8).setWidth 8 = b1 := by
+      ext i hi; have : 8 + i < 16 := by omega
+      simp_all
+    unfold A64.State.writeU16
+    dsimp only
+    rw [e0, e1, writeByte_same h2, writeByte_same h3]
+
+theorem FrameWritesRel.kept {locals spVarId fpVarId : Nat} {hls : Holes} {L : Layout} {c : Code} {ρ : SymEnv} {a : A64.State}
+    (hfm : L.frameMode = .leafFrame locals hls) (hLOk : L.Ok c) (hsp : ρ.vars spVarId = L.entrySp)
+    (hfp : ρ.vars fpVarId = L.savedFpAddr) :
+    ∀ ws : List SymWrite,
+      (∀ w ∈ ws, w.space = .frame ∧ classifyAddr L.frameMode spVarId fpVarId w.addr w.mw.bytes = some .frame ∧
+        A64.readMem a w.mw (evalSymExpr ρ w.addr) = some (evalSymExpr ρ w.val)) →
+      FrameWritesRel L.frameMode L spVarId fpVarId ρ ws a
+  | [], _ => FrameWritesRel.empty
+  | w :: ws, h => by
+    obtain ⟨hs, hc, hr⟩ := h w List.mem_cons_self
+    have ih := FrameWritesRel.kept hfm hLOk hsp hfp ws fun x hx => h x (List.mem_cons_of_mem _ hx)
+    unfold classifyAddr at hc
+    rw [hfm] at hc
+    cases hra : frameAddrRel (.leafFrame locals hls) spVarId fpVarId w.addr with
+    | none => rw [hra] at hc; cases hc
+    | some rel =>
+      rw [hra] at hc
+      dsimp only at hc
+      split at hc
+      · rename_i hb
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hb
+        have hnew := ih.cons_frame (w := w) (rw := rel) hfm rfl hLOk hsp hfp hs (by rw [hfm]; exact hra) hb.1
+          hb.2
+        rwa [writeMem_same hr] at hnew
+      · cases hc
 
 end A64Leaf

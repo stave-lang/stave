@@ -26,9 +26,7 @@ theorem divRem_good {ρ : SymEnv} {x86 rem s : Bool} {n : Nat} {a b : SymExpr} {
         exact divConst_good hn ha hb hx hy ho
       · simp only [ite_true] at ho
         exact divPow_good hn ha hb hx hy ho
-    · split at h
-      · cases h
-      · exact ArithMagic.divMagic_good hn ha hb hx hy h
+    · exact ArithMagic.divMagic_good hn ha hb hx hy h
   · exact divVar_good hn ha hb hx hy h
 
 theorem arithCore_good {ρ : SymEnv} {x86 s : Bool} {op : Ir.Arith} {n : Nat} {a b : SymExpr} {x y : Int} {o : Out} (hn : Bits n)
@@ -140,9 +138,7 @@ theorem divRem_le {x86 rem s : Bool} {n : Nat} (ha : exprMemLe m a) (hb : exprMe
       split at ho
       · exact divPow_le ha ho
       · exact divConst_le ha ho
-    · split at h
-      · cases h
-      · exact ArithMagic.divMagic_le ha h
+    · exact ArithMagic.divMagic_le ha h
   · exact divVar_le ha hb h
 
 theorem arithCore_le {x86 s : Bool} {op : Ir.Arith} {n : Nat} (ha : exprMemLe m a) (hb : exprMemLe m b)
