@@ -26,7 +26,7 @@ fn put_incl(out: &mut [u8], n: usize) {
     w[63] = 6;
 }
 
-fn put_over(out: &mut [u8], n: usize, go: bool) {
+fn put_over<T>(out: &mut [u8], n: usize, go: bool) {
     let w = &mut out[n..n + 64];
     if go {
         w[64] = 7;
@@ -41,7 +41,7 @@ fn put_cast(out: &mut [u8], n: u32) {
 fn main() -> i32 {
     let mut m: [u8; 200] = [0; 200];
     put_incl(&mut m, 0);
-    put_over(&mut m, 0, false);
+    put_over::<u8>(&mut m, 0, false);
     put_cast(&mut m, 100);
     if m[63] != 6 || m[163] != 8 {
         return 4;

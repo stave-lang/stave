@@ -12,7 +12,7 @@ fn to_huge(xs: &[u8], a: usize) -> usize {
     return xs[a..3000000000000].len();
 }
 
-fn incl_huge(xs: &[u8]) -> usize {
+fn incl_huge<T>(xs: &[u8]) -> usize {
     return xs[2000000000000..=2000000000000].len() + xs[0..=18446744073709551615].len();
 }
 
@@ -23,7 +23,7 @@ fn index_huge(xs: &[u8]) -> u8 {
 fn main() -> i32 {
     let v: [u8; 3] = [1, 2, 3];
     if v.len() > 5 {
-        let t = to_huge(&v, 0) + incl_huge(&v);
+        let t = to_huge(&v, 0) + incl_huge::<u8>(&v);
         let x = index_huge(&v);
     }
     io.print("start\n");

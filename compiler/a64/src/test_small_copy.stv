@@ -1,0 +1,86 @@
+import cg;
+import func;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import std.debug;
+import std.vec;
+
+const LDR_H: (u32, u32) = (0xffc0_0000, 0x7d40_0000);
+const STR_H: (u32, u32) = (0xffc0_0000, 0x7d00_0000);
+const LDR_H_IDX: (u32, u32) = (0xffe0_0c00, 0x7c60_0800);
+const LDR_S: (u32, u32) = (0xffc0_0000, 0xbd40_0000);
+const STR_S: (u32, u32) = (0xffc0_0000, 0xbd00_0000);
+const LDR_D: (u32, u32) = (0xffc0_0000, 0xfd40_0000);
+const STR_D: (u32, u32) = (0xffc0_0000, 0xfd00_0000);
+const FMOV_D: (u32, u32) = (0xffff_fc00, 0x1e60_4000);
+const FMOV_GPR: (u32, u32) = (0x7f36_fc00, 0x1e26_0000);
+const UMOV: (u32, u32) = (0xbfe0_fc00, 0x0e00_3c00);
+
+pub struct Code {
+    pub b: vec.Vec<u8>,
+}
+
+impl Code {
+    pub fn n(&self, pat: (u32, u32)) -> usize {
+        let b = self.b.as_slice();
+        let mut hits: usize = 0;
+        let mut at: usize = 0;
+        while at + 4 <= b.len() {
+            let w = (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+            if (w & pat.0) == pat.1 { hits = hits + 1; }
+            at = at + 4;
+        }
+        return hits;
+    }
+}
+
+fn code(lanes: &str, body: &[&str], release: bool) -> Code {
+    let mut src = vec.Vec::<u8>.new();
+    let head = f"stave.ir 4 \"aarch64-linux\" release opt\ntype t0 int u 8\ntype t1 vec t0 {lanes}\ntype t2 ptr const t0\ntype t3 ptr mut t0\ntype t4 int u size\nfn @0 c.f(t3, t2, t4) \{\nb0(%0: t3, %1: t2, %2: t4):";
+    bytes.push_str(&mut src, head.as_str());
+    for k in 0..body.len() {
+        src.push(10);
+        bytes.push_str(&mut src, body[k]);
+    }
+    bytes.push_str(&mut src, "\n  ret\n}\n");
+    let ld = load.load_no_audit(src.as_slice());
+    debug.assert(ld.ok(), "the text verifies");
+    let mut cx = cg.Ctx.new(&ld.m, release, features.baseline(ld.m.target));
+    if cx.func_sym.len() == 0 { cx.func_sym.push(0); }
+    cx.func_sym.as_mut_slice()[0] = 0;
+    let func.Compiled.{ code, stack: _, map_rec: _ } = func.compile(&ld.m, &cx, 0).unwrap();
+    let mut out = Code.{ b: vec.Vec::<u8>.new() };
+    out.b.extend_from_slice(code.code.as_slice());
+    return out;
+}
+
+fn moved(lanes: &str) -> Code {
+    return code(lanes, &["  %3 = vec.load t1 %1 0", "  vec.store () %0 0 %3"], true);
+}
+
+test fn a_small_vector_is_copied_by_one_load_and_one_store() {
+    let h = moved("2");
+    debug.assert(h.n(LDR_H) == 1 && h.n(STR_H) == 1 && h.n(FMOV_D) == 0 && h.n(FMOV_GPR) == 0 && h.n(UMOV) == 0, "2 bytes");
+    let s = moved("4");
+    debug.assert(s.n(LDR_S) == 1 && s.n(STR_S) == 1 && s.n(FMOV_D) == 0, "4 bytes");
+    let d = moved("8");
+    debug.assert(d.n(LDR_D) == 1 && d.n(STR_D) == 1 && d.n(FMOV_D) == 0, "8 bytes");
+}
+
+test fn a_dynamic_index_is_part_of_the_address() {
+    let h = code("2", &["  %3 = vec.load t1 %1 %2", "  vec.store () %0 0 %3"], true);
+    debug.assert(h.n(LDR_H_IDX) == 1 && h.n(STR_H) == 1, "ldr h [x, x]");
+    let far = code("2", &["  %3 = vec.load t1 %1 9001", "  vec.store () %0 0 %3"], true);
+    debug.assert(far.n(LDR_H) == 1 && far.n(STR_H) == 1, "an odd offset beyond the immediate");
+}
+
+test fn a_computed_vector_still_clears_its_upper_bytes() {
+    let sum = code("4", &["  %3 = vec.load t1 %1 0", "  %4 = vec.add.wrap t1 %3 %3", "  vec.store () %0 0 %4"], true);
+    debug.assert(sum.n(FMOV_D) == 1, "only the result of the add is normalized");
+}
+
+test fn a_debug_build_copies_through_the_frame() {
+    let h = code("2", &["  %3 = vec.load t1 %1 0", "  vec.store () %0 0 %3"], false);
+    debug.assert(h.n(LDR_H) == 1 && h.n(STR_H) == 1, "2 bytes in debug");
+}

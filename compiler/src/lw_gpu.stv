@@ -1261,17 +1261,13 @@ fn lookup_kernel_node(cg: &callgraph.Graph, kdecl: u32) -> u32 {
     return NONE;
 }
 
-fn push_msg(out: &mut vec.Vec<u8>, s: &str) {
-    bytes.push_str(out, s);
-}
-
 fn verify_kernel(m: &mut model.Module, kname: &[u8]) -> Result<(), vec.Vec<u8>> {
     let why = cg_drops.verify_msg(m);
     if why.len() == 0 { return Result.Ok(()); }
     let mut e = vec.Vec::<u8>.new();
-    push_msg(&mut e, "kernel ");
+    bytes.push_str(&mut e, "kernel ");
     e.extend_from_slice(kname);
-    push_msg(&mut e, ": ");
+    bytes.push_str(&mut e, ": ");
     e.extend_from_slice(why.as_slice());
     return Result.Err(e);
 }
@@ -1389,7 +1385,7 @@ pub fn compile_all(
     let gpu_target = bytes.target_row(mem.str_bytes(GPU_TARGET_STR));
     if gpu_target == NONE {
         let mut e = vec.Vec::<u8>.new();
-        push_msg(&mut e, "missing gpu-sm86 target row");
+        bytes.push_str(&mut e, "missing gpu-sm86 target row");
         return Result.Err(e);
     }
     let gpu_base = features.baseline(gpu_target);
@@ -1401,9 +1397,9 @@ pub fn compile_all(
         let cnode = lookup_kernel_node(cg, kdecl);
         if cnode == NONE {
             let mut e = vec.Vec::<u8>.new();
-            push_msg(&mut e, "kernel ");
+            bytes.push_str(&mut e, "kernel ");
             e.extend_from_slice(kname);
-            push_msg(&mut e, ": no callgraph node");
+            bytes.push_str(&mut e, ": no callgraph node");
             lo.kernel_only = false;
             return Result.Err(e);
         }
@@ -1415,9 +1411,9 @@ pub fn compile_all(
         let sub = lw_sub.lower_nodes(lo, &mut km, cg, &[cnode], sg, ds, fl, md, nm, set, toks, cut, tree, tc, st, cp, mr, kn, x86, gpu_target, gpu_base);
         if sub.status != lw_sub.SUB_OK {
             let mut e = vec.Vec::<u8>.new();
-            push_msg(&mut e, "kernel ");
+            bytes.push_str(&mut e, "kernel ");
             e.extend_from_slice(kname);
-            push_msg(&mut e, ": ");
+            bytes.push_str(&mut e, ": ");
             e.extend_from_slice(sub.err_msg.as_slice());
             lo.kernel_only = false;
             return Result.Err(e);
@@ -1437,9 +1433,9 @@ pub fn compile_all(
 
         if !rewrite_witness_param(&mut km, entry_f, is_2d) {
             let mut e = vec.Vec::<u8>.new();
-            push_msg(&mut e, "kernel ");
+            bytes.push_str(&mut e, "kernel ");
             e.extend_from_slice(kname);
-            push_msg(&mut e, ": invalid thread witness parameter");
+            bytes.push_str(&mut e, ": invalid thread witness parameter");
             lo.kernel_only = false;
             return Result.Err(e);
         }
@@ -1462,9 +1458,9 @@ pub fn compile_all(
             }
             Result.Err(msg) => {
                 let mut e = vec.Vec::<u8>.new();
-                push_msg(&mut e, "kernel ");
+                bytes.push_str(&mut e, "kernel ");
                 e.extend_from_slice(kname);
-                push_msg(&mut e, ": ");
+                bytes.push_str(&mut e, ": ");
                 e.extend_from_slice(msg.as_slice());
                 lo.kernel_only = false;
                 return Result.Err(e);
@@ -1475,18 +1471,18 @@ pub fn compile_all(
 
         if hit_limit {
             let mut e = vec.Vec::<u8>.new();
-            push_msg(&mut e, "kernel ");
+            bytes.push_str(&mut e, "kernel ");
             e.extend_from_slice(kname);
-            push_msg(&mut e, ": device inlining limit exceeded");
+            bytes.push_str(&mut e, ": device inlining limit exceeded");
             *refused = true;
             lo.kernel_only = false;
             return Result.Err(e);
         }
         if unresolved {
             let mut e = vec.Vec::<u8>.new();
-            push_msg(&mut e, "kernel ");
+            bytes.push_str(&mut e, "kernel ");
             e.extend_from_slice(kname);
-            push_msg(&mut e, ": unresolved device call after inlining");
+            bytes.push_str(&mut e, ": unresolved device call after inlining");
             lo.kernel_only = false;
             return Result.Err(e);
         }
@@ -1515,9 +1511,9 @@ pub fn compile_all(
             Result.Ok(()) => {}
             Result.Err(why) => {
                 let mut e = vec.Vec::<u8>.new();
-                push_msg(&mut e, "kernel ");
+                bytes.push_str(&mut e, "kernel ");
                 e.extend_from_slice(kname);
-                push_msg(&mut e, ": PTX emit: ");
+                bytes.push_str(&mut e, ": PTX emit: ");
                 e.extend_from_slice(why.as_slice());
                 lo.kernel_only = false;
                 return Result.Err(e);

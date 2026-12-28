@@ -23,7 +23,7 @@ const V_INT: u8 = 1;
 const V_ELEM: u8 = 2;
 const V_PART: u8 = 3;
 
-struct Fill {
+pub struct Fill {
     head: u32,
     body: u32,
     leave: u32,
@@ -87,7 +87,7 @@ fn base_of(b: &clean.Body, cx: &phase.Cx, x: u32, turn: u32, next: u32) -> u32 {
     return if steps then base else NONE;
 }
 
-fn found(b: &clean.Body, cx: &phase.Cx, fl: &flow.Flow, l: u32) -> Option<Fill> {
+pub fn found(b: &clean.Body, cx: &phase.Cx, fl: &flow.Flow, l: u32) -> Option<Fill> {
     let h = fl.head.as_slice()[l as usize];
     let way = shape.way_in(b, fl, l);
     let (stay, leave) = shape.sides(b, fl, l, h);

@@ -64,8 +64,12 @@ fn main() -> i32 {
     io.print(f"str_from: {mid} ({ml} bytes)\n");
     let p2 = mem.slice_ptr(v.as_slice());
     let s2 = unsafe("p2..p2+10 are the elements of v, alive and unchanged while s2 is used") mem.slice(&v, p2, 10);
-    let k: usize = 10 + (last as usize) / 1000;
+    let k: usize = at(10 + (last as usize) / 1000);
     let bad = s2[k];
     io.print(f"unreachable {bad}\n");
     return 0;
+}
+
+fn at(i: usize) -> usize {
+    return i;
 }

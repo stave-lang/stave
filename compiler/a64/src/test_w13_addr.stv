@@ -252,6 +252,64 @@ fn words(f: usize, release: bool) -> vec.Vec<u32> {
         "  store () %1 %4",
         "  ret",
         "}",
+        "fn @20 t.slot_far(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = slot t11",
+        "  %3 = addr.field t14 %2 1",
+        "  store () %3 %1",
+        "  %4 = addr.field t13 %2 10",
+        "  store () %4 %0",
+        "  call () @0",
+        "  %5 = addr.field t13 %2 10",
+        "  %6 = load t0 %5",
+        "  ret %6",
+        "}",
+        "fn @21 t.slots_around_a_big_one(t0, t1) -> t1 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = slot t12",
+        "  %3 = slot t11",
+        "  %4 = slot t12",
+        "  %5 = addr.field t14 %2 2",
+        "  store () %5 %1",
+        "  %6 = addr.field t13 %3 10",
+        "  store () %6 %0",
+        "  %7 = addr.field t14 %4 2",
+        "  store () %7 %1",
+        "  call () @0",
+        "  %8 = addr.field t14 %2 2",
+        "  %9 = load t1 %8",
+        "  %10 = addr.field t14 %4 2",
+        "  %11 = load t1 %10",
+        "  %12 = add.wrap t1 %9 %11",
+        "  ret %12",
+        "}",
+        "fn @22 t.slot_escapes(t0, t27) -> t0 {",
+        "b0(%0: t0, %1: t27):",
+        "  %2 = slot t12",
+        "  %3 = addr.field t13 %2 1",
+        "  store () %3 %0",
+        "  store () %1 %3",
+        "  call () @0",
+        "  %4 = addr.field t13 %2 1",
+        "  %5 = load t0 %4",
+        "  ret %5",
+        "}",
+        "fn @23 t.two_near_slots(t0, t1) -> t1 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = slot t12",
+        "  %3 = slot t12",
+        "  %4 = addr.field t14 %2 2",
+        "  store () %4 %1",
+        "  %5 = addr.field t14 %3 2",
+        "  store () %5 %1",
+        "  call () @0",
+        "  %6 = addr.field t14 %2 2",
+        "  %7 = load t1 %6",
+        "  %8 = addr.field t14 %3 2",
+        "  %9 = load t1 %8",
+        "  %10 = sub.wrap t1 %7 %9",
+        "  ret %10",
+        "}",
     ];
     let mut text = vec.Vec::<u8>.with_capacity(4096);
     for i in 0..rows.len() {
@@ -407,11 +465,69 @@ test fn the_next_index_does_not_overwrite_the_index_of_a_later_store() {
     debug.assert(!write_between(c.as_slice(), l, s, rn_of(s)), "the base stays until the store");
 }
 
-test fn a_field_of_a_slot_keeps_its_address() {
+test fn a_field_of_a_slot_is_an_offset_from_the_frame() {
     let c = words(13, true);
-    let w = find_at(c.as_slice(), STR_W, 0).unwrap_or(31 << 5);
-    debug.assert(rn_of(w) != 31, "the u32 field at 16 is stored through its address");
-    debug.assert(!at_off(c.as_slice(), STR_W, 4), "no access carries the offset of a slot field");
+    let mut frame: usize = 0;
+    for i in 0..c.len() {
+        let w = c.as_slice()[i];
+        let mem = (w & 0xffc0_0000u32) == STR_X || (w & 0xffc0_0000u32) == STR_W || (w & 0xffc0_0000u32) == LDR_X;
+        if mem && rn_of(w) == 31 { frame = frame + 1; }
+    }
+    debug.assert(frame >= 3 && addr_adds(c.as_slice()) == 0, "slot fields use sp without a base register");
+}
+
+fn from_sp(ws: &[u32], base: u32) -> usize {
+    let mut n: usize = 0;
+    for i in 0..ws.len() {
+        if (ws[i] & 0xffc0_0000u32) == base && rn_of(ws[i]) == 31 { n = n + 1; }
+    }
+    return n;
+}
+
+fn from_register(ws: &[u32], base: u32) -> usize {
+    let mut n: usize = 0;
+    for i in 0..ws.len() {
+        if (ws[i] & 0xffc0_0000u32) == base && rn_of(ws[i]) != 31 { n = n + 1; }
+    }
+    return n;
+}
+
+test fn a_slot_field_that_the_frame_offset_does_not_reach_keeps_a_base_register() {
+    let far = words(20, true);
+    let f = far.as_slice();
+    debug.assert(from_sp(f, STR_W) == 1 && from_register(f, STR_W) == 0, "the near field uses sp");
+    debug.assert(from_sp(f, LDR_X) == 0 && rn_of(find_at(f, STR_X, 0).unwrap_or(31 << 5)) != 31, "the field behind 40 kB does not");
+    let two = words(21, true);
+    let t = two.as_slice();
+    debug.assert(from_sp(t, STR_W) == 1 && from_register(t, STR_W) == 1, "only the slot near sp uses it for the store");
+    debug.assert(from_sp(t, LDR_W) == 1 && from_register(t, LDR_W) == 1, "and for the load");
+}
+
+fn sp_offsets(ws: &[u32], base: u32) -> vec.Vec<u32> {
+    let mut v = vec.Vec::<u32>.new();
+    for i in 0..ws.len() {
+        if (ws[i] & 0xffc0_0000u32) == base && rn_of(ws[i]) == 31 { v.push((ws[i] >> 10) & 4095); }
+    }
+    return v;
+}
+
+test fn an_offset_from_sp_is_the_place_of_the_slot_and_the_field() {
+    let c = words(23, true);
+    let s = sp_offsets(c.as_slice(), STR_W);
+    let l = sp_offsets(c.as_slice(), LDR_W);
+    debug.assert(s.len() == 2 && l.len() == 2, "two stores and two loads");
+    let (a, b) = (s.as_slice()[0], s.as_slice()[1]);
+    debug.assert(l.as_slice()[0] == a && l.as_slice()[1] == b, "each load reads what its store wrote");
+    debug.assert((if a < b then a else b) == 4, "the slot at sp has its field at 16");
+    debug.assert((if a < b then b - a else a - b) >= 6, "the other slot is 24 bytes or more away");
+}
+
+test fn a_slot_field_whose_address_leaves_is_computed() {
+    let c = words(22, true);
+    let ws = c.as_slice();
+    debug.assert(from_register(ws, STR_X) == 2, "the store and the store of the address use registers");
+    let s = find_at(ws, STR_X, 0).unwrap_or(31 << 5);
+    debug.assert(rn_of(s) != 31, "no field offset in the access");
 }
 
 test fn debug_code_keeps_the_address() {

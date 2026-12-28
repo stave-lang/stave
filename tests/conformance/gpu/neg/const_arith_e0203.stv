@@ -1,0 +1,14 @@
+//~ CHECK-ONLY
+import std.gpu;
+
+const ZERO: u32 = 0;
+
+kernel fn k(t: gpu.Thread1, y: gpu.Out<u32>) {
+    let a = 4294967295u32 + 1; //~ ERROR E0203
+    match y.at(t) {
+        Option.Some(p) => { *p = a / ZERO; } //~ ERROR E0203
+        Option.None => {}
+    }
+}
+
+fn main() {}

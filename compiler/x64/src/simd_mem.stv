@@ -212,13 +212,42 @@ impl cg.Cg {
         let m = self.vslice(s, i, sh.w)?;
         let x = self.alloc_x()?;
         self.vload(x, m, sh.size)?;
-        return self.vput(rv, x, sh.size);
+        return self.vput_loaded(rv, x, sh.size);
+    }
+
+    pub fn fold_vcopy(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        if self.op(i) != tk.IR_T_VEC_DOT_LOAD || i + 1 >= ih || self.op(i + 1) != tk.IR_T_VEC_DOT_STORE { return Result.Ok(false); }
+        let v = self.ins_res(i);
+        if v == cg.NONE || (v as usize) >= self.uses.len() || (v as usize) >= self.folded.len() || self.uses[v as usize] != 1 { return Result.Ok(false); }
+        let k = self.args(i + 1);
+        if k.n != 3 { return Result.Ok(false); }
+        let o = self.arg(k, 2)?;
+        if o.kind != model.O_VALUE || o.id != v { return Result.Ok(false); }
+        let size = self.voshape(o)?.size;
+        if size != 2 && size != 4 { return Result.Ok(false); }
+        let a = self.args(i);
+        for n in 0..a.n { self.extend_use(self.arg(a, n)?, self.pos + 1); }
+        self.folded[v as usize] = i;
+        return Result.Ok(true);
+    }
+
+    pub fn small_copy(&mut self, m: asm.Mem, v: cg.Opnd, sh: simd.Sh) -> Result<bool, cg.Fault> {
+        if v.kind != model.O_VALUE || (v.id as usize) >= self.folded.len() { return Result.Ok(false); }
+        let j = self.folded[v.id as usize];
+        if j == cg.NONE { return Result.Ok(false); }
+        let a = self.args(j);
+        if self.op(j) != tk.IR_T_VEC_DOT_LOAD || a.n != 2 { return Result.Err(cg.bad("internal: folded vector copy")); }
+        let sm = self.vslice(self.arg(a, 0)?, self.arg(a, 1)?, sh.w)?;
+        self.sized_load(cg.S0, sm, sh.size as% u8, false)?;
+        cg.ck(self.a.mov_mr(simd.size_of(sh.size), m, cg.S0))?;
+        return Result.Ok(true);
     }
 
     pub fn v_store(&mut self, aligned: bool, s: cg.Opnd, i: cg.Opnd, v: cg.Opnd) -> Result<(), cg.Fault> {
         let sh = self.voshape(v)?;
         if aligned { self.valigned(i, sh.n)?; }
         let m = self.vslice(s, i, sh.w)?;
+        if self.small_copy(m, v, sh)? { return Result.Ok(()); }
         let x = self.vread(v, sh.size)?;
         return self.vstore(m, x, sh.size);
     }

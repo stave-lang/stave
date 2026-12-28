@@ -558,6 +558,21 @@ impl cg.Cg {
 
     // ---- blocks
 
+    pub fn branch_cond(&self) -> cg.Opnd {
+        let none = cg.Opnd.{ kind: model.O_CONST, id: cg.NONE };
+        if (self.cur_at as usize) >= self.an.rpo.len() { return none; }
+        let m = self.m;
+        let b = (self.blk_lo + self.an.rpo[self.cur_at as usize]) as usize;
+        let kind = m.blk_tkind.as_slice()[b];
+        if kind == model.TM_CBR {
+            let top = m.blk_topnd.as_slice()[b];
+            return if top == cg.NONE then none else self.opnd(top);
+        }
+        if kind != model.TM_BR { return none; }
+        let t = self.thread(m.blk_tgt_lo.as_slice()[b] as usize);
+        return if self.through(t).is_none() then none else self.opnd(m.tgt_opnd_lo.as_slice()[t]);
+    }
+
     // The compare instruction of block row b that its `cbr` can emit itself: none when a
     // clobbering instruction lies between them (the compare would read its operands after it).
     fn fusable(&self, b: usize) -> u32 {
@@ -987,7 +1002,7 @@ impl cg.Cg {
                 }
                 let mut folded = false;
                 if self.rel {
-                    if self.fold_addr(i, ih)? { folded = true; } else if self.fold_vload(i, ih)? { folded = true; } else if self.fold_split(i, ih)? { folded = true; }
+                    if self.fold_addr(i, ih)? { folded = true; } else if self.fold_vload(i, ih)? || self.fold_vcopy(i, ih)? { folded = true; } else if self.fold_split(i, ih)? { folded = true; }
                 }
                 let s1 = self.saves_end(s0, i);
                 for k in s0..s1 {
@@ -1667,8 +1682,7 @@ impl cg.Cg {
         let cond = self.opnd(m.tgt_opnd_lo.as_slice()[t]);
         let mut jc = cg.Jc.Flag(asm.Cond.Ne);
         if self.fused == cg.NONE {
-            let c = self.read_g(cond)?;
-            self.a.test_rr(asm.Size.D, c, c);
+            self.test_cond(cond)?;
         } else {
             let a = self.args(self.fused);
             if a.n != 2 { return Result.Err(cg.bad("internal: fused compare")); }
@@ -1705,8 +1719,7 @@ impl cg.Cg {
             }
             let mut jc = cg.Jc.Flag(asm.Cond.Ne);
             if self.fused == cg.NONE {
-                let c = self.read_g(cond)?;
-                self.a.test_rr(asm.Size.D, c, c);
+                self.test_cond(cond)?;
             } else {
                 let a = self.args(self.fused);
                 if a.n != 2 { return Result.Err(cg.bad("internal: fused compare")); }

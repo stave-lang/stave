@@ -1,0 +1,313 @@
+import barith;
+import bfacts_fold;
+import bfindings;
+import bprove;
+import bytes;
+import canon;
+import load;
+import model;
+import read;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+import test_refuted;
+import wcheck;
+import witness;
+
+const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release lowered\ntype t0 int u 8\ntype t1 int s 8\ntype t2 bool\ntype t3 int u 32\ntype t4 int u size\ntype t5 slice t3\ntype t6 int s 32\ntype t7 ref t5\n";
+const NONE_ASKED: [bool; 0] = [];
+
+fn ops() -> [&str; 8] {
+    return ["add", "sub", "mul", "div", "rem", "shl", "shr", "neg"];
+}
+
+fn rels() -> [&str; 5] {
+    return ["lt", "ge", "le", "gt", "ne"];
+}
+
+struct Case { m: model.Module, ws: vec.Vec<witness.FnWitness>, fits: witness.Fits }
+
+fn module_of(body: &str) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, HEAD);
+    bytes.push_str(&mut src, body);
+    let ld = load.load_no_audit(src.as_slice());
+    if !ld.ok() {
+        let faults = string.String.from_utf8(ld.errs.render(mem.str_bytes("ir"))).unwrap();
+        debug.assert(false, f"{faults}: {body}".as_str());
+    }
+    let read.Loaded.{ m: m0, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    let mut m = m0;
+    canon.canon(&mut m);
+    return m;
+}
+
+fn case_of(body: &str) -> Case {
+    let m = module_of(body);
+    let (proved0, _, _, fits) = bprove.analyze_all(&m, 1, bprove.REMOVE_AND_FIT, &NONE_ASKED);
+    let mut proved = proved0;
+    let mut ws = vec.Vec::<witness.FnWitness>.new();
+    for i in 0..proved.len() { ws.push(mem.replace(&mut proved.as_mut_slice()[i].w, bfacts_fold.empty_witness_raw(0))); }
+    debug.assert(wcheck.check_module(&m, ws.as_slice()).is_ok(), f"the witness itself: {body}".as_str());
+    let c = Case.{ m: m, ws: ws, fits: fits };
+    let why = c.why_in(&c.m);
+    for k in 0..why.len() { debug.assert(why[k] == witness.RJ_NONE, f"row {k} as it is found: {body}".as_str()); }
+    return c;
+}
+
+impl Case {
+    fn why_in(&self, m: &model.Module) -> vec.Vec<u8> {
+        return wcheck.check_fits(m, self.ws.as_slice(), &self.fits);
+    }
+
+    fn first(&self) -> u8 {
+        return self.why_in(&self.m)[0];
+    }
+}
+
+fn under(n: usize, ty: &str, head: &str, cond_x: &str, cond_y: &str, op: &str) -> string.String {
+    let a: u32 = if head.len() > 0 then 3 else 2;
+    let (b, r) = (a + 1, a + 2);
+    return f"fn @{n} app.f{n}({ty}, {ty}) \{\nb0(%0: {ty}, %1: {ty}):\n{head}  %{a} = {cond_x}\n  cbr %{a} b1() b3()\nb1():\n  %{b} = {cond_y}\n  cbr %{b} b2() b3()\nb2():\n  %{r} = {op}\n  ret\nb3():\n  ret\n}\n";
+}
+
+fn holds(rel: usize, a: i64, b: i64) -> bool {
+    return match rel {
+        0 => a < b,
+        1 => a >= b,
+        2 => a <= b,
+        3 => a > b,
+        _ => a != b,
+    };
+}
+
+fn passes(op: usize, a: i64, b: i64, lo: i64, hi: i64) -> bool {
+    if op == 3 || op == 4 { return b != 0 && (a != lo || b != -1 || lo == 0); }
+    if op == 5 || op == 6 { return b >= 0 && b < 8; }
+    let r = if op == 0 then a + b else if op == 1 then a - b else if op == 2 then a * b else -a;
+    return r >= lo && r <= hi;
+}
+
+test fn no_accepted_row_is_of_an_operation_that_traps() {
+    let mut found: usize = 0;
+    let mut open: usize = 0;
+    for signed in [false, true] {
+        let ty = if signed then "t1" else "t0";
+        let lo: i64 = if signed then -128 else 0;
+        let hi: i64 = if signed then 127 else 255;
+        let ks: [i64; 5] = if signed then [-128, -1, 0, 11, 127] else [0, 1, 7, 16, 255];
+        for op in 0..ops().len() {
+            if op == 7 && !signed { continue; }
+            for a in 0..25usize {
+                for b in 0..25usize {
+                    let (ra, ka, rb, kb) = (a / 5, ks[a % 5], b / 5, ks[b % 5]);
+                    let args = if op == 7 then "%0" else "%0 %1";
+                    let name = ops()[op];
+                    let (na, nb) = (rels()[ra], rels()[rb]);
+                    let cx = f"{na} t2 %0 {ka}";
+                    let cy = f"{nb} t2 %1 {kb}";
+                    let what = f"{name} {ty} {args}";
+                    let body = under(0, ty, "", cx.as_str(), cy.as_str(), what.as_str());
+                    let c = case_of(body.as_str());
+                    let mut safe = true;
+                    let mut x = lo;
+                    while x <= hi && safe {
+                        if holds(ra, x, ka) {
+                            let mut y = lo;
+                            while y <= hi && safe {
+                                if holds(rb, y, kb) { safe = passes(op, x, y, lo, hi); }
+                                y = y + 1;
+                            }
+                        }
+                        x = x + 1;
+                    }
+                    debug.assert(safe || c.fits.inst.len() == 0, f"a row of an operation that traps: {body}".as_str());
+                    if c.fits.inst.len() > 0 { found = found + 1; } else if safe { open = open + 1; }
+                }
+            }
+        }
+    }
+    debug.assert(found > 1000 && open < found, f"rows {found}, safe without a row {open}".as_str());
+}
+
+fn forms() -> [(&str, &str, &str, &str, &str); 14] {
+    return [
+        ("t3", "", "le t2 %0 4294967000", "le t2 %1 295", "add t3 %0 %1"),
+        ("t6", "", "ge t2 %0 -5", "le t2 %0 7", "add t6 %0 2147483640"),
+        ("t3", "", "le t2 %1 %0", "lt t2 %1 9", "sub t3 %0 %1"),
+        ("t3", "", "ne t2 %0 0", "lt t2 %1 9", "sub t3 %0 1"),
+        ("t3", "", "lt t2 %0 65536", "le t2 %1 65535", "mul t3 %0 %1"),
+        ("t6", "", "ge t2 %0 0", "le t2 %0 3", "mul t6 %0 715827882"),
+        ("t3", "", "lt t2 %1 32", "le t2 %1 90", "shl t3 %0 %1"),
+        ("t3", "", "lt t2 %1 32", "le t2 %1 90", "shr t3 %0 %1"),
+        ("t3", "", "ne t2 %1 0", "le t2 %1 90", "div t3 %0 %1"),
+        ("t6", "", "ge t2 %1 1", "le t2 %1 90", "rem t6 %0 %1"),
+        ("t6", "", "gt t2 %0 -2147483648", "le t2 %1 90", "neg t6 %0"),
+        ("t3", "  %2 = and t3 %1 31\n", "lt t2 %0 5", "lt t2 %0 4", "shl t3 %0 %2"),
+        ("t3", "  %2 = add t3 %1 3\n", "lt t2 %2 9", "lt t2 %0 4", "add t3 %1 4294967290"),
+        ("t4", "", "lt t2 %0 %1", "lt t2 %1 90", "add t4 %0 1"),
+    ];
+}
+
+fn form(k: usize) -> string.String {
+    return form_in(0, k);
+}
+
+fn form_in(n: usize, k: usize) -> string.String {
+    let (ty, head, a, b, op) = forms()[k];
+    return under(n, ty, head, a, b, op);
+}
+
+fn last_row(c: &Case) -> usize {
+    debug.assert(c.fits.inst.len() > 0, "a row");
+    return c.fits.inst.len() - 1;
+}
+
+test fn a_row_with_a_changed_edge_is_refused() {
+    let mut tried: usize = 0;
+    for k in 0..forms().len() {
+        let mut c = case_of(form(k).as_str());
+        let row = last_row(&c);
+        for g in 0..witness.FIT_GOALS {
+            let at = witness.FIT_GOALS * row + g;
+            let lo = c.fits.elo[at] as usize;
+            let n = c.fits.en[at];
+            for e in lo..lo + n as usize {
+                for way in 0..24usize {
+                    if way == 18 || way == 19 { continue; }
+                    test_refuted.turn(&mut c.ws.as_mut_slice()[0], e, way);
+                    debug.assert(c.why_in(&c.m)[row] != witness.RJ_NONE, f"form {k}, goal {g}, edge {e}, way {way}".as_str());
+                    test_refuted.turn(&mut c.ws.as_mut_slice()[0], e, if way % 2 == 0 then way + 1 else way - 1);
+                    tried = tried + 1;
+                }
+            }
+            if n > 0 {
+                c.fits.en.as_mut_slice()[at] = n - 1;
+                debug.assert(c.why_in(&c.m)[row] != witness.RJ_NONE, f"form {k}, goal {g}: an edge short".as_str());
+            }
+            c.fits.en.as_mut_slice()[at] = n + 1;
+            debug.assert(c.why_in(&c.m)[row] != witness.RJ_NONE, f"form {k}, goal {g}: an edge too many".as_str());
+            c.fits.en.as_mut_slice()[at] = n;
+        }
+        debug.assert(c.why_in(&c.m)[row] == witness.RJ_NONE, "the edges are back as they were");
+    }
+    debug.assert(tried > 500, f"{tried} changed edges".as_str());
+}
+
+test fn a_row_with_another_instruction_or_claim_is_refused() {
+    for k in 0..forms().len() {
+        let mut c = case_of(form(k).as_str());
+        let row = last_row(&c);
+        let q = c.fits.inst[row];
+        for other in 0..q + 3 {
+            if other == q { continue; }
+            c.fits.inst.as_mut_slice()[row] = other;
+            debug.assert(c.why_in(&c.m)[row] != witness.RJ_NONE, f"form {k}: instruction {other}".as_str());
+        }
+        c.fits.inst.as_mut_slice()[row] = q;
+        let (_, _, _, _, op) = forms()[k];
+        if !op.starts_with("add") && !op.starts_with("mul") { continue; }
+        let (uhi, ulo, vhi, vlo) = (c.fits.uhi[row], c.fits.ulo[row], c.fits.vhi[row], c.fits.vlo[row]);
+        c.fits.vlo.as_mut_slice()[row] = vlo -% 1;
+        debug.assert(c.why_in(&c.m)[row] != witness.RJ_NONE, f"form {k}: a claim below the operand".as_str());
+        c.fits.vlo.as_mut_slice()[row] = vlo;
+        c.fits.vhi.as_mut_slice()[row] = vhi + 1;
+        debug.assert(c.why_in(&c.m)[row] != witness.RJ_NONE, f"form {k}: a claim past the type".as_str());
+        c.fits.vhi.as_mut_slice()[row] = vhi;
+        c.fits.uhi.as_mut_slice()[row] = uhi +% 1;
+        debug.assert(c.why_in(&c.m)[row] != witness.RJ_NONE, f"form {k}: the other claim past the type".as_str());
+        c.fits.uhi.as_mut_slice()[row] = uhi;
+        c.fits.ulo.as_mut_slice()[row] = if op.starts_with("add") then ulo +% 1 else ulo -% 1;
+        debug.assert(c.why_in(&c.m)[row] != witness.RJ_NONE, f"form {k}: a claim the operand breaks".as_str());
+        c.fits.ulo.as_mut_slice()[row] = ulo;
+        debug.assert(c.why_in(&c.m)[row] == witness.RJ_NONE, "the claims are back as they were");
+    }
+}
+
+test fn a_row_of_a_program_that_can_trap_is_refused() {
+    let near: [(usize, &str, &str, &str); 30] = [
+        (0, "le t2 %0 4294967001", "le t2 %1 295", "add t3 %0 %1"),
+        (0, "le t2 %0 4294967000", "le t2 %1 296", "add t3 %0 %1"),
+        (0, "ge t2 %0 4294967000", "le t2 %1 295", "add t3 %0 %1"),
+        (0, "le t2 %0 4294967000", "le t2 %1 295", "mul t3 %0 %1"),
+        (0, "le t2 %0 4294967000", "le t2 %1 295", "sub t3 %0 %1"),
+        (1, "ge t2 %0 -5", "le t2 %0 8", "add t6 %0 2147483640"),
+        (1, "ge t2 %0 -5", "le t2 %0 7", "add t6 %0 2147483641"),
+        (2, "le t2 %0 %1", "lt t2 %1 9", "sub t3 %0 %1"),
+        (2, "le t2 %1 %0", "lt t2 %1 9", "sub t3 %1 %0"),
+        (2, "ne t2 %1 %0", "lt t2 %1 9", "sub t3 %0 %1"),
+        (3, "ne t2 %0 1", "lt t2 %1 9", "sub t3 %0 1"),
+        (3, "eq t2 %0 0", "lt t2 %1 9", "sub t3 %0 1"),
+        (3, "ne t2 %1 0", "lt t2 %1 9", "sub t3 %0 1"),
+        (3, "ne t2 %0 0", "lt t2 %1 9", "sub t3 %0 2"),
+        (4, "lt t2 %0 65539", "le t2 %1 65535", "mul t3 %0 %1"),
+        (4, "lt t2 %0 65536", "le t2 %1 65538", "mul t3 %0 %1"),
+        (5, "ge t2 %0 -4", "le t2 %0 3", "mul t6 %0 715827882"),
+        (5, "ge t2 %0 0", "le t2 %0 4", "mul t6 %0 715827882"),
+        (5, "ge t2 %0 0", "le t2 %0 3", "mul t6 %0 715827883"),
+        (6, "lt t2 %1 33", "le t2 %1 90", "shl t3 %0 %1"),
+        (6, "lt t2 %0 32", "le t2 %1 90", "shl t3 %0 %1"),
+        (7, "le t2 %1 32", "le t2 %1 90", "shr t3 %0 %1"),
+        (8, "ne t2 %0 0", "le t2 %1 90", "div t3 %0 %1"),
+        (8, "eq t2 %1 0", "le t2 %1 90", "div t3 %0 %1"),
+        (8, "ne t2 %1 1", "le t2 %1 90", "div t3 %0 %1"),
+        (9, "ge t2 %1 0", "le t2 %1 90", "rem t6 %0 %1"),
+        (9, "ne t2 %1 0", "le t2 %1 90", "rem t6 %0 %1"),
+        (10, "ge t2 %0 -2147483648", "le t2 %1 90", "neg t6 %0"),
+        (13, "lt t2 %1 %0", "lt t2 %1 90", "add t4 %0 1"),
+        (13, "lt t2 %0 %1", "lt t2 %1 90", "add t4 %1 18446744073709551600"),
+    ];
+    for i in 0..near.len() {
+        let (k, a, b, op) = near[i];
+        let c = case_of(form(k).as_str());
+        let row = last_row(&c);
+        let (ty, head, _, _, _) = forms()[k];
+        let m = module_of(under(0, ty, head, a, b, op).as_str());
+        let why = c.why_in(&m);
+        debug.assert(why[row] != witness.RJ_NONE, f"program {i}".as_str());
+    }
+}
+
+test fn rows_out_of_order_or_of_two_lengths_are_refused() {
+    let mut c = case_of("fn @0 app.f(t0) {\nb0(%0: t0):\n  %1 = cast t3 %0\n  %2 = add t3 %1 1\n  %3 = add t3 %1 2\n  ret\n}\n");
+    debug.assert(c.fits.inst.len() == 2, "two rows");
+    c.fits.inst.swap(0, 1);
+    debug.assert(c.why_in(&c.m)[1] == witness.RJ_NOT_A_CHECK, "rows out of order");
+    c.fits.inst.swap(0, 1);
+    let q = c.fits.inst[0];
+    c.fits.inst.as_mut_slice()[1] = q;
+    debug.assert(c.why_in(&c.m)[1] == witness.RJ_NOT_A_CHECK, "one row twice");
+    c.fits.inst.as_mut_slice()[1] = 2;
+    debug.assert(c.first() == witness.RJ_NONE && c.why_in(&c.m)[1] == witness.RJ_NONE, "the rows are back as they were");
+    c.fits.func.as_mut_slice()[0] = 1;
+    debug.assert(c.first() == witness.RJ_REPEATED, "a fn without a witness");
+    c.fits.func.as_mut_slice()[0] = 0;
+    c.fits.en.push(0);
+    debug.assert(c.first() == witness.RJ_REPEATED && c.why_in(&c.m)[1] == witness.RJ_REPEATED, "columns of two lengths");
+}
+
+test fn a_length_that_was_read_leaves_room_for_one() {
+    let c = case_of("fn @0 app.f(t7, t4) {\nb0(%0: t7, %1: t4):\n  %2 = slice.len t4 %0\n  %3 = lt t2 %1 %2\n  cbr %3 b1() b2()\nb1():\n  %4 = add t4 %1 1\n  ret\nb2():\n  %5 = add t4 %1 1\n  ret\n}\n");
+    debug.assert(c.fits.inst.len() == 1 && c.fits.inst[0] == 2, "the sum below the length, and not the other");
+}
+
+test fn the_rows_follow_their_instructions_past_a_removed_check() {
+    let mut m = module_of("fn @0 app.f(t7, t0) {\nb0(%0: t7, %1: t0):\n  check.bounds () 1 4\n  %2 = cast t3 %1\n  check.bounds () 2 4\n  %3 = add t3 %2 1\n  %4 = mul t3 %3 4294967295\n  ret\n}\n");
+    let rem = bfindings.remove_and_fit(&mut m).unwrap();
+    debug.assert(m.ins_op.len() == 3 && rem.fits.row(0).eq(&[1u32]), "the sum is known to fit, the product is not");
+    let mut n = module_of("fn @0 app.f(t0) {\nb0(%0: t0):\n  %1 = cast t3 %0\n  %2 = add t3 %1 1\n  ret\n}\n");
+    debug.assert(bfindings.remove_proven_checks(&mut n, true).unwrap().fits.rows() == 0, "a build asks for no rows");
+}
+
+test fn the_rows_do_not_change_with_the_number_of_runs() {
+    let mut src = string.String.new();
+    for k in 0..forms().len() { src.push_str(form_in(k, k).as_str()); }
+    let m = module_of(src.as_str());
+    let (_, _, _, one) = bprove.analyze_all(&m, 1, bprove.REMOVE_AND_FIT, &NONE_ASKED);
+    debug.assert(one.inst.len() >= forms().len(), "a row of each form");
+    for runs in 2..6usize {
+        let (_, _, _, t) = bprove.analyze_all(&m, runs, bprove.REMOVE_AND_FIT, &NONE_ASKED);
+        debug.assert(t.func.as_slice().eq(one.func.as_slice()) && t.inst.as_slice().eq(one.inst.as_slice()) && t.elo.as_slice().eq(one.elo.as_slice()), "the same rows");
+    }
+}

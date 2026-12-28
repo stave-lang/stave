@@ -1739,10 +1739,6 @@ fn row_of(us: &[Unit], t: &Table, of: u32) -> Row {
     return r;
 }
 
-fn put_n(out: &mut vec.Vec<u8>, n: u64) {
-    text.push_u64(out, n);
-}
-
 fn pad(out: &mut vec.Vec<u8>, s: &[u8], width: usize, right: bool) {
     if !right { out.extend_from_slice(s); }
     for _k in s.len()..width { out.push(32); }
@@ -1751,7 +1747,7 @@ fn pad(out: &mut vec.Vec<u8>, s: &[u8], width: usize, right: bool) {
 
 fn pad_n(out: &mut vec.Vec<u8>, n: u64, width: usize) {
     let mut d = vec.Vec::<u8>.new();
-    put_n(&mut d, n);
+    text.push_u64(&mut d, n);
     pad(out, d.as_slice(), width, true);
 }
 
@@ -1766,7 +1762,7 @@ fn put_json_n(out: &mut vec.Vec<u8>, key: &str, n: u64) {
     diag_out.push_str(out, ",\"");
     diag_out.push_str(out, key);
     diag_out.push_str(out, "\":");
-    put_n(out, n);
+    text.push_u64(out, n);
 }
 
 fn marks_text(us: &[Unit], t: &Table, out: &mut vec.Vec<u8>) {
@@ -1778,9 +1774,9 @@ fn marks_text(us: &[Unit], t: &Table, out: &mut vec.Vec<u8>) {
             let name = u.fn_name(m);
             out.extend_from_slice(u.name.as_bytes());
             out.push(58);
-            put_n(out, line as u64);
+            text.push_u64(out, line as u64);
             out.push(58);
-            put_n(out, col as u64);
+            text.push_u64(out, col as u64);
             diag_out.push_str(out, ": ");
             diag_out.push_str(out, kind_name(m.kind));
             if name.len() > 0 {
@@ -1816,7 +1812,7 @@ pub fn render_text(us: &[Unit], t: &Table) -> vec.Vec<u8> {
         let (at, _) = u.position(r.at);
         out.extend_from_slice(u.name.as_bytes());
         out.push(58);
-        put_n(&mut out, line as u64);
+        text.push_u64(&mut out, line as u64);
         diag_out.push_str(&mut out, ": ");
         out.extend_from_slice(name.as_slice());
         diag_out.push_str(&mut out, ": ");
@@ -1826,7 +1822,7 @@ pub fn render_text(us: &[Unit], t: &Table) -> vec.Vec<u8> {
             out.extend_from_slice(u.word(r.param as usize));
         }
         diag_out.push_str(&mut out, ", line ");
-        put_n(&mut out, at as u64);
+        text.push_u64(&mut out, at as u64);
         out.push(10);
     }
     if t.prims.len() > 0 {
@@ -1912,7 +1908,7 @@ pub fn render_json(us: &[Unit], t: &Table) -> vec.Vec<u8> {
     }
     let all = row_of(us, t, NONE);
     diag_out.push_str(o, "],\n\"total\":{\"sites\":");
-    put_n(o, all.sites as u64);
+    text.push_u64(o, all.sites as u64);
     put_json_n(o, "texts", all.texts as u64);
     put_json_n(o, "lines", all.lines as u64);
     put_json_n(o, "core", all.core as u64);

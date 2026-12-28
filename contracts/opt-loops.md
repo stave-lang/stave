@@ -128,8 +128,9 @@ runs. Params and results hold their int where all operands are known ints; every
 The loop goes when the walk has met a store to each whole element below `n`. It stays when, before that,
 the walk meets
 
-- a load of an element not yet written, of the whole array, or at an index that is not known, or any use
-  of an address of the slot but a step to a part, a load, and the address of a store;
+- a load of an element not yet written, of the whole array, or at an index that is not known or not
+  below the length, or any use of an address of the slot but a step to a part, a load, and the address
+  of a store;
 - a branch on an unknown value, a `switch`, a `return`, or the head of the loop itself;
 - a call other than the store of the call-site word, a fence, or an intrinsic other than those that only
   give an address or a table;
@@ -138,4 +139,7 @@ the walk meets
 - the end of its work: 32768 instructions for all loops of a body.
 
 The facts are LC and O7 of [soundness.md](soundness.md) "Memory facts", use 2. Tests:
-`compiler/opt/src/test_w13_zero.stv`, one per reason to stay.
+`compiler/opt/src/test_fill.stv` (the form of the loop, each reason to stay, a text per way an address
+gets out of the slot) and `compiler/opt/src/test_w13_zero.stv`; `tests/conformance/run/release_fill_*.stv`,
+programs that alias on purpose; `tests/mutants/fill.txt`, a list of faults put into the pass and into the
+facts it reads, each caught by a unit test (`tools/ci-step/run.sh opt-mutants`).

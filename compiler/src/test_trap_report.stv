@@ -75,7 +75,7 @@ test fn a_row_names_kind_form_class_reason_and_missing_fact() {
     says(s, "parts", "overflow rem no-fact: no fact about the operands; needs a / (b + 1) fits in i32\n");
     says(s, "counted", "overflow add counter: a counter of a loop, with no bound the facts show; needs k + 1 fits in u32\n");
     says(s, "tested", "overflow mul tested: ");
-    says(s, "small", "overflow add by-type: can not fail for any value of its types, but the check stays; ");
+    says(s, "small", "overflow mul by-type: can not fail for any value of its types, but the check stays; ");
     says(s, "some", "div-by-zero div guarded: can not fail by the facts here, but the check stays; needs b != 0\n");
     says(s, "held", "assert clamp no-fact: no fact about the operands; needs lo <= hi\n");
     says(s, "need", "contract requires unproven: the prover did not show the clause; left to the callers\n");
@@ -93,6 +93,25 @@ test fn a_call_row_names_the_kinds_and_the_way_to_the_trap() {
     says(s, "through", "can trap: overflow\n");
     says(s, "never_made", "not looked at: no-instance\n");
     debug.assert(rows_of(s, ": main.safe: ", true).len() == 0, "a proved place is no row");
+}
+
+test fn arithmetic_that_the_checker_accepts_is_no_row() {
+    let src = "fn less(a: u32, b: u32) -> u32 {\n    if b <= a { return a - b; }\n    return 0;\n}\nfn part(a: u32, b: u32) -> u32 {\n    if b != 0 { return a / b; }\n    return 0;\n}\nfn open(a: u32, b: u32) -> u32 {\n    if b <= a { return a - b - 1; }\n    return 0;\n}\nfn main() {\n    let _ = less(2, 1) +% part(2, 1) +% open(2, 1);\n}\n";
+    let said = ran(src, false, true, false, trap_report.EVERY_KIND);
+    let s = said.as_str();
+    for name in ["less", "part"] { debug.assert(rows_of(s, f": main.{name}: ".as_str(), true).len() == 0, s); }
+    let left = rows_of(s, ": main.open: overflow sub ", true);
+    debug.assert(count(left.as_str()) == 1, s);
+    let lines = ran(src, false, true, true, trap_report.EVERY_KIND);
+    let proved = rows_of(lines.as_str(), "\"proved_row\":true", true);
+    let p = proved.as_str();
+    for want in ["\"line\":2,\"col\":26,", "\"line\":6,\"col\":26,", "\"line\":10,\"col\":26,"] {
+        debug.assert(count(rows_of(p, want, true).as_str()) == 1, f"{want}:\n{p}".as_str());
+    }
+    debug.assert(count(p) == 3, p);
+    debug.assert(count(rows_of(p, "\"form\":\"div\",\"kind\":\"div-by-zero\"", true).as_str()) == 1, p);
+    let short = ran(src, false, false, true, trap_report.EVERY_KIND);
+    debug.assert(rows_of(short.as_str(), "proved_row", true).len() == 0, short.as_str());
 }
 
 test fn an_import_is_a_row_and_a_count() {

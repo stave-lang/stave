@@ -19,6 +19,7 @@ import read;
 import std.debug;
 import std.idx;
 import std.mem;
+import std.string;
 import std.vec;
 import wcheck;
 import witness;
@@ -1869,4 +1870,184 @@ test fn kept_inlined_counts_only_the_reloads_a_proof_reads() {
     debug.assert(k && s.len() == 3, "kept");
     debug.assert(s.as_slice()[0] == 1, "the index's proof reads a reload through param 0");
     debug.assert(s.as_slice()[1] == baudit.NO_STEPS, "no proof reads the second load of param 1's field");
+}
+
+struct Long {
+    text: vec.Vec<u8>,
+    v: u32,
+    b: u32,
+}
+
+impl Long {
+    fn new(params: &str, vals: u32) -> Long {
+        let mut o = Long.{ text: vec.Vec::<u8>.new(), v: vals, b: 0 };
+        for t in ["type t0 int u size", "type t1 int u 8", "type t2 slice t1", "type t3 ref t2", "type t4 ref t1", "type t5 bool"] { o.line(t); }
+        o.line(&f"fn @0 app.f({params}) -> t0 \{");
+        return o;
+    }
+
+    fn line(&mut self, s: &str) {
+        bytes.push_str(&mut self.text, s);
+        self.text.push(10);
+    }
+
+    fn val(&mut self, s: &str) -> u32 {
+        let v = self.v;
+        self.v = v + 1;
+        self.line(&f"  %{v} = {s}");
+        return v;
+    }
+
+    fn unless(&mut self, cond: &str) {
+        let c = self.val(cond);
+        let f = self.b + 1;
+        let n = self.b + 2;
+        self.b = n;
+        self.line(&f"  cbr %{c} b{f}() b{n}()");
+        self.line(&f"b{f}():");
+        self.line("  panic.bounds ()");
+        self.line("  unreachable");
+        self.line(&f"b{n}():");
+    }
+
+    fn start(&mut self, s: u32, tested: &str, used: &str) -> u32 {
+        let n = self.val(&f"slice.len t0 %{s}");
+        self.unless(&f"gt t5 {tested} %{n}");
+        let p = self.val(&f"addr.elem t4 %{s} {used}");
+        let l = self.val(&f"sub t0 %{n} {used}");
+        return self.val(&f"slice.make t3 %{p} %{l}");
+    }
+
+    fn module(self) -> model.Module {
+        let mut o = self;
+        o.line("  ret 0");
+        o.line("}");
+        let Long.{ text, v: _, b: _ } = o;
+        let t = string.String.from_utf8(text).unwrap();
+        return load_ir(IR_HDR, &[t.as_str()], true);
+    }
+}
+
+fn refused(o: Long) -> usize {
+    let m = o.module();
+    let cl = claims_of(&m);
+    let (_, bad) = baudit.audit_module(&m, &cl);
+    return bad.inst.len();
+}
+
+fn many_starts(n: u32, over: u32) -> Long {
+    let mut o = Long.new("t3", 1);
+    o.line("b0(%0: t3):");
+    for k in 1..n + 1 {
+        let used = if k == n then k + over else k;
+        let _ = o.start(0, &f"{k}", &f"{used}");
+    }
+    return o;
+}
+
+fn narrowed(n: u32, tested: u32, used: u32) -> Long {
+    let mut o = Long.new("t3", 1);
+    o.line("b0(%0: t3):");
+    let mut s: u32 = 0;
+    for _ in 0..n { s = o.start(s, &f"{tested}", &f"{used}"); }
+    return o;
+}
+
+fn summed(n: u32, over: u32) -> Long {
+    let mut o = Long.new("t3, t0", 2);
+    o.line("b0(%0: t3, %1: t0):");
+    let mut j: u32 = 1;
+    for _ in 0..n { j = o.val(&f"add t0 %{j} 1"); }
+    let u = if over == 0 then j else o.val(&f"add t0 %{j} {over}");
+    let _ = o.start(0, &f"%{j}", &f"%{u}");
+    return o;
+}
+
+test fn a_long_body_keeps_its_slice_starts_guarded() {
+    for n in [1u32, 8, 9, 10, 64, 65, 200] {
+        debug.assert(refused(many_starts(n, 0)) == 0, "one start per constant, each tested");
+        debug.assert(refused(many_starts(n, 1)) == 1, "a start one past the tested one");
+        debug.assert(refused(narrowed(n, 1, 1)) == 0, "one slice made shorter many times");
+        debug.assert(refused(narrowed(n, 1, 2)) == n as usize, "a step of two behind a test for one");
+        debug.assert(refused(summed(n, 0)) == 0, "a start with many constants added");
+        debug.assert(refused(summed(n, 1)) == 1, "a start with one more than the tested sum");
+    }
+}
+
+test fn a_removed_check_is_proved_again_behind_many_tests() {
+    for n in [1u32, 63, 64, 200] {
+        let mut o = Long.new("t3, t3, t0, t0", 4);
+        o.line("b0(%0: t3, %1: t3, %2: t0, %3: t0):");
+        let z = o.val("slice.len t0 %0");
+        o.unless(&f"gt t5 %3 %{z}");
+        o.unless("ge t5 %2 %3");
+        for k in 0..n + 1 {
+            if k == 0 || k == n {
+                let a = o.val("slice.len t0 %0");
+                o.line(&f"  check.bounds () %2 %{a}");
+                let p = o.val("addr.elem t4 %0 %2");
+                let _ = o.val(&f"load t1 %{p}");
+            }
+            let w = o.val("slice.len t0 %1");
+            o.unless(&f"gt t5 %2 %{w}");
+        }
+        let mut m = o.module();
+        let (_, _, acc) = elide_and_verify(&mut m, false);
+        debug.assert(count_op(&m, 0, ops.IR_T_CHECK_DOT_BOUNDS) == 0, "both checks are removed");
+        debug.assert(acc.guard_kind.len() == 2 && acc.guard_kind.as_slice()[1] == baudit.GK_PROOF, "the second access has a proof of its own");
+    }
+}
+
+fn two_sided(near: bool, second: &str, inside: bool) -> usize {
+    let mut o = Long.new("t3, t0, t0, t5", 4);
+    o.line("b0(%0: t3, %1: t0, %2: t0, %3: t5):");
+    let n = o.val("slice.len t0 %0");
+    if near {
+        let far = o.val(&f"add t0 %{n} 1000");
+        o.unless(&f"gt t5 %1 %{far}");
+    }
+    let b = o.b;
+    let (b1, b2, b3, b4) = (b + 1, b + 2, b + 3, b + 4);
+    if inside {
+        let c = o.val("ge t5 %1 %2");
+        o.line(&f"  cbr %{c} b{b1}() b{b2}()");
+        o.line(&f"b{b1}():");
+        o.line("  ret 0");
+    } else {
+        o.line(&f"  cbr %3 b{b1}() b{b2}()");
+        o.line(&f"b{b1}():");
+        let c = o.val("ge t5 %1 %2");
+        o.line(&f"  cbr %{c} b{b3}() b{b4}()");
+    }
+    o.line(&f"b{b2}():");
+    if inside {
+        let d = o.val(second);
+        o.line(&f"  cbr %{d} b{b3}() b{b4}()");
+        o.line(&f"b{b3}():");
+        o.line("  ret 0");
+        o.line(&f"b{b4}():");
+    }
+    let p = o.val("addr.elem t4 %0 %1");
+    let _ = o.val(&f"load t1 %{p}");
+    if !inside {
+        o.line("  ret 0");
+        o.line(&f"b{b3}():");
+        o.line("  ret 0");
+        o.line(&f"b{b4}():");
+        let d = o.val(second);
+        let (b5, b6) = (b + 5, b + 6);
+        o.line(&f"  cbr %{d} b{b5}() b{b6}()");
+        o.line(&f"b{b5}():");
+        o.line("  ret 0");
+        o.line(&f"b{b6}():");
+    }
+    return refused(o);
+}
+
+test fn facts_that_exclude_each_other_guard_only_where_they_hold() {
+    debug.assert(two_sided(true, "ge t5 %2 %1", true) == 0, "each turn around the two tests lowers the index");
+    debug.assert(two_sided(true, "gt t5 %2 %1", true) == 0, "one test strict is enough");
+    debug.assert(two_sided(false, "ge t5 %2 %1", true) == 1, "nothing ties the index to the length");
+    debug.assert(two_sided(true, "le t5 %2 %1", true) == 1, "the two tests say the same");
+    debug.assert(two_sided(true, "ge t5 %2 %1", false) == 1, "the tests are on another path");
 }

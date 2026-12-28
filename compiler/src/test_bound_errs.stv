@@ -1,0 +1,103 @@
+import build_cmd;
+import fmt_cmd;
+import test_build_cmd;
+import test_kit;
+import text;
+import ir.bytes;
+import std.debug;
+import std.string;
+import std.vec;
+
+const FAILS: &str = "import std.debug;\nfn index(xs: &[u32; 4], k: usize) -> u32 {\n    return xs[k + 4];\n}\nfn range(xs: &[u32], a: usize) -> usize {\n    debug.assert(a > xs.len(), \"past\");\n    return xs[a..].len();\n}\nfn right(xs: &[u32], a: usize) -> u32 {\n    return xs[a];\n}\nfn main() {\n    let xs = [1u32, 2, 3, 4];\n    let _ = index(&xs, 1) +% right(&xs, 1);\n}\n";
+
+fn cli_of(is_build: bool, release: bool) -> build_cmd.Cli {
+    let mut cli = build_cmd.Cli.defaults(is_build);
+    cli.release = release;
+    return cli;
+}
+
+fn codes(r: &build_cmd.BuildOut) -> string.String {
+    let mut o = vec.Vec::<u8>.new();
+    for k in 0..r.observed.code.len() {
+        bytes.push_u32(&mut o, r.observed.code[k] as u32);
+        o.push(64);
+        bytes.push_u32(&mut o, r.observed.line[k]);
+        o.push(32);
+    }
+    return text.string_of(o.as_slice());
+}
+
+fn says(src: &str, cli: build_cmd.Cli, want: &str) -> build_cmd.BuildOut {
+    let mut c = cli;
+    let r = test_build_cmd.run_disk_cli(src, &mut c);
+    let got = codes(&r);
+    let err = text.string_of(r.err.as_slice());
+    debug.assert(text.eq_str(got.as_bytes(), want), f"{got}, want {want}: {err}".as_str());
+    let code = if got.as_bytes().len() == 0 then fmt_cmd.EXIT_OK else fmt_cmd.EXIT_USER;
+    debug.assert(r.code == code, err.as_str());
+    return r;
+}
+
+test fn a_check_and_a_build_name_the_same_places() {
+    let checked = says(FAILS, cli_of(false, false), "226@3 226@7 ");
+    let built = says(FAILS, cli_of(true, false), "226@3 226@7 ");
+    debug.assert(!built.has_elf, "no program");
+    for r in [&checked, &built] {
+        let err = r.err.as_slice();
+        debug.assert(test_kit.has(err, "main.stv:3:14: error[E0226]: this always fails its bounds check\n"), text.string_of(err).as_str());
+        debug.assert(test_kit.has(err, "main.stv:7:14: error[E0226]"), text.string_of(err).as_str());
+        debug.assert(test_kit.has(err, "main.stv:6:11: a fact of the proof\n"), text.string_of(err).as_str());
+    }
+}
+
+test fn closures_and_spawns_count_with_their_fn() {
+    let src = "import std.thread;\nfn f(xs: &mut [u32; 4]) {\n    let g = fn() -> usize {\n        let i: usize = 5;\n        return xs[i..].len();\n    };\n    let _ = g();\n    scope {\n        spawn {\n            let i: usize = 4;\n            xs[i] = 1;\n        }\n    }\n    let t: &[u32] = xs;\n    thread.par_for(0, 0, fn(i: usize) { let _ = t[t.len() + i]; });\n}\nfn main() {}\n";
+    for is_build in [false, true] { let _ = says(src, cli_of(is_build, false), "226@5 226@11 "); }
+}
+
+test fn a_release_build_looks_at_the_fns_it_builds() {
+    let _ = says(FAILS, cli_of(true, true), "226@3 ");
+}
+
+test fn a_test_fn_is_looked_at_by_test() {
+    let src = "test fn t() {\n    let xs = [1u32, 2];\n    let i: usize = 2;\n    let _ = xs[i];\n}\nfn main() {}\n";
+    let _ = says(src, cli_of(false, false), "");
+    let mut cli = cli_of(false, false);
+    cli.tests = true;
+    let _ = says(src, cli, "226@4 ");
+}
+
+test fn a_place_of_a_dependency_is_left_out() {
+    let app = "import dep;\nfn main() {\n    let _ = dep.past([1, 2]);\n}\n";
+    let lib = "pub fn past(xs: [u32; 2]) -> u32 {\n    let i: usize = 2;\n    return xs[i];\n}\n";
+    for is_build in [false, true] {
+        let mut cli = cli_of(is_build, false);
+        let r = test_build_cmd.run_disk_pair(app, lib, &mut cli);
+        debug.assert(r.code == fmt_cmd.EXIT_OK && r.observed.code.len() == 0, text.string_of(r.err.as_slice()).as_str());
+    }
+}
+
+test fn the_reports_that_check_first_say_it() {
+    for k in [build_cmd.REPORT_LOOPS, build_cmd.REPORT_DUP, build_cmd.REPORT_BOUNDS] {
+        let mut cli = cli_of(false, false);
+        cli.report = k;
+        let r = says(FAILS, cli, "226@3 226@7 ");
+        debug.assert(r.loops.is_none() && r.dup.is_none() && r.bounds.is_none(), "no report");
+    }
+    let mut traps = cli_of(false, false);
+    traps.report = build_cmd.REPORT_TRAPS;
+    debug.assert(says(FAILS, traps, "").effects.is_some(), "a list of traps");
+    let mut effects = cli_of(false, false);
+    effects.effects = true;
+    debug.assert(says(FAILS, effects, "").effects.is_some(), "a list of effects");
+}
+
+test fn another_error_comes_alone() {
+    let _ = says("fn f(xs: &[u32; 2]) -> u32 without(trap) {\n    let i: usize = 2;\n    return xs[i];\n}\nfn main() {}\n", cli_of(false, false), "1401@1 ");
+    let _ = says("fn f(xs: &[u32; 2]) -> u32 {\n    let i: usize = 2;\n    return xs[i] +% xs[2];\n}\nfn main() {}\n", cli_of(false, false), "225@3 ");
+    let _ = says("fn pos(x: u32) -> u32 requires(x > 0) { return x; }\nfn f(xs: &[u32; 2]) -> u32 {\n    let i: usize = 2;\n    return xs[i];\n}\nfn g() -> u32 {\n    return pos(0);\n}\nfn main() {}\n", cli_of(false, false), "218@7 ");
+}
+
+test fn both_tests_of_a_range_are_one_error() {
+    let _ = says("fn f(xs: &[u32], a: usize) -> usize {\n    if a > 3 { return xs[xs.len() + 2..a + xs.len()].len(); }\n    return xs[xs.len() + 2..=xs.len()].len();\n}\nfn main() {}\n", cli_of(false, false), "226@2 226@3 ");
+}

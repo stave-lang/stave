@@ -1,0 +1,83 @@
+//~ CHECK-ONLY
+fn difference(x: u32, y: u32) -> u32 without(trap) {
+    if y <= x { return x - y; }
+    return 0;
+}
+
+fn difference_of_more(x: u32, y: u32) -> u32 without(trap) { //~ ERROR E1401
+    if y <= x { return x - y - 1; }
+    return 0;
+}
+
+fn sum(x: u8, y: u8) -> u32 without(trap) {
+    return x as u32 + y as u32;
+}
+
+fn sum_in_the_type(x: u8, y: u8) -> u8 without(trap) { //~ ERROR E1401
+    return x + y;
+}
+
+fn counted(x: &[u8]) -> usize without(trap) {
+    let mut n: usize = 0;
+    for i in 0..x.len() {
+        if x[i] > 3 { n = i + 1; }
+    }
+    return n;
+}
+
+fn product(x: u32, y: u32) -> u32 without(trap) {
+    if x < 65536 { if y <= 65537 { return x * y; } }
+    return 0;
+}
+
+fn product_past_the_end(x: u32, y: u32) -> u32 without(trap) { //~ ERROR E1401
+    if x < 65536 { if y <= 65538 { return x * y; } }
+    return 0;
+}
+
+fn quotient(x: u32, y: u32) -> u32 without(trap) {
+    if y != 0 { return x / y; }
+    return 0;
+}
+
+fn quotient_by_any(x: u32, y: u32) -> u32 without(trap) { //~ ERROR E1401
+    if x != 0 { return x / y; }
+    return 0;
+}
+
+fn remainder(x: i32, y: i32) -> i32 without(trap) {
+    if y > 0 { return x % y; }
+    return 0;
+}
+
+fn remainder_by_less_than_zero(x: i32, y: i32) -> i32 without(trap) { //~ ERROR E1401
+    if y < 0 { return x % y; }
+    return 0;
+}
+
+fn shifted(x: u32, k: u32) -> u32 without(trap) {
+    if k < 32 { return x >> k; }
+    return 0;
+}
+
+fn shifted_out(x: u32, k: u32) -> u32 without(trap) { //~ ERROR E1401
+    if k <= 32 { return x >> k; }
+    return 0;
+}
+
+fn negated(x: i32) -> i32 without(trap) {
+    if x > -2147483648 { return -x; }
+    return 0;
+}
+
+fn negated_least(x: i32) -> i32 without(trap) { //~ ERROR E1401
+    if x < 5 { return -x; }
+    return 0;
+}
+
+fn main() {
+    let a = difference(3, 2) +% difference_of_more(3, 2) +% sum(1, 2) +% (sum_in_the_type(1, 2) as u32);
+    let b = product(3, 2) +% product_past_the_end(3, 2) +% quotient(3, 2) +% quotient_by_any(3, 2);
+    let c = remainder(3, 2) +% remainder_by_less_than_zero(3, -2) +% negated(3) +% negated_least(3);
+    let d = counted(&[1u8, 9]) +% ((a +% b +% shifted(3, 2) +% shifted_out(3, 2)) as usize) +% (c as% usize);
+}

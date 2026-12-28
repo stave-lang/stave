@@ -46,7 +46,11 @@ impl Drop for Bomb {
 
 fn fail() {
     let one = [0u8; 1];
-    let _ = one[HELD.load() as usize + 1];
+    let _ = one[after(HELD.load() as usize)];
+}
+
+fn after(i: usize) -> usize {
+    return i + 1;
 }
 
 pub extern "C" fn hd_sum(n: u32) -> u64 {

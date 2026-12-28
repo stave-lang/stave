@@ -138,7 +138,31 @@ test fn values_drops_and_cycles_are_rows() {
 test fn a_thread_that_can_not_start_is_a_row() {
     let said = agrees("fn main() {\n    let mut a = 1u32;\n    scope { spawn { a = a +% 1; } }\n    let _ = a;\n}\n");
     let s = said.as_str();
+    out(s, 3, "call", "not-looked-at", "\"assert\"", "", 2);
+    is(s, &["\"line\":3,", "\"to\":\{\"assert\":\"runtime.thread.scope_spawn\"\}"], 1);
+}
+
+test fn the_end_of_a_scope_is_a_row_at_the_scope() {
+    let said = agrees("fn main() {\n    let mut a = 1u32;\n    scope {\n        spawn { a = a +% 1; }\n    }\n    let _ = a;\n}\nfn none() {\n    let f = fn() {\n        scope { let _x = 1u32; }\n    };\n    f();\n}\n");
+    let s = said.as_str();
     out(s, 3, "call", "not-looked-at", "\"assert\"", "", 1);
+    is(s, &["\"line\":3,", "\"place\":\"may-differ\"", "\"to\":\{\"assert\":\"runtime.thread.scope_join\"\}"], 1);
+    out(s, 4, "call", "not-looked-at", "\"assert\"", "", 1);
+    out(s, 10, "call", "not-looked-at", "\"assert\"", "", 1);
+    is(s, &["\"line\":8,", "\"can_trap\":true"], 1);
+}
+
+test fn a_test_fn_with_params_has_the_calls_of_its_inputs() {
+    let said = agrees("test fn even(x: u32) requires(x < 9) {}\ntest fn plain() {}\nfn main() {}\n");
+    let s = said.as_str();
+    is(s, &["\"line\":2,", "\"kind\":null"], 0);
+    is(s, &["\"line\":1,", "\"form\":\"trap\""], 0);
+}
+
+test fn only_the_allocator_is_let_through() {
+    let said = agrees("import std.vec;\nfn keeps(n: usize) -> bool {\n    return vec.Vec::<u32>.try_with_capacity(n).is_ok();\n}\nfn drops(v: vec.Vec<u32>) {}\nfn main() {\n    let _ = keeps(4);\n    drops(vec.Vec::<u32>.new());\n}\n");
+    let s = said.as_str();
+    is(s, &["\"summary\":true", "\"runtime_fns\":[\"runtime.alloc.try_alloc\",\"runtime.alloc.free\",\"runtime.alloc.try_realloc\"]"], 1);
 }
 
 test fn an_import_has_every_kind_its_clause_leaves() {

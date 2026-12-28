@@ -1,0 +1,144 @@
+import link;
+import scan;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
+import ir.known;
+import ir.model;
+import prims.col;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+struct Walk {
+    live: vec.Vec<bool>,
+    work: vec.Vec<u32>,
+}
+
+impl Walk {
+    fn add(&mut self, m: &model.Module, f: u32) {
+        let i = f as usize;
+        if f == NONE || i >= m.fns() || !m.has_body(i) || self.live[i] { return; }
+        self.live[i] = true;
+        self.work.push(f);
+    }
+
+    fn close(&mut self, m: &model.Module, s: &scan.Scan) {
+        while self.work.len() > 0 {
+            let top = self.work.len() - 1;
+            let f = self.work[top] as usize;
+            self.work.truncate(top);
+            let calls = s.direct.row(f);
+            for k in 0..calls.len() { self.add(m, calls[k]); }
+            let values = s.values.row(f);
+            for k in 0..values.len() { self.add(m, values[k]); }
+        }
+    }
+
+    fn keep_one(&mut self, m: &model.Module, s: &scan.Scan, of: &[u32]) {
+        if of.len() == 0 { return; }
+        for k in 0..of.len() {
+            if self.live[of[k] as usize] { return; }
+        }
+        self.add(m, of[0]);
+        self.close(m, s);
+    }
+}
+
+fn body_of_path(m: &model.Module, path: &str) -> u32 {
+    for f in 0..m.fns() {
+        if m.has_body(f) && m.fn_path.row(f).eq(mem.str_bytes(path)) { return f as% u32; }
+    }
+    return NONE;
+}
+
+fn exported(m: &model.Module, sym: &[u8]) -> bool {
+    for f in 0..m.fns() {
+        if m.has_body(f) && m.fn_flags[f] & model.F_SYMBOL != 0 && m.fn_sym.row(f).eq(sym) { return true; }
+    }
+    return false;
+}
+
+fn calls_c(m: &model.Module, f: usize) -> bool {
+    let blo = m.fn_blk_lo[f] as usize;
+    for b in blo..blo + m.fn_blk_n[f] as usize {
+        let lo = m.blk_ins_lo[b] as usize;
+        for i in lo..lo + m.blk_ins_n[b] as usize {
+            let ol = m.ins_opnd_lo[i] as usize;
+            if m.ins_op[i] != tk.IR_T_KW_CALL || m.ins_opnd_n[i] == 0 || m.opnd_kind[ol] != model.O_FUNC { continue; }
+            let g = m.opnd_id[ol] as usize;
+            if link.is_c_import_fn(m, g) && !exported(m, m.fn_sym.row(g)) { return true; }
+        }
+    }
+    return false;
+}
+
+fn c_callers(m: &model.Module, s: &scan.Scan) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    for f in 0..m.fns() {
+        if m.has_body(f) && s.bodiless[f] != NONE && calls_c(m, f) { out.push(f as% u32); }
+    }
+    return out;
+}
+
+fn library_openers(m: &model.Module, s: &scan.Scan) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    for f in 0..m.fns() {
+        if m.has_body(f) && s.opens_library_in(m, f) { out.push(f as% u32); }
+    }
+    if out.len() > 0 { return out; }
+    for f in 0..m.fns() {
+        if m.has_body(f) && s.is(f, scan.H_DL_OPEN) { out.push(f as% u32); }
+    }
+    return out;
+}
+
+fn from_roots(m: &model.Module, s: &scan.Scan, w: &mut Walk) {
+    let kt = known.Table.new();
+    let macos = bytes.is_macos_target(m.target);
+    let linux = !macos && !bytes.is_none_target(m.target);
+    let stubs = ["runtime.panic.trap", "runtime.panic.begin", "runtime.panic.on_signal", "runtime.thread.entry"];
+    for k in 0..(if linux then stubs.len() else 2) { w.add(m, link.known_body(m, &kt, stubs[k])); }
+    if macos {
+        w.add(m, body_of_path(m, "runtime.start.macos_entry"));
+        w.add(m, body_of_path(m, "runtime.start.macos_signal"));
+        w.add(m, link.known_body(m, &kt, "runtime.thread.entry"));
+    }
+    w.close(m, s);
+    if macos { return; }
+    let callers = if linux then c_callers(m, s) else vec.Vec::<u32>.new();
+    if callers.len() == 0 {
+        w.add(m, link.known_body(m, &kt, "runtime.start.entry"));
+        w.close(m, s);
+        if linux { w.keep_one(m, s, library_openers(m, s).as_slice()); }
+        return;
+    }
+    w.add(m, link.known_body(m, &kt, "runtime.start.c_entry"));
+    w.close(m, s);
+    w.keep_one(m, s, callers.as_slice());
+}
+
+pub fn kept(m: &model.Module, s: &scan.Scan) -> vec.Vec<bool> {
+    let mut w = Walk.{ live: col.filled(m.fns(), false), work: vec.Vec::<u32>.new() };
+    w.add(m, m.main);
+    for f in 0..m.fns() {
+        if m.fn_flags[f] & model.F_SYMBOL != 0 { w.add(m, f as% u32); }
+    }
+    if w.work.len() == 0 { return col.filled(m.fns(), true); }
+    from_roots(m, s, &mut w);
+    let Walk.{ live, work: _ } = w;
+    return live;
+}
+
+pub fn drop_unused(m: &mut model.Module) -> usize {
+    let s = scan.of(&*m);
+    let live = kept(&*m, &s);
+    let mut n: usize = 0;
+    for f in 0..m.fns() {
+        if live[f] || !m.has_body(f) { continue; }
+        m.fn_flags[f] = (m.fn_flags[f] & ~model.F_BODY) | model.F_DROPPED;
+        n = n + 1;
+    }
+    return n;
+}

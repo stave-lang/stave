@@ -1,0 +1,13 @@
+//~ CHECK-ONLY
+import std.vec;
+
+fn makes(n: usize) -> bool without(trap) {
+    return vec.Vec::<u32>.try_with_capacity(n).is_ok();
+}
+
+fn drops(v: vec.Vec<u32>) without(trap) {}
+
+fn main() {
+    let _ = makes(4);
+    drops(vec.Vec::<u32>.new());
+}

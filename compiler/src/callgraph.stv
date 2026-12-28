@@ -494,7 +494,7 @@ impl Prog {
         let mut o = Once.{ text: cg_scan.Text.none(), scope_spawn: NONE, thread_start: NONE, run_queued: NONE, thread_join: NONE, par_for: NONE, par_for_mut: NONE, wide: false, rlo: rlo, rows: rows, fields: cg_body.Fields.new(self.ds, &sg.cx.tab, sg.cx.ty.as_slice()) };
         if !self.whole { return o; }
         let kn = lw_known.build(self.fl, self.md, self.ds, self.nm, tc);
-        o.text = cg_scan.Text.{ as_str: kn.string_as_str, new: kn.string_new, push: kn.string_push_str, display: kn.tr_display, ty: cg_whole.string_adt_ty(sg, kn.string_new) };
+        o.text = cg_scan.Text.{ as_str: kn.string_as_str, new: kn.string_new, push: kn.string_push_str, display: kn.tr_display, join: kn.find("runtime.thread.scope_join"), input: kn.test_input, skip: kn.test_skip, ty: cg_whole.string_adt_ty(sg, kn.string_new) };
         o.scope_spawn = kn.find("runtime.thread.scope_spawn");
         o.thread_start = kn.find("runtime.thread.start");
         o.run_queued = kn.find("runtime.thread.run_queued");
@@ -2517,7 +2517,7 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32, r
         }
         clear_hints(st);
         let mut text = vec.Vec::<cg_scan.Step>.new();
-        st.marks.text(&x.once.text, &mut text);
+        st.marks.text(&x.once.text, &dx, d, base, top, &mut text);
         for i in 0..text.len() {
             let s = &text.as_slice()[i];
             let o = x.owner(st, n, s.site);

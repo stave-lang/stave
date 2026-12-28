@@ -1,0 +1,292 @@
+//~ ARGS --release
+//~ STDOUT release_fill_alias.stdout
+import std.atomic;
+import std.cell;
+import std.io;
+import std.mem;
+import std.sync;
+
+struct Keep { p: *mut u32, n: u32 }
+struct Pair { a: u32, b: u32 }
+
+impl Copy for Pair {}
+
+static SEEN: atomic.U32 = atomic.U32.new(0);
+static TABLE: sync.Mutex<[u32; 4], 0> = sync.Mutex::<[u32; 4], 0>.new([1u32, 2, 3, 4]);
+
+fn sum(xs: &[u32]) -> u32 {
+    let mut s: u32 = 1;
+    for i in 0..xs.len() { s = s *% 31 +% xs[i]; }
+    return s;
+}
+
+fn plain(q: &[u32; 8], k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    for i in 0..8usize { a[i] = q[i]; }
+    return sum(&a) +% a[k];
+}
+
+fn both(p: *mut u32, r: *mut u32) -> u32 {
+    unsafe("both point into one array the caller owns") {
+        *p = *p +% 1;
+        return *r;
+    }
+}
+
+fn one_tag_twice(q: &[u32; 8], k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let p = &mut a[0] as *mut u32;
+    let f: fn(*mut u32, *mut u32) -> u32 = both;
+    let s = f(p, mem.add_mut(p, k)) *% 100 +% both(p, p);
+    for i in 0..8usize { a[i] = q[i]; }
+    return s *% 31 +% sum(&a);
+}
+
+fn beside_the_place(q: &[u32; 8], k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let p = &mut a[0] as *mut u32;
+    let s = unsafe("k is below eight and a lives") *mem.add_mut(p, k);
+    for i in 0..8usize { a[i] = q[i]; }
+    return s *% 31 +% sum(&a);
+}
+
+fn never_followed(q: &[u32; 8], p: *const u32, live: bool) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let mut s: u32 = 3;
+    if live { s = unsafe("the caller says that p is live") *p; }
+    for i in 0..8usize { a[i] = q[i]; }
+    return s *% 31 +% sum(&a);
+}
+
+fn away_and_back(q: &[u32; 8], n: usize, k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let p = &mut a[0] as *mut u32;
+    let far = mem.add_mut(p, n);
+    let near = (far as usize -% n *% 4 +% k *% 4) as *mut u32;
+    let s = unsafe("near is the address of a[k], made from the bits of a pointer to a") *near;
+    for i in 0..8usize { a[i] = q[i]; }
+    return s *% 31 +% sum(&a);
+}
+
+fn by_the_distance(q: &[u32; 8], n: usize, k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let p = &mut a[0] as *mut u32;
+    let far = mem.add_mut(p, n);
+    let d = (far as usize) - (p as usize);
+    let s = unsafe("p kept its place and the distance is n elements") *mem.add_mut(p, d / 4 - n + k);
+    for i in 0..8usize { a[i] = q[i]; }
+    return s *% 31 +% sum(&a);
+}
+
+fn masked_address(q: &[u32; 8], k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let bits = (&mut a[k] as *mut u32) as usize;
+    let p = ((bits | 3) & ~3usize) as *mut u32;
+    let s = unsafe("the low bits of an aligned address were clear") *p;
+    for i in 0..8usize { a[i] = q[i]; }
+    return s *% 31 +% sum(&a);
+}
+
+fn lanes_over_each_other(q: &[u32; 8]) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let mut s: u32 = 0;
+    for j in 0..5usize {
+        let v = u32x4.load(&a, j);
+        s = s *% 3 +% v.reduce_add_wrap();
+        a[j] = q[j];
+    }
+    for i in 0..8usize { a[i] = q[i] ^ s; }
+    return s *% 31 +% sum(&a);
+}
+
+fn lanes_from_two_places(q: &[u32; 8]) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    for j in 0..4usize {
+        let v = u32x4.load(&a, j) +% u32x4.load(&a, j + 1);
+        v.store(&mut a, j);
+    }
+    let s = sum(&a);
+    for i in 0..8usize { a[i] = q[i]; }
+    return s *% 31 +% sum(&a);
+}
+
+fn beside_a_lock(q: &[u32; 8], k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    {
+        let mut g = TABLE.lock();
+        let xs = g.get_mut();
+        xs[k % 4] = xs[(k + 1) % 4] +% a[k];
+    }
+    let _ = SEEN.fetch_add(a[k]);
+    for i in 0..8usize { a[i] = q[i]; }
+    let g = TABLE.lock();
+    return sum(&a) +% g.get()[k % 4] +% SEEN.load();
+}
+
+fn look(xs: &[cell.Cell<u32>; 4], k: usize) -> u32 {
+    let s = xs[k].get();
+    xs[k].set(s +% 1);
+    return s *% 10 +% xs[(k + 1) % 4].get();
+}
+
+fn cells_behind_a_reference(q: &[u32; 8], k: usize) -> u32 {
+    let a: [cell.Cell<u32>; 4] = [cell.Cell::<u32>.new(1), cell.Cell::<u32>.new(2), cell.Cell::<u32>.new(3), cell.Cell::<u32>.new(4)];
+    for i in 0..4usize { a[i].set(77); }
+    let s = look(&a, k);
+    for i in 0..4usize { a[i].set(q[i]); }
+    return s *% 31 +% look(&a, k);
+}
+
+fn past_the_first(q: &[u32; 8], k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let p = &mut a[0] as *mut u32;
+    unsafe("p was made from a mutable place of the array") { *mem.add_mut(p, k) = *mem.add_mut(p, k + 1) +% 5; }
+    let s = a[k];
+    for i in 0..8usize { a[i] = q[i]; }
+    return s *% 31 +% sum(&a);
+}
+
+fn keep(k: &mut Keep, p: *mut u32) {
+    k.p = p;
+    k.n = k.n +% 1;
+}
+
+fn used_after_it_was_kept(q: &[u32; 8], k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let mut h = Keep.{ p: mem.dangling::<u32>(), n: 0 };
+    keep(&mut h, &mut a[0] as *mut u32);
+    let s = unsafe("h.p points at a, which lives") *mem.add_mut(h.p, k);
+    for i in 0..8usize { a[i] = q[i]; }
+    return s *% 31 +% sum(&a) +% h.n;
+}
+
+fn in_turns(q: &[u32; 8], n: u32, k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    let mut s: u32 = 0;
+    for t in 0..n {
+        for i in 0..8usize { a[i] = 77; }
+        if t % 3 == 1 { s = s *% 7 +% a[k]; }
+        for i in 0..8usize { a[i] = q[i] +% t; }
+        s = s *% 5 +% a[k];
+    }
+    return s *% 31 +% sum(&a);
+}
+
+fn what_the_last_turn_left(q: &[u32; 8], n: u32, k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    let mut s: u32 = 0;
+    for t in 0..n {
+        s = s *% 5 +% a[k];
+        for i in 0..8usize { a[i] = 77; }
+        if t % 2 == 1 {
+            for i in 0..8usize { a[i] = q[i] +% t; }
+        }
+    }
+    return s *% 31 +% sum(&a);
+}
+
+fn one_half_of_each(q: &[u32; 8], k: usize) -> u32 {
+    let mut a: [Pair; 8] = [Pair.{ a: 0, b: 0 }; 8];
+    for i in 0..8usize { a[i] = Pair.{ a: 77, b: 78 }; }
+    for i in 0..8usize { a[i].a = q[i]; }
+    let mut s: u32 = 0;
+    for i in 0..8usize { s = s *% 31 +% a[i].a +% a[i].b; }
+    return s +% a[k].b;
+}
+
+fn one_row_of_many(q: &[u32; 8], k: usize) -> u32 {
+    let mut a: [[u32; 8]; 4] = [[1; 8]; 4];
+    for i in 0..8usize { a[3][i] = 77; }
+    for r in 0..3usize { a[r] = *q; }
+    let mut s: u32 = 0;
+    for r in 0..4usize { s = s *% 31 +% sum(&a[r]); }
+    return s +% a[3][k];
+}
+
+fn a_part_is_left(q: &[u32; 8], n: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    for i in 0..7usize { a[i] = q[i]; }
+    let mut b: [u32; 8] = [0; 8];
+    for i in 0..8usize { b[i] = 77; }
+    for i in 0..n { b[i] = q[i]; }
+    let mut c: [u32; 8] = [0; 8];
+    for i in 0..8usize { c[i] = 77; }
+    for i in 0..8usize {
+        if q[i] == 3 { break; }
+        c[i] = q[i];
+    }
+    return sum(&a) *% 7 +% sum(&b) *% 5 +% sum(&c);
+}
+
+fn seen_by_a_thread(q: &[u32; 8]) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let got = atomic.U32.new(0);
+    scope {
+        spawn { got.store(sum(&a)); }
+    }
+    for i in 0..8usize { a[i] = q[i]; }
+    return got.load() *% 31 +% sum(&a);
+}
+
+fn main() -> i32 {
+    let f1: fn(&[u32; 8], usize) -> u32 = plain;
+    let f2: fn(&[u32; 8], usize) -> u32 = one_tag_twice;
+    let f3: fn(&[u32; 8], usize) -> u32 = beside_the_place;
+    let f4: fn(&[u32; 8], *const u32, bool) -> u32 = never_followed;
+    let f5: fn(&[u32; 8], usize, usize) -> u32 = away_and_back;
+    let f6: fn(&[u32; 8], usize, usize) -> u32 = by_the_distance;
+    let f7: fn(&[u32; 8], usize) -> u32 = masked_address;
+    let f8: fn(&[u32; 8]) -> u32 = lanes_over_each_other;
+    let f9: fn(&[u32; 8]) -> u32 = lanes_from_two_places;
+    let f10: fn(&[u32; 8], usize) -> u32 = beside_a_lock;
+    let f11: fn(&[u32; 8], usize) -> u32 = cells_behind_a_reference;
+    let f12: fn(&[u32; 8], usize) -> u32 = past_the_first;
+    let f13: fn(&[u32; 8], usize) -> u32 = used_after_it_was_kept;
+    let f14: fn(&[u32; 8], u32, usize) -> u32 = in_turns;
+    let f15: fn(&[u32; 8], u32, usize) -> u32 = what_the_last_turn_left;
+    let f16: fn(&[u32; 8], usize) -> u32 = one_half_of_each;
+    let f17: fn(&[u32; 8], usize) -> u32 = one_row_of_many;
+    let f18: fn(&[u32; 8], usize) -> u32 = a_part_is_left;
+    let f19: fn(&[u32; 8]) -> u32 = seen_by_a_thread;
+    let mut q: [u32; 8] = [3, 1, 4, 1, 5, 9, 2, 6];
+    for t in 0..3u32 {
+        let k = (t as usize) *% 2 +% 1;
+        let r1 = f1(&q, k);
+        let r2 = f2(&q, k);
+        let r3 = f3(&q, k);
+        let r4 = f4(&q, mem.dangling::<u32>() as *const u32, false);
+        let r5 = f5(&q, k *% 9, k);
+        let r6 = f6(&q, k *% 9, k);
+        let r7 = f7(&q, k);
+        let r8 = f8(&q);
+        let r9 = f9(&q);
+        let r10 = f10(&q, k);
+        io.print(f"{r1} {r2} {r3} {r4} {r5}\n{r6} {r7} {r8} {r9} {r10}\n");
+        let r11 = f11(&q, k % 4);
+        let r12 = f12(&q, k);
+        let r13 = f13(&q, k);
+        let r14 = f14(&q, t +% 4, k);
+        let r15 = f15(&q, t +% 4, k);
+        let r16 = f16(&q, k);
+        let r17 = f17(&q, k);
+        let r18 = f18(&q, k);
+        let r19 = f19(&q);
+        io.print(f"{r11} {r12} {r13} {r14} {r15}\n{r16} {r17} {r18} {r19}\n");
+        for i in 0..8usize { q[i] = (q[i] *% 7 +% t) % 10; }
+    }
+    return 0;
+}

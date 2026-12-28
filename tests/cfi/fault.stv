@@ -1,0 +1,10 @@
+import std.io;
+
+fn main() {
+    scope {
+        spawn {
+            let v = unsafe("address 24 is never mapped: the load faults") *(24usize as *const u64);
+            io.print(f"{v}\n");
+        }
+    }
+}

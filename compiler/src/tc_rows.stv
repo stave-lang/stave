@@ -220,6 +220,9 @@ pub struct Typeck {
     pub ix_row: vec.Vec<u32>,
     pub ix_ty: vec.Vec<u32>,
     pub ix_at: vec.Vec<u32>,
+    pub op_row: vec.Vec<u32>,
+    pub op_val: vec.Vec<ConstInt>,
+    pub op_bad: vec.Vec<OpBad>,
     // per checked fn/method decl: stored frame held and temporary types (`tc_sizes`, reused by
     // `cg_sizes` for generic instances)
     pub sz_ok: vec.Vec<bool>,
@@ -310,6 +313,24 @@ pub struct Typeck {
     pub init_quiet: vec.Vec<bool>,
     pub unsized: Unsized,
 }
+
+pub struct ConstInt {
+    pub ok: bool,
+    pub neg: bool,
+    pub mag: u64,
+}
+
+impl Copy for ConstInt {}
+
+pub struct OpBad {
+    pub row: u32,
+    pub lo: u32,
+    pub hi: u32,
+    pub ty: u32,
+    pub case: u8,
+}
+
+impl Copy for OpBad {}
 
 pub struct Sizes {
     pub known: vec.Vec<u8>,
@@ -411,6 +432,8 @@ pub const C_MALFORMED: u8 = 1;
 pub const C_FLOAT_RANGE: u8 = 2;
 pub const C_MALFORMED_BYTE: u8 = 3;
 pub const C_BYTE: u8 = 4;
+pub const C_OVERFLOW: u8 = 5;
+pub const C_DIV_ZERO: u8 = 6;
 // E0208 cases `column` (a = the `Soa` type), `scalar-order` (a = the receiver type),
 // `dependency` (a = the receiver type, b = the package); E0208 (case 0) at a member step: a = the
 // type. E0908 at a step (cases 0, `impls`, `impls-static`): x = the pair's start in `amb`.

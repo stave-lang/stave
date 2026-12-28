@@ -60,6 +60,24 @@ contradiction.
 its own `ensures` after a recursive call returns: that call's checks ran earlier. Nothing is
 claimed about a call that does not return (partial correctness).
 
+**The audit of the result.** The audit derives a guard for every access from the body without
+the removed checks and does not read a witness. Its facts are inequalities `a <= b + w` that hold
+at the access, and it accepts `i < n` when a chain of them says so. A body refused under the limits
+of the removal pass is judged again without them. A sum `x + c1 + .. + cn` is then read down to
+`x`, every step exact by "Integer arithmetic", and the search follows every fact that holds at the
+access until no distance falls. A distance that still falls after as many rounds as there are nodes
+went around a cycle of negative weight. When that cycle leads to `n`, enough turns around it prove
+`i < n`; each turn is a chain of facts that hold. When it does not, it is no proof and the access
+stays refused. A longer search changes no fact, so it accepts no access the facts do not prove.
+
+**Arithmetic that never fails.** `without(trap)` and `trap-report` leave out an integer `+ - * / %`,
+a shift, or a unary `-` only when the checker accepts a row for it. A row names the instruction, up to two
+bounds, and a chain of facts per goal. The checker makes the goals itself from the instruction and its type,
+at most four inequalities `a <= b + w` that together keep the exact result in the type, the shift below
+the width, or the divisor at 1 or more. A row it refuses is dropped and the operation counts as one that can
+fail. No row changes the code. Only these rows cite one source fact: a test `v != 0` of an unsigned `v`
+states `1 <= v`, because `v` is at least 0 by its type.
+
 **What would break it.** A witness accepted by code other than the checker; a write behind a
 `&` parameter outside an `UnsafeCell` that the memory model allows (a `Field` fact would be stale); a summary row not
 certified against the callee's own IR; a fact taken from a point that does not dominate the
@@ -493,9 +511,10 @@ value anywhere). An edge is each call the source spells or implies (a `for` loop
 f-string's `String` calls and `Display.fmt`, `String.as_str` of a coercion), each arm of a `dispatch
 fn` the target's arch owns, each value a fn-value call can reach (the whole table where an untracked
 value can), each `spawn` body and the `scope_spawn` call lowering emits for it (to the node
-specialized on that body), and each drop (glue to the `Drop` impl and to the glue of each part).
-The other calls lowering inserts (user site, error trace, `scope_join`, traps, CPU detection) are no
-edges: they run no user code. The values a
+specialized on that body), the `scope_join` call at the end of a `scope`, the calls of
+`runtime.panic.test_input` and `test_skip` in a `test fn` with parameters, and each drop (glue to the
+`Drop` impl and to the glue of each part). The other calls lowering inserts (user site, error trace,
+traps, CPU detection) are no edges: they run no user code. The values a
 call through a fn value reaches are the solution of copy constraints between slots (each local and
 param of an instance, each struct field declared with a fn type), fed by `let x = e`, `x = e`, `s.f
 = e`, struct literals, and the arguments of direct and fn-value calls; a local fed once, by a fn
@@ -559,7 +578,9 @@ then the shared node, whose param slots must take the values of every call that 
 
 **Assumes.** The call graph above. A node's own effects come from a fixed table: the runtime's
 boundary fns (allocator, panic, lock word, futex, thread start and join) have fixed rows and what
-they call does not count; an `extern "C"` import has every effect but those its `without` lists (a
+they call does not count: the allocator's `alloc`, a thread's start, and a join have `trap`, and
+`try_alloc`, `try_realloc`, and `free` have not (`free` traps only when its `unsafe` obligation is
+broken); an `extern "C"` import has every effect but those its `without` lists (a
 claim of its block's obligation, never checked); a system-call intrinsic is `io`; `call_on_stack`
 and `cpu_init` have every effect; a trapping instruction of the node's checked IR after the removal
 of proven checks is `trap`, and a `panic.out_of_memory` there is `alloc`; membership in a call cycle
@@ -1059,8 +1080,9 @@ are used on: the model does not judge their accesses one by one. A use of 2 or 4
 check in the code of a GPU kernel.
 
 **Not claimed.**
-- The analysis is argued, not mechanized and not tested: each row of the table needs a seeded
-  fault that a gate kills before a pass relies on it.
+- The analysis is argued, not mechanized. The ways out of a slot that the fills rest on (D1, D3 to
+  D6, D8, D9) have seeded faults that a gate kills (`tests/mutants/fill.txt`); a pass that rests on
+  another row brings its own first.
 - A block an allocator call returns is no root yet: nothing is claimed about what reaches it.
 - A slot whose address was given only to `prot r` params is not private after the call: the
   callee may expose it, and an untagged word acts as the root, which may write. A finer rule

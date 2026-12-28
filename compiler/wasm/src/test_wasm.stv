@@ -2872,3 +2872,19 @@ test fn same_symbol_import_resolves_to_exported_definition() {
     debug.assert(!has_imp, "same-symbol import resolved locally emits no Import section");
     assert_valid_local_indices(w.as_slice());
 }
+
+test fn all_fns_keeps_what_no_root_reaches() {
+    let lines = ["type t0 int s 32", "main @0", "fn @0 app.main() -> t0 {", "b0():", "  %0 = call t0 @1", "  ret %0", "}", "fn @1 app.called() -> t0 {", "b0():", "  ret 7", "}", "fn @2 app.dead() -> t0 {", "b0():", "  %0 = call t0 @1", "  ret %0", "}"];
+    let src = ir_bytes(&lines);
+    let mut ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    ld.m.target = 7;
+    let mut opts = module.default_opts();
+    opts.check_target = false;
+    let mut some = vec.Vec::<u8>.new();
+    let mut all = vec.Vec::<u8>.new();
+    debug.assert(module.emit_with_opts(&ld.m, opts, &mut some).is_ok(), "the reached fns");
+    opts.all_fns = true;
+    debug.assert(module.emit_with_opts(&ld.m, opts, &mut all).is_ok(), "all fns");
+    debug.assert(code_body_count(all.as_slice()) == code_body_count(some.as_slice()) + 1, "the dead fn is there with all_fns alone");
+}

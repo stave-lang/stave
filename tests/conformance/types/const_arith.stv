@@ -1,0 +1,113 @@
+//~ CHECK-ONLY
+const TOP: u8 = 255;
+const LOW: i32 = -2147483648;
+const NEG: i32 = -1;
+const N: usize = 0;
+const WIDE: bool = false;
+static Z: u32 = 0;
+static ONE: u8 = 1;
+
+struct P {
+    pub v: u32,
+}
+
+fn operators() -> u8 {
+    let a = 255u8 + 1;                   //~ ERROR E0203
+    let b: u8 = 200 + 100 - 100;         //~ ERROR E0203
+    let c = 0u8 - 1;                     //~ ERROR E0203
+    let d = 16u8 * 16;                   //~ ERROR E0203
+    let e = -128i8 - 1;                  //~ ERROR E0203
+    let f = 9223372036854775807i64 + 1;  //~ ERROR E0203
+    let g = 18446744073709551615u64 * 2; //~ ERROR E0203
+    let h = 1u32 / 0;                    //~ ERROR E0203
+    let i = 1i64 % 0;                    //~ ERROR E0203
+    let j = -128i8 / -1;                 //~ ERROR E0203
+    let k = -128i8 % -1;                 //~ ERROR E0203
+    let l = -(-128i8);                   //~ ERROR E0203
+    return a;
+}
+
+fn names(x: u32) -> u8 {
+    let a = TOP + 1;       //~ ERROR E0203
+    let b = TOP + ONE;     //~ ERROR E0203
+    let c = (TOP) + (ONE); //~ ERROR E0203
+    let d = LOW / NEG;     //~ ERROR E0203
+    let e = LOW % NEG;     //~ ERROR E0203
+    let f = -LOW;          //~ ERROR E0203
+    let g = N - 1;         //~ ERROR E0203
+    let h = x / Z;         //~ ERROR E0203
+    return a;
+}
+
+fn operations_of_operations() {
+    let a = (200u8 + 50) + 6;            //~ ERROR E0203
+    let b = ((255u8 & 0xf0) | 0x0f) + 1; //~ ERROR E0203
+    let c = ~0u8 + 1;                    //~ ERROR E0203
+    let d = (1u8 << 7) * 2;              //~ ERROR E0203
+    let e = (255u8 +% 1) - 1;            //~ ERROR E0203
+    let f = (250u8 +| 9) + 1;            //~ ERROR E0203
+    let g = 300u32 as% u8 - 45;          //~ ERROR E0203
+    let h = (300u32 as| u8) + 1;         //~ ERROR E0203
+    let i = TOP as i32 + 2147483600;     //~ ERROR E0203
+    let j = 10 / (N * 4);                //~ ERROR E0203
+    let k = 7 - (255u8 + 1);             //~ ERROR E0203
+    let l = b'a' + 200;                  //~ ERROR E0203
+    let m = b'\xff' + 1;                 //~ ERROR E0203
+    let n = b'a' - b'b';                 //~ ERROR E0203
+}
+
+fn any_dividend(x: u32, y: i64, p: &mut P, xs: &mut [u32; 2]) -> u32 {
+    let mut m = x / 0;   //~ ERROR E0203
+    m = x % 0;           //~ ERROR E0203
+    m = x / 2 / 0 / 3;   //~ ERROR E0203
+    m /= 0;              //~ ERROR E0203
+    m %= Z;              //~ ERROR E0203
+    p.v /= 0;            //~ ERROR E0203
+    xs[1] %= 0;          //~ ERROR E0203
+    let a = y / (5 - 5); //~ ERROR E0203
+    let b = (y + 1) % 0; //~ ERROR E0203
+    return m;
+}
+
+fn places(x: usize, xs: &[u8]) -> u8 {
+    let c = fn() -> u8 { return 255u8 + 1; }; //~ ERROR E0203
+    let t = (1u8, 255u8 + 1);                 //~ ERROR E0203
+    let a = [0u8 - 1, 2];                     //~ ERROR E0203
+    let s = &xs[0..N - 1];                    //~ ERROR E0203
+    let i = xs[1 / 0];                        //~ ERROR E0203
+    let h = c() + (255u8 + 1);                //~ ERROR E0203
+    if x > 3 && 1usize / 0 > x { return 1; }  //~ ERROR E0203
+    while x < 0usize - 1 { return 2; }        //~ ERROR E0203
+    match x {
+        0 => { return 255u8 + 1; } //~ ERROR E0203
+        _ => {}
+    }
+    let v = if x > 1 then 255u8 + 1 else 2; //~ ERROR E0203
+    return v;
+}
+
+fn generic<T, const M: usize>(t: &T) -> usize {
+    return M + (N - 1); //~ ERROR E0203
+}
+
+fn clause(x: u32) -> u32
+    requires(x > 0u32 - 1) //~ ERROR E0203
+    {
+    return x;
+}
+
+fn behind_a_true_condition() -> u32 {
+    if true { return 0u32 - 1; } //~ ERROR E0203
+    return 0u32 - 1;
+}
+
+fn behind_conditions(x: u32, b: bool) -> u32 {
+    if b { return x / 0; }                                      //~ ERROR E0203
+    if WIDE { return x / 0; } else if N == 0 { let y = x / 0; } //~ ERROR E0203
+    if !WIDE { return x / 0; }                                  //~ ERROR E0203
+    return x / 0;
+}
+
+fn main() -> i32 {
+    return 0;
+}

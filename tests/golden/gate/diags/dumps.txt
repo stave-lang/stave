@@ -96,9 +96,9 @@ src/util/math.stv:6:20: error[E0004]: unexpected IntLit, expected one of: !=, %,
 src/main.stv:8:8: error[E0101]: cannot find `Missing` in this scope
   src/main.stv:8:8: not found
   fix: declare `Missing`, import the module that defines it, or correct the spelling
-src/main.stv:9:13: error[E0203]: literal `0 - 1` is out of range for `usize`
-  src/main.stv:9:13: does not fit in `usize`
-  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
+src/main.stv:9:13: error[E0203]: `0 - 1` overflows `usize`
+  src/main.stv:9:13: the result does not fit in `usize`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
 src/main.stv:10:12: error[E0203]: literal `300` is out of range for `u8`
   src/main.stv:10:12: does not fit in `u8`
   fix: write a value from 0 to 255, or use a wider type than `u8`

@@ -21,7 +21,9 @@ def onE {σ : Type} (c : Act σ) : Expr → StateM σ Expr
     let e : Expr := .sub m (← onP c p) (← onE c e1) (← onE c e2)
     c.expr e
   | .len p => do return .len (← onP c p)
-  | .un op e => do return .un op (← onE c e)
+  | .un op e => do
+    let e : Expr := .un op (← onE c e)
+    c.expr e
   | .bin op e1 e2 => do
     let e : Expr := .bin op (← onE c e1) (← onE c e2)
     c.expr e
@@ -34,7 +36,9 @@ def onE {σ : Type} (c : Act σ) : Expr → StateM σ Expr
   | .lor e1 e2 => do
     let e : Expr := .lor (← onE c e1) (← onE c e2)
     c.expr e
-  | .cast k e t => do return .cast k (← onE c e) t
+  | .cast k e t => do
+    let e : Expr := .cast k (← onE c e) t
+    c.expr e
   | .ifte a e1 e2 => do
     let e : Expr := .ifte (← onE c a) (← onE c e1) (← onE c e2)
     c.expr e

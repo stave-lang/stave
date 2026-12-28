@@ -196,6 +196,8 @@ def lengths : Ty → List Nat
   | .arr σ n => n :: lengths σ
   | _ => []
 
+def indexable (τ : Ty) : List Nat := (lengths τ).takeWhile (· != 0)
+
 def genLeaf : Ty → G Expr
   | .int t => do
     let vs ← varsOf (.int t)
@@ -217,9 +219,12 @@ def genLeaf : Ty → G Expr
     return .arrRep (← genLeaf σ) n
   | .unit => return .blit true
 
-def fixIdx (n : Nat) : Expr → Expr
-  | .lit t z => if decide (z < (n : Int)) then .lit t z else .bin .bor (.lit t z) (.lit t 0)
-  | e => e
+def fixIdx (n : Nat) (e : Expr) : Expr :=
+  let inside := match e with
+    | .lit _ z => decide (z < (n : Int))
+    | .bin .rem _ (.lit _ m) => decide (0 < m) && decide (m ≤ (n : Int))
+    | _ => false
+  if inside then e else .bin .bor e (.lit .usize 0)
 
 /-- An index into an array of length `n`: mostly in range, sometimes just past the end or
 far beyond, sometimes computed. -/
@@ -257,13 +262,13 @@ computed array. -/
 def genIndexExpr (rec : Ty → G Expr) (τ : Ty) : G Expr := do
   let cands := (visible (← get).env).filterMap fun v =>
     match peelTo τ v.τ with
-    | some (l :: ls) => some (v.x, l :: ls)
+    | some (l :: ls) => if (l :: ls).contains 0 then none else some (v.x, l :: ls)
     | _ => none
   if !cands.isEmpty && (← chance 70) then
     let (x, ls) ← pick cands
     let idx ← ls.mapM (genIdx rec)
     return idx.foldl Expr.index (.var x)
-  let n ← genLen
+  let n := max 1 (← genLen)
   let base ← rec (.arr τ n)
   return .index base (← genIdx rec n)
 
@@ -427,10 +432,10 @@ def genAssign (ed : Nat) : G (List Stmt) := do
   let targets := (visible (← get).env).filter fun v => v.m && !v.fixed
   if targets.isEmpty then return ← genLet ed
   let v ← pick targets
-  let dmax := arrDepth v.τ
+  let dmax := (indexable v.τ).length
   let depth ← if dmax = 0 then pure 0 else
     if (← chance 70) then pure dmax else rnd (dmax + 1)
-  let idx ← ((lengths v.τ).take depth).mapM (genIdx (genE 1))
+  let idx ← ((indexable v.τ).take depth).mapM (genIdx (genE 1))
   let e ← genE ed (atDepth v.τ depth)
   return [.assign v.x idx e]
 
@@ -819,6 +824,82 @@ end
 def shiftLitsOk (P : Prog) : Bool :=
   P.fns.all fun fd => shiftOkEs fd.req && shiftOkSs fd.body
 
+def okInt : Res Val → Option Val
+  | .ok (.int t v) => some (.int t v)
+  | _ => none
+
+def constE : Expr → Option Val
+  | .lit t z => some (.int t (ofZ t z))
+  | .un op e => (constE e).bind fun v => okInt (evalUn op v)
+  | .bin op a b => (constE a).bind fun x => (constE b).bind fun y => okInt (evalBin op x y)
+  | .cast k e t => (constE e).bind fun v => okInt (evalCast k t v)
+  | _ => none
+
+def isTrap : Option (Res Val) → Bool
+  | some (.trap _) => true
+  | _ => false
+
+def isZero : Option Val → Bool
+  | some (.int _ v) => v.toNat == 0
+  | _ => false
+
+def veil (e : Expr) : Expr :=
+  match constE e with
+  | some (.int t _) => .ifte (.blit true) e (.lit t 0)
+  | _ => e
+
+def hideBin (op : BinOp) (a b : Expr) : Expr :=
+  let (x, y) := (constE a, constE b)
+  if (op == .div || op == .rem) && isZero y then .bin op a (veil b)
+  else if isTrap (x.bind fun v => y.map (evalBin op v)) then .bin op (veil a) b
+  else .bin op a b
+
+mutual
+def hideE : Expr → Expr
+  | .lit t z => .lit t z
+  | .blit b => .blit b
+  | .var x => .var x
+  | .un op e =>
+    let e := hideE e
+    .un op (if isTrap ((constE e).map (evalUn op)) then veil e else e)
+  | .bin op a b => hideBin op (hideE a) (hideE b)
+  | .cmp op a b => .cmp op (hideE a) (hideE b)
+  | .land a b => .land (hideE a) (hideE b)
+  | .lor a b => .lor (hideE a) (hideE b)
+  | .cast k e t => .cast k (hideE e) t
+  | .ifte c a b => .ifte (hideE c) (hideE a) (hideE b)
+  | .call f es => .call f (hideEs es)
+  | .arrLit es => .arrLit (hideEs es)
+  | .arrRep e n => .arrRep (hideE e) n
+  | .index a i => .index (hideE a) (hideE i)
+  | .len a => .len (hideE a)
+def hideEs : List Expr → List Expr
+  | [] => []
+  | e :: es => hideE e :: hideEs es
+end
+
+mutual
+def hideS : Stmt → Stmt
+  | .letS x m τ e => .letS x m τ (hideE e)
+  | .assign x idx e => .assign x (hideEs idx) (hideE e)
+  | .expr e => .expr (hideE e)
+  | .discard e => .discard (hideE e)
+  | .ifte c a b => .ifte (hideE c) (hideSs a) (hideSs b)
+  | .whileS c b => .whileS (hideE c) (hideSs b)
+  | .loopS b => .loopS (hideSs b)
+  | .brk => .brk
+  | .cont => .cont
+  | .ret (some e) => .ret (some (hideE e))
+  | .ret none => .ret none
+  | .block b => .block (hideSs b)
+def hideSs : List Stmt → List Stmt
+  | [] => []
+  | s :: ss => hideS s :: hideSs ss
+end
+
+def hideProg (P : Prog) : Prog :=
+  { P with fns := P.fns.map fun fd => { fd with req := hideEs fd.req, body := hideSs fd.body } }
+
 /-! ## Programs -/
 
 def hashSeed : Int := 14695981039346656037
@@ -1062,9 +1143,9 @@ def genProbe : G (List Stmt) := do
     push x τ true
     let mut ws : List Stmt := []
     for _ in [0:1 + (← rnd 3)] do
-      let dmax := arrDepth τ
+      let dmax := (indexable τ).length
       let depth ← if (← chance 75) then pure dmax else rnd (dmax + 1)
-      let idx ← ((lengths τ).take depth).mapM (genIdx (genE 2))
+      let idx ← ((indexable τ).take depth).mapM (genIdx (genE 2))
       ws := ws ++ [.assign x idx (← genE 2 (atDepth τ depth))]
     return [.letS x true τ init] ++ ws ++ (← foldVar x τ)
   else
@@ -1197,7 +1278,7 @@ def acceptable (_cfg : GenCfg) (P : Prog) (r : Obs) : Bool :=
 def genAt (cfg : GenCfg) (seed idx : Nat) : Option (Prog × Obs) × Nat := Id.run do
   let mut a := 0
   while a < 50 do
-    let P := Id.run ((genProg cfg).run' { rng := Rng.stream seed idx a })
+    let P := hideProg (Id.run ((genProg cfg).run' { rng := Rng.stream seed idx a }))
     let r := run cfg.fuel P
     if acceptable cfg P r then return (some (P, r), a + 1)
     a := a + 1

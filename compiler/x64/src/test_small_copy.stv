@@ -1,0 +1,49 @@
+import test_release;
+import std.debug;
+import std.string;
+import std.vec;
+
+fn code(target: &str, lanes: &str, body: &[&str], release: bool) -> vec.Vec<u8> {
+    let mut text = string.String.new();
+    let shape = f"type t1 vec t0 {lanes}";
+    test_release.add_lines(&mut text, &["type t0 int u 8", shape.as_str(), "type t2 ptr const t0", "type t3 ptr mut t0", "type t4 int u size", "fn @0 c.f(t3, t2, t4) {", "b0(%0: t3, %1: t2, %2: t4):"]);
+    test_release.add_lines(&mut text, body);
+    test_release.add_lines(&mut text, &["  ret", "}"]);
+    let ld = test_release.load_rel(target, "release opt", &[text.as_str()]);
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(test_release.compile_rel(&ld.m, release, 0).code.code.as_slice());
+    return out;
+}
+
+fn has(c: &vec.Vec<u8>, pat: &[u8]) -> usize {
+    return test_release.count_subslice(c.as_slice(), pat);
+}
+
+fn plain() -> [&str; 2] {
+    return ["  %3 = vec.load t1 %1 0", "  vec.store () %0 0 %3"];
+}
+
+test fn two_and_four_bytes_go_through_a_general_register() {
+    for t in ["x86_64-linux-v2", "x86_64-linux-v3", "x86_64-linux-v4"] {
+        let w = code(t, "2", &plain(), true);
+        debug.assert(has(&w, &[0x44u8, 0x0f, 0xb7, 0x1e, 0x66, 0x44, 0x89, 0x1f]) == 1, t);
+        let d = code(t, "4", &plain(), true);
+        debug.assert(has(&d, &[0x44u8, 0x8b, 0x1e, 0x44, 0x89, 0x1f]) == 1, t);
+    }
+}
+
+test fn a_loaded_vector_is_not_cleared_again() {
+    let q = code("x86_64-linux-v2", "8", &plain(), true);
+    debug.assert(has(&q, &[0xf3u8, 0x0f, 0x7e]) == 1, "one movq load, no movq between registers");
+    let two = code("x86_64-linux-v2", "4", &["  %3 = vec.load t1 %1 0", "  vec.store () %0 0 %3", "  vec.store () %0 4 %3"], true);
+    debug.assert(has(&two, &[0x0fu8, 0x73]) == 0 && has(&two, &[0x66u8, 0x0f, 0x6e]) == 1, "two readers: one movd load, no shifts");
+    let sum = code("x86_64-linux-v2", "4", &["  %3 = vec.load t1 %1 0", "  %4 = vec.add.wrap t1 %3 %3", "  vec.store () %0 0 %4"], true);
+    debug.assert(has(&sum, &[0x0fu8, 0x73]) == 2, "the result of the add is cleared");
+}
+
+test fn a_copy_with_a_row_between_keeps_its_order() {
+    let c = code("x86_64-linux-v2", "4", &["  %3 = vec.load t1 %1 0", "  %4 = vec.load t1 %1 4", "  vec.store () %0 0 %3", "  vec.store () %0 4 %4"], true);
+    debug.assert(has(&c, &[0x66u8, 0x0f, 0x6e]) == 2, "both loads stay in front of the first store");
+    let slow = code("x86_64-linux-v2", "4", &plain(), false);
+    debug.assert(has(&slow, &[0x66u8, 0x0f, 0x6e]) >= 1, "a debug build keeps its vector registers");
+}

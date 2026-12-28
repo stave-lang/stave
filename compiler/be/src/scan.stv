@@ -116,9 +116,13 @@ impl Scan {
 
     pub fn opens_library(&self, m: &model.Module) -> bool {
         for f in 0..self.has.len() {
-            if self.is(f, H_DL_OPEN) && reaches_dl_open(m, f) { return true; }
+            if m.has_body(f) && self.opens_library_in(m, f) { return true; }
         }
         return false;
+    }
+
+    pub fn opens_library_in(&self, m: &model.Module, f: usize) -> bool {
+        return self.is(f, H_DL_OPEN) && reaches_dl_open(m, f);
     }
 }
 
@@ -141,7 +145,7 @@ impl Run {
         for f in self.lo..self.hi {
             let mut has: u8 = 0;
             let mut bodiless = NONE;
-            if m.has_body(f) { self.body(m, names, f, &mut has, &mut bodiless); }
+            if m.had_body(f) { self.body(m, names, f, &mut has, &mut bodiless); }
             self.s.has.push(has);
             self.s.bodiless.push(bodiless);
             self.s.direct.end_row();

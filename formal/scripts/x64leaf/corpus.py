@@ -15,10 +15,10 @@ TARGET = "x86_64-linux"
 HANDLER = "runtime.panic.trap"
 
 
-def build(stave, src, out):
+def build(stave, src, out, all_fns):
     os.makedirs(out, exist_ok=True)
     cmd = [stave, "build", src, "--release", "--target", TARGET, "-o", os.path.join(out, "bin"),
-           "--dump=opt,map", "--dump-dir", out]
+           "--dump=opt,map", "--dump-dir", out] + (["--all-fns"] if all_fns else [])
     started = time.time()
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
@@ -280,7 +280,7 @@ def main():
     args = ap.parse_args()
     with tempfile.TemporaryDirectory() as td:
         out = args.out or td
-        build(args.stave, args.source, out)
+        build(args.stave, args.source, out, bool(args.require))
         deadline = time.time() + args.budget if args.budget else None
         records, stopped = check(args.x64leaf, prepare(out), args.idle, deadline)
         if args.out:

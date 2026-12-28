@@ -73,6 +73,7 @@ pub struct CheckRemoval {
     pub calls: CallFindings,
     pub removal: witness.Removal,
     pub remap: vec.Vec<u32>,
+    pub fits: ragged.Ragged<u32>,
 }
 
 pub fn findings_new() -> Findings {
@@ -853,6 +854,43 @@ fn format_witness_err(m: &model.Module, refused: &wcheck.Rejected) -> vec.Vec<u8
     return out;
 }
 
+fn counted(m: &model.Module, f: usize, want: &[u32], to_order: bool) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let mut at: u32 = 0;
+    let mut order: u32 = 0;
+    let blo = m.fn_blk_lo[f] as usize;
+    for b in blo..blo + m.fn_blk_n[f] as usize {
+        let lo = m.blk_ins_lo[b] as usize;
+        for r in lo..lo + m.blk_ins_n[b] as usize {
+            let stays = m.ins_op[r] != ops.IR_T_CHECK_DOT_BOUNDS && m.ins_op[r] != ops.IR_T_KW_CALL;
+            let (key, other) = if to_order then (at, order) else (order, at);
+            if stays && out.len() < want.len() && want[out.len()] == key { out.push(other); }
+            at = at + 1;
+            if stays { order = order + 1; }
+        }
+    }
+    return out;
+}
+
+fn proved_fits(m: &model.Module, proved: &mut [bprove.Proved], fits: &witness.Fits) -> ragged.Ragged<u32> {
+    let mut ws = vec.Vec::<witness.FnWitness>.with_capacity(proved.len());
+    for i in 0..proved.len() { ws.push(mem.replace(&mut proved[i].w, bfacts_fold.empty_witness_raw(0))); }
+    let why = wcheck.check_fits(m, ws.as_slice(), fits);
+    for i in 0..proved.len() { mem.swap(&mut proved[i].w, &mut ws.as_mut_slice()[i]); }
+    let mut out = ragged.Ragged::<u32>.new();
+    let mut own = vec.Vec::<u32>.new();
+    let mut k: usize = 0;
+    for f in 0..m.fns() {
+        own.clear();
+        while k < why.len() && fits.func[k] as usize == f {
+            if why[k] == witness.RJ_NONE { own.push(fits.inst[k]); }
+            k = k + 1;
+        }
+        out.push_row(counted(m, f, own.as_slice(), true).as_slice());
+    }
+    return out;
+}
+
 pub fn check_witnesses(m: &model.Module, proved: &mut [bprove.Proved], traps: &witness.Traps) -> Result<vec.Vec<witness.Checked>, vec.Vec<u8>> {
     let mut ws = vec.Vec::<witness.FnWitness>.with_capacity(proved.len());
     for i in 0..proved.len() {
@@ -911,12 +949,21 @@ pub fn remove_proven_checks(m: &mut model.Module, whole: bool) -> Result<CheckRe
 }
 
 pub fn remove_checks(m: &mut model.Module, whole: bool, refute: bool, out: &mut TrapFindings) -> Result<CheckRemoval, vec.Vec<u8>> {
+    return remove_in(m, whole, if refute then bprove.REMOVE_AND_REFUTE else bprove.REMOVE, out);
+}
+
+pub fn remove_and_fit(m: &mut model.Module) -> Result<CheckRemoval, vec.Vec<u8>> {
+    let mut none = trap_findings_new();
+    return remove_in(m, false, bprove.REMOVE_AND_FIT, &mut none);
+}
+
+fn remove_in(m: &mut model.Module, whole: bool, mode: u8, out: &mut TrapFindings) -> Result<CheckRemoval, vec.Vec<u8>> {
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
     let prev_lv = m.level;
     m.level = model.LEVEL_LOWERED;
-    let want = if refute then plain_fns(&*m) else vec.Vec::<bool>.new();
-    let (proved0, bad, traps) = bprove.analyze(&*m, m.run_count(), if refute then bprove.REMOVE_AND_REFUTE else bprove.REMOVE, want.as_slice());
+    let want = if mode == bprove.REMOVE_AND_REFUTE then plain_fns(&*m) else vec.Vec::<bool>.new();
+    let (proved0, bad, traps, fits) = bprove.analyze_all(&*m, m.run_count(), mode, want.as_slice());
     let mut proved = proved0;
     if bad.inst.len() > 0 {
         m.level = prev_lv;
@@ -930,6 +977,8 @@ pub fn remove_checks(m: &mut model.Module, whole: bool, refute: bool, out: &mut 
             return Result.Err(msg);
         }
     }
+    let mut orders = ragged.Ragged::<u32>.new();
+    if mode == bprove.REMOVE_AND_FIT { orders = proved_fits(&*m, proved.as_mut_slice(), &fits); }
     let mut edits: Option<canon.Edits> = Option.None;
     if whole {
         let mut edited = col.filled(m.fns(), false);
@@ -972,12 +1021,15 @@ pub fn remove_checks(m: &mut model.Module, whole: bool, refute: bool, out: &mut 
         Option.None => { remap = col.iota(m.fns()); }
     }
     m.level = model.LEVEL_CHECKED;
+    let mut kept = ragged.Ragged::<u32>.new();
+    for f in 0..orders.rows() { kept.push_row(counted(&*m, f, orders.row(f), false).as_slice()); }
     return Result.Ok(CheckRemoval.{
         proved: proved,
         found: found,
         calls: calls,
         removal: removal,
         remap: remap,
+        fits: kept,
     });
 }
 

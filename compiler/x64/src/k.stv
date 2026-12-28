@@ -1065,10 +1065,10 @@ impl cg.Cg {
         let x = self.alloc_x()?;
         if sh.size < 16 {
             self.vload(x, m, sh.size)?;
-        } else {
-            // an aligned access: the slice is aligned to the vector and the index to its lanes
-            self.ku(if aligned then evex.EOp.Movdqa64 else evex.EOp.Movdqu64, sh.size, x, evex.ERm.M(m))?;
+            return self.vput_loaded(rv, x, sh.size);
         }
+        // an aligned access: the slice is aligned to the vector and the index to its lanes
+        self.ku(if aligned then evex.EOp.Movdqa64 else evex.EOp.Movdqu64, sh.size, x, evex.ERm.M(m))?;
         return self.vput(rv, x, sh.size);
     }
 
@@ -1076,6 +1076,7 @@ impl cg.Cg {
         let sh = self.voshape(v)?;
         if aligned { self.valigned(i, sh.n)?; }
         let m = self.vslice(s, i, sh.w)?;
+        if self.small_copy(m, v, sh)? { return Result.Ok(()); }
         let x = self.vread(v, sh.size)?;
         if sh.size < 16 { return self.vstore(m, x, sh.size); }
         return self.ku(if aligned then evex.EOp.Movdqa64St else evex.EOp.Movdqu64St, sh.size, x, evex.ERm.M(m));

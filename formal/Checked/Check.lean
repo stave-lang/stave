@@ -443,6 +443,14 @@ def cmpStated (x y : Opnd) (isLt : Bool) (st : List Triple) : E (List Triple) :=
   let st := push st px.n py.n (if isLt then addRaw (subRaw py.k px.k) neg1 else subRaw py.k px.k)
   .ok (if ut then cx.pushSubsat px py (if isLt then y else x) isLt st else st)
 
+def apartStated (x y : Opnd) (st : List Triple) : List Triple :=
+  match x with
+  | .val v =>
+    match cx.kst y with
+    | some c => if c.hi == 0 && c.lo == 0 && (cx.topOf v).isSome then push st NZERO (nodeVal v) neg1 else st
+    | none => st
+  | _ => st
+
 -- cond
 def cond (c : Opnd) (holds : Bool) (st : List Triple) : E (List Triple) := do
   let (rel, x, y) ← cx.compare c holds
@@ -453,7 +461,7 @@ def cond (c : Opnd) (holds : Bool) (st : List Triple) : E (List Triple) := do
     cx.cmpStated y x false st
   -- `v != v` of one operand never holds, so `v < v` holds wherever it does.
   else if rel == 5 && x == y then cx.cmpStated x y true st
-  else .ok st
+  else .ok (cx.apartStated y x (cx.apartStated x y st))
 
 end Cx
 

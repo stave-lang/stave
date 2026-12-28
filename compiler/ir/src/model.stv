@@ -65,6 +65,7 @@ pub const F_VARIADIC: u8 = 4;
 pub const F_KNOWN: u8 = 8;
 pub const F_ALTSTACK: u8 = 16;
 pub const F_UNBUILT: u8 = 32;
+pub const F_DROPPED: u8 = 64;
 
 // Generic argument kinds of a fn header.
 pub const GARG_TYPE: u32 = 0;
@@ -405,6 +406,10 @@ impl Module {
 
     pub fn has_body(&self, f: usize) -> bool {
         return self.fn_flags.as_slice()[f] & F_BODY != 0;
+    }
+
+    pub fn had_body(&self, f: usize) -> bool {
+        return self.fn_flags[f] & (F_BODY | F_DROPPED) != 0;
     }
 
     pub fn is_generic(&self, f: usize) -> bool {

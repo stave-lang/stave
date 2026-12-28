@@ -1,0 +1,139 @@
+import util;
+
+fn hash33(ys: &[u32]) -> u32 {
+    let mut acc: u32 = 7;
+    for k in 0..ys.len() {
+        acc = acc *% 33u32 +% ys[k];
+    }
+    return acc;
+}
+
+fn total32(xs: &[u32], start: u32) -> u32 {
+    let mut sum = start;
+    for i in 0..xs.len() {
+        if xs[i] > sum { sum = xs[i] - sum; }
+    }
+    return sum;
+}
+
+fn all_twice(xs: &mut [u32]) {
+    for i in 0..xs.len() {
+        xs[i] = util.twice(xs[i]);
+    }
+}
+
+fn all_square(xs: &mut [u32]) {
+    for i in 0..xs.len() {
+        xs[i] = util.square(xs[i]);
+    }
+}
+
+fn from_two(xs: &[u32], out: &mut [u32]) {
+    for i in 0..xs.len() {
+        if xs[i] > 2u32 { out[i] = util.twice(xs[i]) ^ xs[0]; }
+    }
+}
+
+fn from_nine(xs: &[u32], out: &mut [u32]) {
+    for i in 0..xs.len() {
+        if xs[i] > 9u32 { out[i] = util.square(xs[i]) ^ xs[0]; }
+    }
+}
+
+fn minus_ab(a: &[u32], b: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = a[i] -% b[i];
+    }
+}
+
+fn minus_ba(a: &[u32], b: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = b[i] -% a[i];
+    }
+}
+
+fn copy_some(a: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        if i >= a.len() { return; }
+        out[i] = a[i] | 1u32;
+    }
+}
+
+fn copy_all(a: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = a[i] | 1u32;
+    }
+}
+
+fn ratio(a: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = a[i] / out[i];
+    }
+}
+
+fn product(a: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = a[i] * out[i];
+    }
+}
+
+fn move_point(p: &mut util.Point, by: u32) {
+    if p.x > by {
+        p.x = p.x -% by;
+    } else {
+        p.y = p.y +% by;
+    }
+}
+
+fn move_size(p: &mut util.Size, by: u32) {
+    if p.w > by {
+        p.w = p.w -% by;
+    } else {
+        p.h = p.h +% by;
+    }
+}
+
+fn move_back(p: &mut util.Point, by: u32) {
+    if p.y > by {
+        p.y = p.y -% by;
+    } else {
+        p.x = p.x +% by;
+    }
+}
+
+fn tag_narrow(p: &util.Point, xs: &mut [u32]) {
+    for i in 0..xs.len() {
+        if xs[i] > 11u32 { xs[i] = util.Tag::<u32>.tag(p) & xs[0]; }
+    }
+}
+
+fn tag_wide(p: &util.Point, xs: &mut [u32]) {
+    for i in 0..xs.len() {
+        if xs[i] > 11u32 { xs[i] = util.Tag::<u64>.tag(p) & xs[0]; }
+    }
+}
+
+fn main() {
+    let mut xs: [u32; 3] = [1u32, 2u32, 3u32];
+    let mut out: [u32; 3] = [4u32, 5u32, 6u32];
+    let ws: [u64; 2] = [1u64, 2u64];
+    let a = util.hash31(&xs) +% hash33(&xs) +% total32(&xs, 1u32);
+    let b = util.total64(&ws, 1u64);
+    all_twice(&mut xs);
+    all_square(&mut xs);
+    from_two(&xs, &mut out);
+    from_nine(&xs, &mut out);
+    minus_ab(&xs, &xs, &mut out);
+    minus_ba(&xs, &xs, &mut out);
+    copy_some(&xs, &mut out);
+    copy_all(&xs, &mut out);
+    ratio(&xs, &mut out);
+    product(&xs, &mut out);
+    let mut p = util.Point.{ x: a, y: 1u32 };
+    let mut s = util.Size.{ w: a, h: 1u32 };
+    move_point(&mut p, 2u32);
+    move_size(&mut s, 2u32);
+    move_back(&mut p, 2u32);
+    tag_narrow(&p, &mut xs);
+    tag_wide(&p, &mut xs);
+}

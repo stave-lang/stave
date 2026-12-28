@@ -440,6 +440,31 @@ pub fn closures_of(m: &model.Module, f: u32) -> vec.Vec<u32> {
     return out;
 }
 
+pub fn forwards_to(m: &model.Module, f: u32) -> u32 {
+    let fu = f as usize;
+    if fu >= m.fns() || !m.has_body(fu) || m.fn_blk_n.as_slice()[fu] != 1 { return NONE; }
+    let b = m.fn_blk_lo.as_slice()[fu] as usize;
+    if m.blk_ins_n.as_slice()[b] != 1 || m.blk_tkind.as_slice()[b] != model.TM_RET { return NONE; }
+    let i = m.blk_ins_lo.as_slice()[b] as usize;
+    let lo = m.ins_opnd_lo.as_slice()[i] as usize;
+    let n = m.ins_opnd_n.as_slice()[i] as usize;
+    if m.ins_op.as_slice()[i] != ir_text_terminals.IR_T_KW_CALL || n == 0 || m.opnd_kind.as_slice()[lo] != model.O_FUNC { return NONE; }
+    let g = m.opnd_id.as_slice()[lo];
+    let gu = g as usize;
+    let ps = m.fn_params.row(fu);
+    if gu >= m.fns() || g == f || n - 1 != ps.len() || !m.fn_params.row(gu).eq(ps) || m.fn_ret.as_slice()[gu] != m.fn_ret.as_slice()[fu] { return NONE; }
+    if (m.fn_flags.as_slice()[gu] | m.fn_flags.as_slice()[fu]) & (model.F_VARIADIC | model.F_ALTSTACK) != 0 || features.maximal(m.fn_feat.as_slice()[gu]) != features.maximal(m.fn_feat.as_slice()[fu]) { return NONE; }
+    let pv = m.blk_val_lo.as_slice()[b];
+    for k in 1..n {
+        if m.opnd_kind.as_slice()[lo + k] != model.O_VALUE || m.opnd_id.as_slice()[lo + k] != pv + (k - 1) as% u32 { return NONE; }
+    }
+    let res = m.ins_res.as_slice()[i];
+    let top = m.blk_topnd.as_slice()[b];
+    if top == NONE { return if res == NONE then g else NONE; }
+    let same = m.opnd_kind.as_slice()[top as usize] == model.O_VALUE && m.opnd_id.as_slice()[top as usize] == res;
+    return if same then g else NONE;
+}
+
 fn push_sig(m: &model.Module, selfs: &SelfTypes, f: usize, o: &mut vec.Vec<u8>) {
     o.push(40);
     let ps = m.fn_params.row(f);

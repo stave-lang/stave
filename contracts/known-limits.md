@@ -319,6 +319,35 @@ that would run.
   `const X: u8 = if N > 2 then T[2] else 0;` is rejected, though the arm is not taken. No `let` fits
   there: write the index as an expression, `T[N + 0]`, or call a fn that binds it. Only in the
   length of an array type is an arm that is not taken left out.
+- **An operation on constants that must trap is an error also where no run comes** (E0203 cases
+  `overflow` and `div-zero`): `255u8 + 1`, `-MIN`, and `x / 0`, `x % 0`, `x /= 0` for every int `x`.
+  A shift amount is E0205.
+  - Constant in a body: an int or byte literal, the name of an int const or static (not a `static mut`), and
+    `-`, `~`, a binary operator, or one `as`, `as%`, `as|` between int types on constants, in
+    parentheses too. Nothing else is: no local, const param, field or element of a const, call
+    (`size_of`, `len` and int methods such as `div_ceil` included), value `if`, or second cast of
+    `K as u8 as u32`. Such an operation still traps at run time.
+  - No error where constants keep the operation from running: an arm or a loop body behind a
+    condition, or an operand after `&&` or `||`, that constants decide; the body of a `for` over an
+    empty range of constants; what follows a statement that always leaves, such as
+    `if N == 0 { return 0; }`; any arm of a `match` on a constant. Decided by constants: `true`, `false`,
+    a `bool` const, a comparison of constants, `u < 0` and `u >= 0` of an unsigned `u`, and `!`, `&&`,
+    `||` of these.
+  - Another guard does not help: with `const N: usize = 0;`, `for _ in xs { t = t + k / N; }` is an error
+    though `xs` is always empty. Bind the constant first: `let n = N;`.
+- **An index that fails whenever it is reached is an error also where no run comes** (E0226), when
+  only one of these keeps runs out:
+  - a fact on a length or param used through more than one step: `if k < 2 { if k * 4 > 8 { .. } }`,
+    or `if s.len() == 4 { let end = s.len() - s.len() % 8; while i < end { .. } }`;
+  - two tests of one `bool`: `if b { if !b { .. } }`;
+  - a count that a loop makes out of constants: `while v < N { v = v * 2; lg = lg + 1; }`, then
+    `for i in 0..lg - 2 { .. }`;
+  - a `return` that every run takes before it: `for x in xs { if *x == key { return i; } }` where the
+    key is always there, or a call that never comes back for a reason inside the called fn;
+  - its callers: a fn that nobody calls, or only with values that do not reach the place.
+
+  Take the index from a fn without an `ensures` (`xs[at(i)]`, `fn at(i: usize) -> usize { return i; }`),
+  or put the place into a generic fn: the check stays there and traps if a run comes.
 - **One type depth limit (1,000)**: a type nested deeper is E0005.
 
 ## 4. Targets and tooling
@@ -345,23 +374,13 @@ that would run.
   `W<Option<(T, u8)>>`, and a `main` that makes a `W<u32>` (15 lines), is refused after about
   75 s and 5 GB: the graph spends about six times as long on each of its nodes as on a plain fn's.
   Stop the type arguments from growing.
-- Beyond E0225, a bounds check that fails in every run that reaches it is no error. `stave
-  bounds-report` and `stave trap-report` list it with class `always` ([cli.md](cli.md)), but such a
-  row can stand at a place of a right program that no run comes to, when only one of these keeps
-  runs out:
-  - an `if` on a constant: `const WIDE: bool = false;`, then
-    `if WIDE { let i: usize = 7; return a[i]; }`;
-  - a test of a value the prover does not follow: a call result, a load, a param of a closure;
-  - a fact on a length or param used through more than one step: `if k < 2 { if k * 4 > 8 { .. } }`,
-    or `if s.len() == 4 { let end = s.len() - s.len() % 8; while i < end { .. } }`;
-  - two tests of one `bool`: `if b { if !b { .. } }`;
-  - a count that a loop makes out of constants: `while v < N { v = v * 2; lg = lg + 1; }`, then
-    `for i in 0..lg - 2 { .. }`;
-  - a `return` that every run takes before it: `for x in xs { if *x == key { return i; } }` where the
-    key is always there, or a call that never comes back for a reason inside the called fn;
-  - its callers: a fn that nobody calls, or only with values that do not reach the place.
-
-  Of a slice, whose length E0225 does not know, `s[0..=18446744073709551615]` is such a row too.
+- E0226 leaves out a bounds check that always fails in an instance of a generic fn, a closure with
+  params, or a kernel, and one behind a test the compiler does not follow (a load, a call result).
+  `stave bounds-report` and `stave trap-report` list the first and the last with class `always`
+  ([cli.md](cli.md)). Such a row can stand at a place of a right program that no run comes to: where
+  E0226 is wrong (§3), behind an `if` on a constant (`const WIDE: bool = false;`, then
+  `if WIDE { let i: usize = 7; return a[i]; }`), or behind a test of a value the prover does not
+  follow.
 - `thread.par_for` and `par_for_mut` start their threads at every call and join them before
   returning; there is no pool. A call uses one worker per CPU of the affinity mask, the caller
   included, and at most one per index. A call in a loop pays the thread starts every time, and a

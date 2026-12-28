@@ -128,7 +128,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [check-gates-rest, stage1-guards, stage1-conformance, a64-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-be-gate --shard 1/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate --shard 2/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate --shard 1/2 stack, stage1-be-gate --shard 2/2 stack, stage1-be-gate x64enc x64vex x64evex a64enc a64simd a64c, stage1-be-gate a64mod a64fn, wasm-gate, native-lib-gate, c-call-gate, trap-gate, differential, randprog]
+        step: [check-gates-rest, stage1-guards, stage1-conformance, a64-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-be-gate --shard 1/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate --shard 2/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate --shard 1/2 stack, stage1-be-gate --shard 2/2 stack, stage1-be-gate x64enc x64vex x64evex a64enc a64simd a64c, stage1-be-gate a64mod a64fn, wasm-gate, native-lib-gate, c-call-gate, trap-gate, differential, randprog, opt-mutants]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -249,7 +249,9 @@ jobs:
       - name: Build formal/
         id: build-formal
         working-directory: formal
-        run: lake build
+        run: |
+          lake build
+          lake build irdrop
       - name: Save formal/.lake cache
         if: steps.cache-lake.outputs.cache-hit != 'true' && steps.build-formal.outcome == 'success'
         uses: actions/cache/save@v4
@@ -288,6 +290,13 @@ jobs:
           STAVE: ${{ github.workspace }}/target/seed-bin/B
           STAVE_STD_DIR: ${{ github.workspace }}
         run: timeout 60 python3 scripts/x64leaf/corpus.py --stave "$STAVE" --x64leaf .lake/build/bin/x64leaf --require scripts/x64leaf/accepted.txt scripts/a64leaf/leaf_suite.stv
+      - name: IrDrop kept functions, roots, stack trace table and planted faults
+        if: needs.seed.result == 'success'
+        working-directory: formal
+        env:
+          STAVE: ${{ github.workspace }}/target/seed-bin/B
+          STAVE_STD_DIR: ${{ github.workspace }}
+        run: timeout 60 python3 scripts/irdrop/check.py --stave "$STAVE" --irdrop .lake/build/bin/irdrop --tight --plant 1 scripts/irdrop/roots.stv scripts/irdrop/far.stv scripts/irdrop/loader.stv
       - name: Check lean-package regeneration and example project
         if: needs.seed.result == 'success'
         env:

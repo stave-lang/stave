@@ -52,6 +52,8 @@ fn w_mul_u32(a: W128, mul: u32, why: u8) -> Result<W128, u8> {
     return Result.Ok(if neg then w_neg_raw(res) else res);
 }
 
+fn w_product_fits(u: W128, v: W128, hi: W128) -> bool { return u.hi == 0 && v.hi == 0 && hi.hi == 0 && (v.lo == 0 || u.lo <= hi.lo / v.lo); }
+
 pub fn int_width(bits: u32) -> u32 {
     if bits == types.W_8 { return 8; }
     if bits == types.W_16 { return 16; }
@@ -133,6 +135,8 @@ struct Goal { a: Node, b: Node, w: W128 }
 impl Copy for Goal {}
 struct Goals { n: usize, g0: Goal, g1: Goal }
 impl Copy for Goals {}
+struct Fit { n: usize, g: [Goal; 4] }
+impl Copy for Fit {}
 struct ValOff { n: Node, k: W128 }
 impl Copy for ValOff {}
 struct Term { n: Node, c: W128 }
@@ -539,7 +543,14 @@ impl Cx {
         }
         // `v != v` of one operand never holds, so `v < v` holds wherever it does.
         if rel == 5 && m.opnd_kind.as_slice()[x] == m.opnd_kind.as_slice()[y] && m.opnd_id.as_slice()[x] == m.opnd_id.as_slice()[y] { return self.cmp_stated(m, x, y, true, stated); }
+        self.apart_stated(m, x, y, stated);
+        self.apart_stated(m, y, x, stated);
         return Result.Ok(());
+    }
+    fn apart_stated(&self, m: &model.Module, x: usize, y: usize, stated: &mut Stated) {
+        let (is_v, v) = self.opnd_val(m, x);
+        let (is_c, c) = self.konst(m, self.clo, self.nc, y);
+        if is_v && is_c && c.hi == 0 && c.lo == 0 && self.top_of(m, v).0 { stated.push(NZERO, node_val(v), WNEG1); }
     }
     fn push_eq_k(&self, a: Node, o: ValOff, c: W128, sub: bool, stated: &mut Stated) {
         let kc = if sub then w_sub_raw(o.k, c) else w_add_raw(o.k, c);
@@ -802,6 +813,73 @@ impl Cx {
         for j in 0..w.rm_inst.len() { if w.rm_inst.as_slice()[j] == q { return Result.Err(witness.RJ_NOT_A_CHECK); } }
         let (blk, inst, g) = self.trap_goal(m, q)?;
         return self.proves(m, w, ws, sum_of, g, elo, en, blk, inst, 0);
+    }
+
+    fn any_op(&self, m: &model.Module, opnd: usize) -> Result<ValOff, u8> {
+        let (k, _, _, c) = self.opnd_info(m, opnd);
+        if k == 0 { return Result.Err(witness.RJ_OPERAND); }
+        return Result.Ok(if k == 1 then ValOff.{ n: NZERO, k: c } else ValOff.{ n: node_val(m.opnd_id.as_slice()[opnd]), k: WZERO });
+    }
+    fn fit_goals(&self, m: &model.Module, q: u32, u: W128, v: W128) -> Result<(u32, Fit), u8> {
+        let bk = if (q as usize) < self.ni then self.block_of.as_slice()[q as usize] else NONE;
+        if bk == NONE || !self.encloses(bk as usize, bk as usize) { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        let r = m.ins_res.as_slice()[self.inst_row.as_slice()[q as usize] as usize];
+        let (ok_t, sgn, bits) = if r != NONE then self.int_ty_of(m, r) else (false, false, 0u32);
+        if !ok_t { return Result.Err(witness.RJ_OPERAND); }
+        let (_, op) = self.op_of(m, q);
+        let (ol, oh) = self.args_span(m, q);
+        let (lo, hi) = int_range(sgn, bits);
+        let zero = Goal.{ a: NZERO, b: NZERO, w: WZERO };
+        let mut f = Fit.{ n: 0, g: [zero; 4] };
+        if op == ops.IR_T_KW_NEG && oh - ol == 1 && sgn {
+            f.g[0] = le_goal(ValOff.{ n: NZERO, k: w_neg_raw(hi) }, self.t_op(m, ol, sgn, bits)?, WZERO)?;
+            f.n = 1;
+            return Result.Ok((bk, f));
+        }
+        if oh - ol != 2 { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        if op == ops.IR_T_KW_DIV || op == ops.IR_T_KW_REM {
+            f.g[0] = le_goal(ValOff.{ n: NZERO, k: WONE }, self.t_op(m, ol + 1, sgn, bits)?, WZERO)?;
+            f.n = 1;
+        } else if op == ops.IR_T_KW_SHL || op == ops.IR_T_KW_SHR {
+            let y = self.any_op(m, ol + 1)?;
+            f.g[0] = le_goal(y, ValOff.{ n: NZERO, k: W128.{ hi: 0, lo: bits as u64 } }, WONE)?;
+            f.g[1] = le_goal(ValOff.{ n: NZERO, k: WZERO }, y, WZERO)?;
+            f.n = 2;
+        } else if op == ops.IR_T_KW_SUB {
+            let x = self.t_op(m, ol, sgn, bits)?;
+            let y = self.t_op(m, ol + 1, sgn, bits)?;
+            f.g[0] = le_goal(y, x, lo)?;
+            f.g[1] = le_goal(x, y, w_neg_raw(hi))?;
+            f.n = 2;
+        } else if op == ops.IR_T_KW_ADD || op == ops.IR_T_KW_MUL {
+            let x = self.t_op(m, ol, sgn, bits)?;
+            let y = self.t_op(m, ol + 1, sgn, bits)?;
+            let sum = op == ops.IR_T_KW_ADD;
+            if !sum && !w_product_fits(u, v, hi) { return Result.Err(witness.RJ_WEAK); }
+            let most = if sum then w_add_sub(hi, v, true, witness.RJ_OPERAND)? else u;
+            let least = if sum then w_add_sub(lo, u, true, witness.RJ_OPERAND)? else WZERO;
+            f.g[0] = le_goal(x, ValOff.{ n: NZERO, k: most }, WZERO)?;
+            f.g[1] = le_goal(y, ValOff.{ n: NZERO, k: v }, WZERO)?;
+            f.g[2] = le_goal(ValOff.{ n: NZERO, k: least }, x, WZERO)?;
+            f.g[3] = le_goal(ValOff.{ n: NZERO, k: if sum then u else WZERO }, y, WZERO)?;
+            f.n = 4;
+        } else {
+            return Result.Err(witness.RJ_NOT_A_CHECK);
+        }
+        return Result.Ok((bk, f));
+    }
+    fn check_fit(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], rows: &witness.Fits, k: usize, prev: u32) -> Result<(), u8> {
+        let q = rows.inst.as_slice()[k];
+        if prev != NONE && prev >= q { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        let u = w_row(rows.uhi.as_slice(), rows.ulo.as_slice(), k);
+        let v = w_row(rows.vhi.as_slice(), rows.vlo.as_slice(), k);
+        let (blk, f) = self.fit_goals(m, q, u, v)?;
+        for j in 0..witness.FIT_GOALS {
+            let e = witness.FIT_GOALS * k + j;
+            let n = rows.en.as_slice()[e];
+            if j < f.n { self.proves(m, w, ws, sum_of, f.g[j], rows.elo.as_slice()[e], n, blk, q, 0)?; } else if n != 0 { return Result.Err(witness.RJ_GOAL); }
+        }
+        return Result.Ok(());
     }
 
     fn sum_term(&self, m: &model.Module, is_call: bool, targ: usize, ol: usize, oh: usize, res: u32, tk: u8, ti: u32) -> Result<ValOff, u8> {
@@ -1154,4 +1232,45 @@ pub fn check_traps(m: &model.Module, ws: &[witness.FnWitness], rows: &witness.Tr
         last = f;
     }
     return Result.Ok(());
+}
+pub fn check_fits(m: &model.Module, ws: &[witness.FnWitness], rows: &witness.Fits) -> vec.Vec<u8> {
+    let n = rows.func.len();
+    let mut out = col.filled(n, witness.RJ_REPEATED);
+    let g = witness.FIT_GOALS * n;
+    if !eq_lens(n, &[rows.inst.len(), rows.uhi.len(), rows.ulo.len(), rows.vhi.len(), rows.vlo.len()]) || !eq_lens(g, &[rows.elo.len(), rows.en.len()]) { return out; }
+    let mut sum_of = col.filled(m.fns(), NONE);
+    for k in 0..ws.len() {
+        let f = ws[k].func as usize;
+        if !witness_tables_ok(&ws[k]) || f >= sum_of.len() || sum_of.as_slice()[f] != NONE { return out; }
+        sum_of.as_mut_slice()[f] = k as% u32;
+    }
+    let mut k: usize = 0;
+    let mut last = NONE;
+    while k < n {
+        let f = rows.func.as_slice()[k];
+        let mut end = k;
+        while end < n && rows.func.as_slice()[end] == f { end = end + 1; }
+        let at = if (f as usize) < sum_of.len() && (last == NONE || last < f) then sum_of.as_slice()[f as usize] else NONE;
+        if at != NONE {
+            let w = &ws[at as usize];
+            match new_cx(m, w) {
+                Result.Ok(made) => {
+                    let mut cx = made;
+                    let mut prev = NONE;
+                    for i in k..end {
+                        let r = cx.check_fit(m, w, ws, sum_of.as_slice(), rows, i, prev);
+                        out.as_mut_slice()[i] = match r {
+                            Result.Ok(_) => witness.RJ_NONE,
+                            Result.Err(why) => why,
+                        };
+                        prev = rows.inst.as_slice()[i];
+                    }
+                }
+                Result.Err(_) => {}
+            }
+            last = f;
+        }
+        k = end;
+    }
+    return out;
 }

@@ -747,6 +747,21 @@ impl cg.Cg {
         return Result.Ok(false);
     }
 
+    fn vpermute_dwords(&mut self, a: cg.Opnd, fsh: simd.Sh, to: simd.Sh, ks: &[usize], rv: u32) -> Result<bool, cg.Fault> {
+        if to.w >= 4 || fsh.size != to.size || to.size < 16 { return Result.Ok(false); }
+        let g = (4 / to.w) as usize;
+        let mut ds = vec.Vec::<usize>.with_capacity(ks.len() / g);
+        for j in 0..ks.len() {
+            if j % g == 0 {
+                if ks[j] % g != 0 { return Result.Ok(false); }
+                ds.push(ks[j] / g);
+            } else if ks[j] != ks[j - 1] + 1 {
+                return Result.Ok(false);
+            }
+        }
+        return self.vpermute_imm(a, fsh.dwords(), to.dwords(), ds.as_slice(), rv);
+    }
+
     // rv = `op a, imm` into a fresh register.
     fn vperm_one(&mut self, op: vex_ops.VUnI, wide: bool, a: cg.Opnd, fsh: simd.Sh, imm: u8, rv: u32, size: u32) -> Result<bool, cg.Fault> {
         let s = self.vread(a, fsh.size)?;
@@ -776,7 +791,7 @@ impl cg.Cg {
         }
         let ksa = ks.as_slice();
         if ksa.len() != (to.n as usize) || fsh.w != to.w { return Result.Err(cg.bad("permute shape")); }
-        if self.vpermute_imm(a, fsh, to, ksa, rv)? { return Result.Ok(()); }
+        if self.vpermute_imm(a, fsh, to, ksa, rv)? || self.vpermute_dwords(a, fsh, to, ksa, rv)? { return Result.Ok(()); }
         // the source byte of each result byte
         let mut has_src = [false; 32];
         let mut src_b = [0u8; 32];

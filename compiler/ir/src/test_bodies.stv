@@ -45,10 +45,6 @@ fn columns(m: &model.Module) -> vec.Vec<u64> {
     return o;
 }
 
-fn cuts(m: &model.Module, n: usize) -> vec.Vec<usize> {
-    return m.fn_runs(n);
-}
-
 test fn joined_runs_are_the_bodies_appended_one_by_one() {
     let groups = [0u32, 1, 9];
     for g in 0..groups.len() {
@@ -61,7 +57,7 @@ test fn joined_runs_are_the_bodies_appended_one_by_one() {
         let want = columns(&one);
         debug.assert(want.as_slice().eq(columns(&ld.m).as_slice()), "appended in fn order, canonical bodies are the module's own columns");
         for n in 1usize..40 {
-            let cs = cuts(&ld.m, n);
+            let cs = ld.m.fn_runs(n);
             let o = model.gather(canon.split(&ld.m, cs.as_slice()));
             debug.assert(columns(&o).as_slice().eq(want.as_slice()), "any number of runs joins to the same columns");
         }

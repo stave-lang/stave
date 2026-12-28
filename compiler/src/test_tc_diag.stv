@@ -457,12 +457,12 @@ test fn const_operations_that_trap() {
     let (d, _, _) = run("const A: u8 = 200 + 100 - 100u8;\nconst B: bool = false && 1u8 / 0 == 0;\nconst C: bool = -(-128) == 0i8;\nconst T: [u16; 3] = [1, 2, 3];\nconst D: u16 = T[3];\nconst E: [u8; 0] = [];\nconst F: u8 = E[0];\nconst G: u16 = if T[1] > 1 then T[2] else 0;\nconst W: u64 = 5;\nstruct Q<const N: u8> { v: u32 }\nstruct S { a: [u8; 0 - 1], q: Q<W>, r: [u8; G as usize] }\nfn k<const M: usize>(q: &Q<M>) {}\nfn main() {}\n");
     let m = test_kit.messages(&d);
     let ms = m.as_slice();
-    debug.assert(test_kit.has(ms, "literal `200 + 100` is out of range for `u8`\n"), "the first operation that overflows, in its chain's type");
+    debug.assert(test_kit.has(ms, "`200 + 100` overflows `u8`\n"), "the first operation that overflows, in its chain's type");
     debug.assert(!test_kit.has(ms, "1u8 / 0"), "an operand `&&` does not reach is not evaluated");
-    debug.assert(test_kit.has(ms, "literal `-(-128)` is out of range for `i8`\n"), "a negation of the minimum");
+    debug.assert(test_kit.has(ms, "`-(-128)` overflows `i8`\n"), "a negation of the minimum");
     debug.assert(test_kit.has(ms, "index `3` is out of range for `[u16; 3]`\n"), "an index past the end");
     debug.assert(test_kit.has(ms, "index `0` into the empty array `[u8; 0]`\n"), "an index into an empty array");
-    debug.assert(test_kit.has(ms, "literal `0 - 1` is out of range for `usize`\n"), "an array length");
+    debug.assert(test_kit.has(ms, "`0 - 1` overflows `usize`\n"), "an array length");
     debug.assert(test_kit.has(ms, "mismatched types: expected `u8`, found `u64`\n"), "a named const of another int type");
     debug.assert(test_kit.has(ms, "mismatched types: expected `u8`, found `usize`\n"), "a const param of another int type");
     debug.assert(!test_kit.has(ms, "`G as usize`"), "an `if` and an index of a const array have a value");

@@ -349,7 +349,7 @@ fn graph_of(m: &model.Module, c: &scan.Scan, lib: bool) -> Graph {
                 any = true;
             }
         }
-        if !any && m.has_body(f) {
+        if !any && m.had_body(f) {
             ids.push(col.ids(n + pseudo.len()));
             pseudo.push(f as% u32);
         }
@@ -472,7 +472,7 @@ fn graph_of(m: &model.Module, c: &scan.Scan, lib: bool) -> Graph {
         for k in 0..fs.len() {
             let f = fs[k] as usize;
             if m.fn_flags[f] & model.F_ALTSTACK == 0 { all = false; }
-            if m.has_body(f) { code[x] = true; }
+            if m.had_body(f) { code[x] = true; }
         }
         alt[x] = all;
     }

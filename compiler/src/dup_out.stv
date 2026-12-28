@@ -5,6 +5,7 @@ import dup;
 import dup_consts;
 import text;
 import ir.bytes;
+import ir.near;
 import prims.col;
 import prims.ragged;
 import std.mem;
@@ -35,40 +36,108 @@ fn push_member_name(out: &mut vec.Vec<u8>, m: &dup.Member) {
     }
 }
 
+fn push_member_lines(out: &mut vec.Vec<u8>, c: &dup.Class) {
+    for j in 0..c.members.len() {
+        let m = c.members.get_ref(j);
+        bytes.push_str(out, "  ");
+        out.extend_from_slice(m.file.as_slice());
+        out.push(58);
+        bytes.push_u32(out, m.line);
+        bytes.push_str(out, ": ");
+        push_member_name(out, m);
+        if m.marks != 0 {
+            bytes.push_str(out, " (");
+            let mut first = true;
+            for b in 0..4usize {
+                if ((m.marks >> b as% u8) & 1) == 0 { continue; }
+                if !first { bytes.push_str(out, ", "); }
+                bytes.push_str(out, dup.mark_word(b));
+                first = false;
+            }
+            out.push(41);
+        }
+        out.push(10);
+    }
+}
+
+fn kind_word(kind: u8) -> &str {
+    return if kind == dup.KIND_EXACT then "exact" else if kind == dup.KIND_SELF then "self" else "forward";
+}
+
+fn hole_words(kind: u8) -> (&str, &str) {
+    return match kind {
+        near.H_CONST => ("constant", "parameter"),
+        near.H_LEN => ("constant", "const parameter"),
+        near.H_TYPE => ("type", "type parameter"),
+        near.H_FUNC => ("callee", "fn parameter"),
+        near.H_SIZE => ("constant", "size_of the type parameter"),
+        _ => ("callee", "trait method"),
+    };
+}
+
+pub fn render_near_human(r: &dup.Report) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..r.near.len() {
+        let c = r.near.get_ref(i);
+        bytes.push_str(&mut out, "near class ");
+        bytes.push_u64(&mut out, (i + 1) as u64);
+        bytes.push_str(&mut out, ": size ");
+        bytes.push_u32(&mut out, c.cls.size);
+        bytes.push_str(&mut out, ", ");
+        bytes.push_u64(&mut out, c.cls.members.len() as u64);
+        bytes.push_str(&mut out, " fns, ");
+        bytes.push_u64(&mut out, c.holes.len() as u64);
+        bytes.push_str(&mut out, if c.holes.len() == 1 then " hole, saves " else " holes, saves ");
+        bytes.push_u64(&mut out, c.cls.saving());
+        out.push(10);
+        push_member_lines(&mut out, &c.cls);
+        for k in 0..c.holes.len() {
+            let h = c.holes.get_ref(k);
+            let (what, becomes) = hole_words(h.kind);
+            bytes.push_str(&mut out, "  hole ");
+            bytes.push_u64(&mut out, (k + 1) as u64);
+            bytes.push_str(&mut out, ": ");
+            bytes.push_str(&mut out, what);
+            if h.ty.len() > 0 {
+                out.push(32);
+                out.extend_from_slice(h.ty.as_slice());
+            }
+            bytes.push_str(&mut out, " -> ");
+            bytes.push_str(&mut out, becomes);
+            bytes.push_str(&mut out, ": ");
+            for v in 0..h.values.rows() {
+                if v > 0 { bytes.push_str(&mut out, " | "); }
+                out.extend_from_slice(h.values.row(v));
+            }
+            out.push(10);
+        }
+    }
+    bytes.push_str(&mut out, "dup: ");
+    bytes.push_u64(&mut out, r.near.len() as u64);
+    bytes.push_str(&mut out, " near classes over ");
+    bytes.push_u64(&mut out, r.compared as u64);
+    bytes.push_str(&mut out, " fns of size >= ");
+    bytes.push_u32(&mut out, r.min_size);
+    bytes.push_str(&mut out, ", at most ");
+    bytes.push_u32(&mut out, dup.NEAR_MAX_HOLES);
+    bytes.push_str(&mut out, " holes\n");
+    return out;
+}
+
 pub fn render_human(r: &dup.Report) -> vec.Vec<u8> {
     let mut out = vec.Vec::<u8>.new();
     for i in 0..r.classes.len() {
         let c = r.classes.get_ref(i);
         bytes.push_str(&mut out, "class ");
         bytes.push_u64(&mut out, (i + 1) as u64);
-        bytes.push_str(&mut out, if c.kind == dup.KIND_EXACT then ": exact, size " else ": up to Self, size ");
+        bytes.push_str(&mut out, if c.kind == dup.KIND_EXACT then ": exact, size " else if c.kind == dup.KIND_SELF then ": up to Self, size " else ": forwards, size ");
         bytes.push_u32(&mut out, c.size);
         bytes.push_str(&mut out, ", ");
         bytes.push_u64(&mut out, c.members.len() as u64);
         bytes.push_str(&mut out, " fns, saves ");
         bytes.push_u64(&mut out, c.saving());
         out.push(10);
-        for j in 0..c.members.len() {
-            let m = c.members.get_ref(j);
-            bytes.push_str(&mut out, "  ");
-            out.extend_from_slice(m.file.as_slice());
-            out.push(58);
-            bytes.push_u32(&mut out, m.line);
-            bytes.push_str(&mut out, ": ");
-            push_member_name(&mut out, m);
-            if m.marks != 0 {
-                bytes.push_str(&mut out, " (");
-                let mut first = true;
-                for b in 0..4usize {
-                    if ((m.marks >> b as% u8) & 1) == 0 { continue; }
-                    if !first { bytes.push_str(&mut out, ", "); }
-                    bytes.push_str(&mut out, dup.mark_word(b));
-                    first = false;
-                }
-                out.push(41);
-            }
-            out.push(10);
-        }
+        push_member_lines(&mut out, c);
     }
     for i in 0..r.consts.len() {
         let g = r.consts.get_ref(i);
@@ -121,8 +190,11 @@ pub fn render_human(r: &dup.Report) -> vec.Vec<u8> {
         }
     }
     let mut n_exact: usize = 0;
+    let mut n_forward: usize = 0;
     for i in 0..r.classes.len() {
-        if r.classes.get_ref(i).kind == dup.KIND_EXACT { n_exact = n_exact + 1; }
+        let kind = r.classes.get_ref(i).kind;
+        if kind == dup.KIND_EXACT { n_exact = n_exact + 1; }
+        if kind == dup.KIND_FORWARD { n_forward = n_forward + 1; }
     }
     let mut n_alias: usize = 0;
     for i in 0..r.aliases.len() {
@@ -133,8 +205,10 @@ pub fn render_human(r: &dup.Report) -> vec.Vec<u8> {
     bytes.push_str(&mut out, " classes (");
     bytes.push_u64(&mut out, n_exact as u64);
     bytes.push_str(&mut out, " exact, ");
-    bytes.push_u64(&mut out, (r.classes.len() - n_exact) as u64);
-    bytes.push_str(&mut out, " up to Self) over ");
+    bytes.push_u64(&mut out, (r.classes.len() - n_exact - n_forward) as u64);
+    bytes.push_str(&mut out, " up to Self, ");
+    bytes.push_u64(&mut out, n_forward as u64);
+    bytes.push_str(&mut out, " forwards) over ");
     bytes.push_u64(&mut out, r.compared as u64);
     bytes.push_str(&mut out, " fns of size >= ");
     bytes.push_u32(&mut out, r.min_size);
@@ -161,42 +235,81 @@ fn push_json_sites(out: &mut vec.Vec<u8>, xs: &[dup_consts.ConstSite]) {
     out.push(93);
 }
 
+fn push_json_members(out: &mut vec.Vec<u8>, c: &dup.Class) {
+    bytes.push_str(out, ",\"members\":[");
+    for j in 0..c.members.len() {
+        if j > 0 { out.push(44); }
+        let m = c.members.get_ref(j);
+        bytes.push_str(out, "{\"fn\":");
+        diag_out.push_json_string(out, m.path.as_slice());
+        bytes.push_str(out, ",\"instances\":[");
+        for k in 0..m.instances.rows() {
+            if k > 0 { out.push(44); }
+            diag_out.push_json_string(out, m.instances.row(k));
+        }
+        bytes.push_str(out, "],\"file\":");
+        diag_out.push_json_string(out, m.file.as_slice());
+        bytes.push_str(out, ",\"line\":");
+        bytes.push_u32(out, m.line);
+        bytes.push_str(out, ",\"marks\":[");
+        let mut first = true;
+        for b in 0..4usize {
+            if ((m.marks >> b as% u8) & 1) == 0 { continue; }
+            if !first { out.push(44); }
+            diag_out.push_json_string(out, mem.str_bytes(dup.mark_word(b)));
+            first = false;
+        }
+        bytes.push_str(out, "]}");
+    }
+    out.push(93);
+}
+
+pub fn render_near_json(r: &dup.Report) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..r.near.len() {
+        let c = r.near.get_ref(i);
+        bytes.push_str(&mut out, "{\"kind\":\"near\",\"size\":");
+        bytes.push_u32(&mut out, c.cls.size);
+        bytes.push_str(&mut out, ",\"saving\":");
+        bytes.push_u64(&mut out, c.cls.saving());
+        push_json_members(&mut out, &c.cls);
+        bytes.push_str(&mut out, ",\"holes\":[");
+        for k in 0..c.holes.len() {
+            if k > 0 { out.push(44); }
+            let h = c.holes.get_ref(k);
+            let (what, becomes) = hole_words(h.kind);
+            bytes.push_str(&mut out, "{\"hole\":");
+            diag_out.push_json_string(&mut out, mem.str_bytes(what));
+            bytes.push_str(&mut out, ",\"becomes\":");
+            diag_out.push_json_string(&mut out, mem.str_bytes(becomes));
+            if h.ty.len() > 0 {
+                bytes.push_str(&mut out, ",\"type\":");
+                diag_out.push_json_string(&mut out, h.ty.as_slice());
+            }
+            bytes.push_str(&mut out, ",\"values\":[");
+            for v in 0..h.values.rows() {
+                if v > 0 { out.push(44); }
+                diag_out.push_json_string(&mut out, h.values.row(v));
+            }
+            bytes.push_str(&mut out, "]}");
+        }
+        bytes.push_str(&mut out, "]}\n");
+    }
+    return out;
+}
+
 pub fn render_json(r: &dup.Report) -> vec.Vec<u8> {
     let mut out = vec.Vec::<u8>.new();
     for i in 0..r.classes.len() {
         let c = r.classes.get_ref(i);
         bytes.push_str(&mut out, "{\"kind\":\"class\",\"form\":\"");
-        bytes.push_str(&mut out, if c.kind == dup.KIND_EXACT then "exact" else "self");
+        bytes.push_str(&mut out, kind_word(c.kind));
         bytes.push_str(&mut out, "\",\"size\":");
         bytes.push_u32(&mut out, c.size);
         bytes.push_str(&mut out, ",\"saving\":");
         bytes.push_u64(&mut out, c.saving());
-        bytes.push_str(&mut out, ",\"members\":[");
-        for j in 0..c.members.len() {
-            if j > 0 { out.push(44); }
-            let m = c.members.get_ref(j);
-            bytes.push_str(&mut out, "{\"fn\":");
-            diag_out.push_json_string(&mut out, m.path.as_slice());
-            bytes.push_str(&mut out, ",\"instances\":[");
-            for k in 0..m.instances.rows() {
-                if k > 0 { out.push(44); }
-                diag_out.push_json_string(&mut out, m.instances.row(k));
-            }
-            bytes.push_str(&mut out, "],\"file\":");
-            diag_out.push_json_string(&mut out, m.file.as_slice());
-            bytes.push_str(&mut out, ",\"line\":");
-            bytes.push_u32(&mut out, m.line);
-            bytes.push_str(&mut out, ",\"marks\":[");
-            let mut first = true;
-            for b in 0..4usize {
-                if ((m.marks >> b as% u8) & 1) == 0 { continue; }
-                if !first { out.push(44); }
-                diag_out.push_json_string(&mut out, mem.str_bytes(dup.mark_word(b)));
-                first = false;
-            }
-            bytes.push_str(&mut out, "]}");
-        }
-        bytes.push_str(&mut out, "]}\n");
+        push_json_members(&mut out, c);
+        bytes.push_str(&mut out, "}\n");
     }
     for i in 0..r.consts.len() {
         let g = r.consts.get_ref(i);
@@ -230,7 +343,7 @@ pub fn baseline_text(r: &dup.Report) -> vec.Vec<u8> {
             return text.cmp(c.members.get_ref(a as usize).path.as_slice(), c.members.get_ref(b as usize).path.as_slice()) < 0;
         });
         buf.clear();
-        bytes.push_str(&mut buf, if c.kind == dup.KIND_EXACT then "exact" else "self");
+        bytes.push_str(&mut buf, kind_word(c.kind));
         for k in 0..pord.len() {
             let p = c.members.get_ref(pord.as_slice()[k] as usize).path.as_slice();
             if k == 0 || !c.members.get_ref(pord.as_slice()[k - 1] as usize).path.as_slice().eq(p) {
@@ -289,8 +402,10 @@ pub fn parse_baseline(src: &[u8]) -> Result<Baseline, string.String> {
             k = dup.KIND_EXACT;
         } else if text.eq_str(w0, "self") {
             k = dup.KIND_SELF;
+        } else if text.eq_str(w0, "forward") {
+            k = dup.KIND_FORWARD;
         } else {
-            return Result.Err(f"line {line_no}: expected `exact` or `self`");
+            return Result.Err(f"line {line_no}: expected `exact`, `self`, or `forward`");
         }
         if words.rows() < 3 {
             return Result.Err(f"line {line_no}: a class has at least two fn paths");
@@ -366,7 +481,7 @@ pub fn check(r: &dup.Report, b: &Baseline) -> Verdict {
         }
         if covered { continue; }
 
-        let mut ex_idx: usize = c.members.len();
+        let mut ex_idx: usize = if c.kind == dup.KIND_FORWARD then 0usize else c.members.len();
         for pass in 0..3usize {
             if ex_idx < c.members.len() { break; }
             for q in 0..c.members.len() {
@@ -381,8 +496,8 @@ pub fn check(r: &dup.Report, b: &Baseline) -> Verdict {
         }
         if ex_idx >= c.members.len() { ex_idx = 0; }
         let existing = c.members.get_ref(ex_idx);
-        let how = if c.kind == dup.KIND_EXACT then "is the same code as" else "is the same code up to `Self` as";
-        let advice = if c.kind == dup.KIND_EXACT then "call it instead" else "write it once, generic over a trait the types implement";
+        let how = if c.kind == dup.KIND_EXACT then "is the same code as" else if c.kind == dup.KIND_SELF then "is the same code up to `Self` as" else "only passes its parameters to";
+        let advice = if c.kind == dup.KIND_SELF then "write it once, generic over a trait the types implement" else "call it instead";
         for q in 0..c.members.len() {
             let m = c.members.get_ref(q);
             let is_old = has_best && baseline_has(b, best_k, m.path.as_slice());
@@ -392,7 +507,7 @@ pub fn check(r: &dup.Report, b: &Baseline) -> Verdict {
             msg.push(58);
             bytes.push_u32(&mut msg, m.line);
             bytes.push_str(&mut msg, ": new duplicate (");
-            bytes.push_str(&mut msg, if c.kind == dup.KIND_EXACT then "exact" else "self");
+            bytes.push_str(&mut msg, kind_word(c.kind));
             bytes.push_str(&mut msg, ", size ");
             bytes.push_u32(&mut msg, c.size);
             bytes.push_str(&mut msg, "): `");

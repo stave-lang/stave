@@ -1856,7 +1856,7 @@ def attempt (cfg : Cfg) (seed idx k : Nat) : Prog × Array String :=
     genProg
   let (P, s) := act.run { rng := Rng.stream seed idx k, cfg := cfg }
   let P := Tune.rounds 4 s.rng P
-  (if cfg.lostProofs then P else Tune.keepProofs P, s.notes)
+  (Tune.hideTraps (if cfg.lostProofs then P else Tune.keepProofs P), s.notes)
 
 def short (P : Prog) : Bool :=
   let o := run Tune.depth P

@@ -461,7 +461,6 @@ pub fn check_target_runner(cli: &TestCli, target: &files.Target) -> i32 {
 
 // Runs the selected `test fn`s of a built package `res` into `rep`; returns the exit status.
 pub fn run_test_set(cli: &TestCli, target: &files.Target, runnable: bool, limit_ms: u64, res: &mut build_cmd.BuildOut, rep: &mut harness.TestFnReport) -> i32 {
-    // stage0 reports the diagnostics through the conformance run only
     if res.code == fmt_cmd.EXIT_USER { return res.code; }
     if res.code != fmt_cmd.EXIT_OK {
         let _ = io.write_all(2, &res.err.as_slice()[res.shown..res.err.len()]);
@@ -721,7 +720,7 @@ fn run_lane(lane: &mut Lane, at: usize, tests: &[SharedTest], p: &Plan, next: &a
 }
 
 // The `test fn` part of a package; writes its report to stdout. Returns the exit status.
-fn test_fns(cli: &TestCli, target: &files.Target, runnable: bool, limit_ms: u64) -> i32 {
+fn test_fns(cli: &TestCli, target: &files.Target, runnable: bool, limit_ms: u64, told: bool) -> i32 {
     let mut b = build_cmd.Cli.defaults(false);
     b.tests = true;
     b.release = cli.release;
@@ -738,6 +737,7 @@ fn test_fns(cli: &TestCli, target: &files.Target, runnable: bool, limit_ms: u64)
     let mut res = built.unwrap();
     let mut rep = harness.TestFnReport.new();
     let code = run_test_set(cli, target, runnable, limit_ms, &mut res, &mut rep);
+    if res.code == fmt_cmd.EXIT_USER && !told { let _ = io.write_all(2, res.err.as_slice()); }
     if res.code == fmt_cmd.EXIT_OK && (code == fmt_cmd.EXIT_OK || code == fmt_cmd.EXIT_USER) {
         io.print(rep.render().as_str());
     }
@@ -851,7 +851,7 @@ pub fn run() -> i32 {
     let mut code = if rep.success() then fmt_cmd.EXIT_OK else fmt_cmd.EXIT_USER;
     if cli.case.is_some() { return code; }
     if package {
-        code = combine(code, test_fns(&cli, &target, cli.runner.is_some() || run_cmd.runnable(&target), limit_ms));
+        code = combine(code, test_fns(&cli, &target, cli.runner.is_some() || run_cmd.runnable(&target), limit_ms, code != fmt_cmd.EXIT_OK));
     } else {
         match cli.input {
             Option.Some(i) => {

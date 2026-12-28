@@ -58,6 +58,7 @@ code owes:
 | `IrElide`, `IrCalls`, `IrArms`, `IrBase` | the checkers of four steps, one library each: removed checks, expanded calls, clean-up, slices and repeated work; exes `irelide`, `ircalls`, `irarms`, `irbase` |
 | `IrMem` | the checkers of loads that are used again (`Opt.Load`) and of slots that go away (`Opt.Slot`), and what the checkers of the optimizer's own steps share: places in memory, values known at a meeting of two bodies, `RefinesIn` for a step that takes a slot away. `IrMem.Goals` states what each of these steps has to show, `load_goal` and `slot_goal` show it for the two |
 | `IrScalar`, `IrLoops`, `IrLate` | the checkers of three more steps, one library each: tests that are joined or known on a path, loops that are run one round ahead or joined, late checks that are gone and sums that wrap; `scalar_goal`, `loops_goal`, `Late.closed`; exes `irscalar`, `irloops`, `irlate` |
+| `IrDrop` | a checker for the step that leaves unreachable functions out of a release program, which has no text of its own: it reads the last text and the rows of the map; exe `irdrop` |
 | `IrCode` | functions of `wcheck.stv`, taken from the IR the compiler makes of them, and that they compute what `Checked` says, plus compositional IR execution rules (`IrCode.Rules`) and fuel-indexed evaluator (`Ir.Eval`); exes `ircode`, `irlean` |
 | `IrGate` | runs the checkers one after the other over all texts of one program, and the theorem about that run; exe `irproof` |
 | `SrcOps` | compares the checked operations of the source with those of the first IR text: a table from the front end's dumps, a checker, and what it means for a run; exe `srcops` |
@@ -171,6 +172,9 @@ unique definitions that dominate their uses) and any behaviour of the callees:
   when it is reached.
 - `checkFunc_entry_sound`: entry rows never fire, given the pre rows.
 - `checkFunc_delete`: replacing the removed checks by `nop` keeps every reachable state.
+- `checkFit_no_trap`: an integer `add`, `sub`, `rem`, or `shr` with an accepted row never traps where a run
+  reaches it. The model has no `mul`, `div`, `shl`, or `neg`: for these `checkFit_sound` proves that the exact
+  result is in the type, the divisor at least 1, or the shift below the width.
 - `checkFunc_retarget`: so does rewriting each proved contract's `cbr` to `br`, when every `cbr`
   condition is a `bool` (the verifier's typing).
 - `Checked/Examples`: accepted and rejected witnesses by `decide`, and runs that reach each
@@ -749,8 +753,8 @@ on non-docs-only changes after `scope` succeeds (even if `seed` fails or is skip
 `seed` builds `stage1-bin`, also `scripts/syntax/samples.lean` with `scripts/syntax/check.sh` and
 `lake exe oracle gen` with `scripts/oracle/check.sh` (seeds 1, 2 and 3, 50 programs each) against
 that compiler. It also runs the planted faults of `a64leaf` and `x64leaf`, the recorded answers of a CPU for `x64test`
-(`scripts/x64/check.sh`), and requires that `a64leaf` and `x64leaf` accept the functions named in `scripts/a64leaf/accepted.txt`
-and `scripts/x64leaf/accepted.txt`.
+(`scripts/x64/check.sh`), requires that `a64leaf` and `x64leaf` accept the functions named in `scripts/a64leaf/accepted.txt`
+and `scripts/x64leaf/accepted.txt`, and runs `scripts/irdrop/check.py` on `scripts/irdrop/roots.stv`, `far.stv` and `loader.stv`.
 
 The required `check` job fails when `formal` failed, was cancelled or was skipped. Only for a docs-only change `formal` is
 skipped and `check` passes. So a change of the compiler alone can fail `check` here: when the machine code of a listed function has a new form that
@@ -774,6 +778,41 @@ for the dominance tables, `irarms why --only FN INLINE CLEAN` prints where the s
 such function whether it rests on fields (`Held`) or on its callers (`Held` and `Aimed`). Exit 0: nothing refused.
 Exit 1: refusals. Exit 2: a text that can not be read, is of another level or is not well formed, or a
 wrong command line. `irproof` exits 3 when the texts have an instruction that the reader does not know.
+
+```
+irdrop map [--table BYTES] [--stack BYTES] [--quiet] OPT_TXT MAP_TXT
+irdrop texts [--quiet] BEFORE AFTER
+irdrop plant [--step N] [--table BYTES] [--stack BYTES] OPT_TXT MAP_TXT
+python3 scripts/irdrop/check.py --stave STAVE --irdrop .lake/build/bin/irdrop --plant 1 scripts/irdrop/roots.stv scripts/irdrop/far.stv scripts/irdrop/loader.stv
+```
+
+`map` takes the functions with a record in the map as the ones that are kept. It accepts when each record names a function of the
+text, no kept function refers to one that is gone, and every root is kept: `main`, exports, the program entry, `runtime.panic.trap` and `begin`, the
+signal handler, the thread entry. On Linux a program whose text calls C has to keep one of the functions that do: its runtime was built for the C library.
+A Linux program that calls no C and holds `intrinsic.dl_open` has to keep one function that does: its runtime was built for a dynamic image. A Linux program
+with `main` whose text has no program entry or no `runtime.panic.trap` is refused; a text without a signal handler or a thread entry is not, since a program can do without them. A reference is a call, a function as a value, and an operation whose machine code calls a runtime
+function (`hidden` in `IrDrop/Cut.lean`); it also refuses when the machine code of a function uses a function that its text does not name.
+`--table` compares the bytes of `__stave_pc_table` as well, `--stack` those of `__stave_stack_table`. `plant` changes a kept
+function, takes out functions that are called, whose address is taken, that only machine code reaches, that are roots, that call C, or that open a library, and shifts the
+rows and the table: each fault has to be refused. `check.py` builds the programs and cuts the tables out of the ELF file;
+`--sweep JOBS` does it for many programs, skips those that do not build, and prints one line of totals. `--tight` also refuses a program that still has a function that
+no root reaches. Exit 0: accepted.
+Exit 1: refused, or a planted fault accepted. Exit 2: a file that can not be read.
+
+- `Cut.runs_same`: a kept function starts in the same state before and after the step, and from there every run has the same steps.
+  It assumes `Placed`: no code address belongs to a function that is gone. `Cut.placed` gives that when code addresses belong only
+  to roots and to functions whose address the kept code takes.
+- `Cut.alike_from`: the same without `Placed`, for a start from which no run of the program before the step calls a function that is gone.
+  `Cut.strays`: such a call can only go through a function value or `call_on_stack`.
+- `rows_sound`: both directions of "means the same" for what `irdrop map` accepts. `trace_right`: with `--table`, the entry the table
+  gives for an address inside a kept function is the site of that function. `calls_named`: a function that the relocations of a kept
+  function name is one that its text refers to, or a root.
+- `flaw_cut`: what is accepted is a `Cut`, whose `hosted` and `loaded` say that the image stays as dynamic as the runtime was built. The theorems above
+  use one `World` for both programs, so these two rules, not the theorems, stand for the choice between a static and a dynamic image.
+  An `intrinsic.dl_open` counts in every block, also in one that nothing reaches.
+- Not covered: there is no text after the step, so `map` takes the kept functions as they stand in the last text; `texts` compares two texts. That
+  the machine code of a kept function is right is left to `a64leaf` and `x64leaf`, which do it for some. What the x86-64 build changes
+  between the last text and the step (contracts/opt-late.md) is not looked at. wasm32 and macOS have no map.
 
 ```
 ircode --compare IR IrCode/Wcheck.lean
@@ -935,7 +974,7 @@ example in the kernel goes through `source_sound` itself. `Planted` proves in th
 - `scripts/a64leaf/corpus.py`: builds a program with `--release` for `aarch64-linux`, runs `a64leaf --records --linked`
   on the optimized IR, the code and the map, and counts the functions accepted and refused, with the first reason of the
   checker and every known obstacle of each function.
-- `scripts/a64leaf/accepted.txt`: functions of the leaf suite that must stay accepted (`corpus.py --require`, job `formal`).
+- `scripts/a64leaf/accepted.txt`: functions of the leaf suite that must stay accepted (`corpus.py --require`, which builds with `--all-fns`; job `formal`).
 
 ## `X64Leaf`
 
@@ -1048,7 +1087,7 @@ beside a changed byte that is refused. No example in the kernel goes through the
 - `scripts/x64leaf/planted.py`: planted faults that `x64leaf` must refuse, and the unchanged functions it must accept; with `--built DIR` also faults in
   the accepted functions of a program that `corpus.py --out DIR` built.
 - `scripts/x64leaf/corpus.py`: as `scripts/a64leaf/corpus.py`, for `x86_64-linux`. `accepted.txt` names functions of the leaf suite of
-  `A64Leaf` that must stay accepted (`corpus.py --require`, job `formal`).
+  `A64Leaf` that must stay accepted (`corpus.py --require`, which builds with `--all-fns`; job `formal`).
 - `scripts/arith/`: `arith_suite.stv`, small functions for every width and operation of integer arithmetic, and `planted.py`, which changes the machine
   code of the accepted ones and prints how many changes it leaves out because they keep the meaning. In no CI job.
 - `X64TestMain.lean`, `scripts/x64/`: the comparison of `X64` with a CPU and with `objdump`.

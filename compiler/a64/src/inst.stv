@@ -1029,6 +1029,14 @@ impl asm.Asm {
         return self.ls(asm.Asm.fp_ls(vs, false), v(vt), Option.None, addr);
     }
 
+    pub fn ldr_h(&mut self, vt: asm.VReg, addr: Addr) -> Result<(), asm.EncError> {
+        return self.ls(Ls.{ size: 1, v: 1, opc: 1, scale: 1 }, v(vt), Option.None, addr);
+    }
+
+    pub fn str_h(&mut self, vt: asm.VReg, addr: Addr) -> Result<(), asm.EncError> {
+        return self.ls(Ls.{ size: 1, v: 1, opc: 0, scale: 1 }, v(vt), Option.None, addr);
+    }
+
     // `ldr wt/xt, label` (PC-relative literal, +-1 MiB).
     pub fn ldr_lit(&mut self, w: asm.Width, rt: asm.Reg, l: asm.Label) -> Result<(), asm.EncError> {
         let t = zr(rt)?;

@@ -1,6 +1,7 @@
 import ast;
 import bkinds;
 import bkinds_ext;
+import bound_errs;
 import bounds_report;
 import build_summary;
 import callgraph;
@@ -97,6 +98,7 @@ import try_convert;
 import typeck;
 import typedepth;
 import unsafety;
+import ir.bfindings;
 import ir.bytes;
 import ir.canon;
 import ir.model;
@@ -148,8 +150,9 @@ pub const REPORT_LOOPS: u8 = 1;
 pub const REPORT_DUP: u8 = 2;
 pub const REPORT_BOUNDS: u8 = 3;
 pub const REPORT_TRAPS: u8 = 4;
+pub const REPORT_NEAR: u8 = 5;
 
-const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--no-fp] [--bti] [--pac-ret] [--hal-package PKG] [--base-addr ADDR] [--phys-addr ADDR] [--object FILE] [--alloc-check] [--names] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
+const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--no-fp] [--bti] [--pac-ret] [--hal-package PKG] [--base-addr ADDR] [--phys-addr ADDR] [--object FILE] [--alloc-check] [--names] [--all-fns] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
 
 // The commands `main` dispatches; the unknown-command message and `stave --help` list them.
 const COMMANDS: &str = "build, check, fix, run, test, fmt, loops, dup, bounds-report, trap-report, effects, explain, unsafe-report, and ir";
@@ -189,6 +192,7 @@ pub struct Cli {
     pub alloc_check: bool,
     // `--names` (`build` only): keep function names in a `--release` image
     pub names: bool,
+    pub all_fns: bool,
     // gpu-sm86: codegen returns the bare `.stave.gpu` image; set only by `build_root`, which links it
     pub gpu_image_only: bool,
     // `stage1 build` and `stage1 check`: make the lines of the summary (`BuildOut.lines`)
@@ -224,7 +228,7 @@ pub struct Cli {
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, run: false, lib: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str(loops_cmd.host_target_name()), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, report_unknown: false, report_kind: trap_report.EVERY_KIND, min_size: dup.DEFAULT_MIN_SIZE, no_fp: false, bti: false, pac_ret: false, hal_package: Option.None, has_base_addr: false, base_addr: 0, has_phys_addr: false, phys_addr: 0, objects: vec.Vec::<string.String>.new() };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, run: false, lib: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str(loops_cmd.host_target_name()), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, all_fns: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, report_unknown: false, report_kind: trap_report.EVERY_KIND, min_size: dup.DEFAULT_MIN_SIZE, no_fp: false, bti: false, pac_ret: false, hal_package: Option.None, has_base_addr: false, base_addr: 0, has_phys_addr: false, phys_addr: 0, objects: vec.Vec::<string.String>.new() };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -381,6 +385,13 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
             if inline.is_some() { return Result.Err(string.String.from_str("--names takes no value")); }
             if cli.names { return Result.Err(string.String.from_str("--names given twice")); }
             cli.names = true;
+            continue;
+        }
+        if text.eq_str(fb, "--all-fns") {
+            if !cli.is_build { return Result.Err(string.String.from_str("`stave check` does not take --all-fns")); }
+            if inline.is_some() { return Result.Err(string.String.from_str("--all-fns takes no value")); }
+            if cli.all_fns { return Result.Err(string.String.from_str("--all-fns given twice")); }
+            cli.all_fns = true;
             continue;
         }
         if text.eq_str(fb, "--suggest") {
@@ -1187,6 +1198,7 @@ fn lower_and_emit(
     lx: &lex.Lexer,
     stats: &mut dump_stats.Stats,
     stack_out: &mut vec.Vec<u8>,
+    failing: &mut bound_errs.Rows,
 ) {
     mark_finding_bodies(m, dg);
     let kn = match kn_opt {
@@ -1205,6 +1217,7 @@ fn lower_and_emit(
     lo.s_mono.tests = cli.tests;
     let lib = fl.link & files.LINK_LIB != 0;
     lo.s_mono.entries_only = lib && cli.is_build;
+    lo.s_mono.all_fns = cli.all_fns;
     lo.adopt(&mut sg.cx.tab);
     mem.swap(&mut c.tq, &mut lo.tq);
     lo.s_mono.workers = thread.workers();
@@ -1239,6 +1252,7 @@ fn lower_and_emit(
     // a `check` lowers to find what its checker leaves to lowering; stage0's has no `lower` line
     if done && cli.wants_ir_pipeline() { stats.add_timed(dump_stats.S_LOWER, time.now_ns() - t_lower, module.fns() as u64); }
     let part = done && dump_lir.partial(&lo);
+    let src = bound_errs.Src.{ fl: fl, set: set, lx: lx, toks: toks, tree: tree, st: st };
     // stage0's `check` does not lower: a program its lowering refuses is whole for a check
     if !done && lo.state == lw.S_REFUSED && !cli.wants_ir_pipeline() { return; }
     if !done {
@@ -1268,6 +1282,15 @@ fn lower_and_emit(
             return;
         }
         if want_txt { *lir_out = Option.Some(txt); }
+        if part || cli.effects || cli.report == REPORT_TRAPS { return; }
+        let fns = bound_errs.root_fns(&module, fl);
+        match bfindings.refuted_bounds(&mut module, fns.as_slice()) {
+            Result.Ok(found) => { *failing = bound_errs.rows(&src, &module, &found); }
+            Result.Err(why) => {
+                ir_build.push_lower_bug(why.as_slice(), ir_err);
+                *ir_err_code = fmt_cmd.EXIT_BUG;
+            }
+        }
         return;
     }
     if part {
@@ -1282,7 +1305,10 @@ fn lower_and_emit(
     let mut half_hint = vec.Vec::<u8>.new();
     let t_opt = time.now_ns();
     let mut again = ir_cmd.Again.new(cli.wants(D_LATE), cli.wants(D_OFF));
-    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, fn(f: &string.String, m: &mut model.Module, want: bool, o: &mut vec.Vec<u8>, e: &mut vec.Vec<u8>) -> i32 { return ir_cmd.full_pass(f, m, want, o, e, &mut again); }, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, if cli.is_build && !cli.emit then Option.Some(&mut half_hint) else Option.None, ir_err);
+    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, fn(m: &model.Module, found: &bfindings.TrapFindings) -> bool {
+        *failing = bound_errs.rows(&src, m, found);
+        return failing.at.len() > 0;
+    }, fn(f: &string.String, m: &mut model.Module, want: bool, o: &mut vec.Vec<u8>, e: &mut vec.Vec<u8>) -> i32 { return ir_cmd.full_pass(f, m, want, o, e, &mut again); }, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, if cli.is_build && !cli.emit then Option.Some(&mut half_hint) else Option.None, ir_err);
     if rc != fmt_cmd.EXIT_OK {
         *ir_err_code = rc;
         return;
@@ -1291,6 +1317,7 @@ fn lower_and_emit(
     if again.want_off { *off_out = Option.Some(mem.replace(&mut again.off, vec.Vec::<u8>.new())); }
     if again.want_late { *late_out = Option.Some(mem.replace(&mut again.late, vec.Vec::<u8>.new())); }
     if again.fns > 0 { stats.add_timed(dump_stats.S_AGAIN, again.ns, again.fns); }
+    if failing.at.len() > 0 { return; }
     if !cli.is_build && !cli.tests { return; }
     let is_wasm = bytes.is_wasm_target(target_row);
     let is_gpu = bytes.is_gpu_target(target_row);
@@ -1375,9 +1402,11 @@ fn lower_and_emit(
                 names: cli.names,
                 bare: bare,
                 want_map: cli.wants(D_MAP),
+                all_fns: cli.all_fns,
             };
+            if !lib { let _ = ir_build.drop_unused(&mut module, gpu_opts.all_fns); }
             let mark = ir_err.len();
-            let built = if lib then ir_build.emit_lib(&mut module, &ir_build.LibOpts.{ hosted: fl.link & files.LINK_HOSTED != 0, stack: fl.lib_stack, name: pkg_name, archive: text.ends_with(out_path.as_bytes(), mem.str_bytes(".a")) }, ir_err, &mut em) else ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em);
+            let built = if lib then ir_build.emit_lib(&mut module, &ir_build.LibOpts.{ all_fns: cli.all_fns, hosted: fl.link & files.LINK_HOSTED != 0, stack: fl.lib_stack, name: pkg_name, archive: text.ends_with(out_path.as_bytes(), mem.str_bytes(".a")) }, ir_err, &mut em) else ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em);
             match built {
                 Result.Ok(eb) => {
                     *has_elf = true;
@@ -2154,7 +2183,9 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             let can_lower = (cli.wants_ir_pipeline() || !(cli.effects || cli.report == REPORT_TRAPS)) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && no_lib.len() == 0;
             if can_lower {
                 no_lower_lines = cli.is_build;
-                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, ext, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, gpu_cfg, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut off_out, &mut late_out, &mut map_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
+                let mut failing = bound_errs.Rows.new();
+                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, ext, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, gpu_cfg, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut off_out, &mut late_out, &mut map_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out, &mut failing);
+                bound_errs.emit(&mut d, &failing);
             }
         }
         Option.None => {
@@ -2245,7 +2276,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                         let opts = bounds_report.Options.{ all: cli.report_all, unknown: cli.report_unknown, json: cli.json };
                         bounds_said = Option.Some(bounds_report.report(&mut sg, &ds, fl, &ft, &md, &nm, set, &toks, &cut, &tree, c, &st, &cp, bk, &mr, x86, target_row, base, opts));
                     } else {
-                        let opts = dup.Options.{ all: cli.report_all, min_size: cli.min_size };
+                        let opts = dup.Options.{ all: cli.report_all, min_size: cli.min_size, near: cli.report == REPORT_NEAR };
                         dup_said = Option.Some(dup.report(&mut sg, &ds, fl, &ft, &md, &nm, set, &toks, &cut, &tree, c, &st, &cp, bk, &mr, x86, target_row, base, opts));
                     }
                 }

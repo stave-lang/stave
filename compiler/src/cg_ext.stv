@@ -144,6 +144,7 @@ struct Scan {
     items: vec.Vec<u32>,
     wants: vec.Vec<u32>,
     texts: vec.Vec<u32>,
+    joins: vec.Vec<u32>,
     values: vec.Vec<Value>,
     taken: vec.Vec<bool>,
     arms: vec.Vec<u32>,
@@ -162,6 +163,7 @@ view struct Src {
     fns: &[u32],
     string_ty: u32,
     scope_spawn: u32,
+    scope_join: u32,
 }
 
 fn new_part(lo: usize, hi: usize, rows: usize) -> Part {
@@ -191,6 +193,7 @@ fn new_scan(ds: &decls.Decls) -> Scan {
         items: vec.Vec::<u32>.new(),
         wants: vec.Vec::<u32>.new(),
         texts: vec.Vec::<u32>.new(),
+        joins: vec.Vec::<u32>.new(),
         values: vec.Vec::<Value>.new(),
         taken: vec.Vec::<bool>.new(),
         arms: vec.Vec::<u32>.new(),
@@ -223,6 +226,7 @@ fn sort_nodes(x: &Src, s: &mut Scan, n: u32, lo: usize, top: usize) {
     s.items.clear();
     s.wants.clear();
     s.texts.clear();
+    s.joins.clear();
     let kids = &x.cl_nodes[x.cl_lo[n as usize] as usize..x.cl_lo[n as usize + 1] as usize];
     for k in 0..kids.len() {
         let _ = s.closure_at.insert(x.g.tok.as_slice()[kids[k] as usize] as u64, kids[k]);
@@ -243,6 +247,7 @@ fn sort_nodes(x: &Src, s: &mut Scan, n: u32, lo: usize, top: usize) {
             let tk = x.ix.tk(toks[i]);
             if k == node_kinds.KIND_PRIMARY && tk == terminals.T_FMT_LIT { text = true; }
             if k == node_kinds.KIND_PRIMARY && tk == terminals.T_L_BRACKET { s.arrays.push(r); }
+            if k == node_kinds.KIND_STMT && tk == terminals.T_KW_SCOPE { s.joins.push(toks[i]); }
             if tk == (if k == node_kinds.KIND_PRIMARY then terminals.T_KW_FN else terminals.T_KW_SPAWN) && s.closure_at.get(toks[i] as u64) != NONE { s.closures.push(r); }
         } else if k == node_kinds.KIND_IF_STMT || k == node_kinds.KIND_IF_EXPR {
             s.ifs.push(r);
@@ -406,7 +411,7 @@ fn push_plain_call(x: &Src, s: &mut Scan, out: &mut Part, o: u32, c: u32, tok: u
     push_call(out, o, cg_flow.call_target(x.g, o, c, &none, &mut s.hits), EK_CALL, NONE, true, tok);
 }
 
-fn read_implied(x: &Src, s: &mut Scan, n: u32, out: &mut Part) {
+fn read_implied(x: &Src, s: &mut Scan, n: u32, base: usize, top: usize, out: &mut Part) {
     let ix = x.ix;
     let none = [0u32; 0];
     if x.scope_spawn != NONE {
@@ -434,6 +439,15 @@ fn read_implied(x: &Src, s: &mut Scan, n: u32, out: &mut Part) {
             push_plain_call(x, s, out, o, x.kn.string_push_str, tok);
         }
     }
+    for i in 0..s.joins.len() {
+        let tok = s.joins.as_slice()[i];
+        let o = live_owner(s, n, tok);
+        if o != NONE { push_plain_call(x, s, out, o, x.scope_join, tok); }
+    }
+    let d = x.g.decl.as_slice()[n as usize];
+    let (at, skips) = cg_whole.input_marks(ix, d, base, top);
+    if at != NONE { push_plain_call(x, s, out, n, x.kn.test_input, at); }
+    if skips { push_plain_call(x, s, out, n, x.kn.test_skip, at); }
 }
 
 fn read_facts(x: &Src, s: &mut Scan, n: u32, d: usize, out: &mut Part) {
@@ -481,7 +495,7 @@ fn scan_part(x: &Src, s: &mut Scan, out: &mut Part) {
             read_ranges(x, s, n, base);
             read_values(x, s, n);
             read_coercions(x, s, n, base, out);
-            read_implied(x, s, n, out);
+            read_implied(x, s, n, base, top, out);
             read_facts(x, s, n, d as usize, out);
         }
         out.taken.push_row(s.taken.as_slice());
@@ -605,6 +619,7 @@ pub fn build_ext_jobs(g: &callgraph.Graph, ix: &inst.In, nty: &[u32], kn: &lw_kn
         fns: fns.as_slice(),
         string_ty: cg_whole.string_adt_ty(ix.sg, kn.string_new),
         scope_spawn: kn.find("runtime.thread.scope_spawn"),
+        scope_join: kn.find("runtime.thread.scope_join"),
     };
     let mut parts = cut_parts(&x, jobs);
     if parts.len() == 1 {

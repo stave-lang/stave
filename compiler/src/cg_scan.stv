@@ -42,13 +42,16 @@ pub struct Text {
     pub new: u32,
     pub push: u32,
     pub display: u32,
+    pub join: u32,
+    pub input: u32,
+    pub skip: u32,
     pub ty: u32,
 }
 impl Copy for Text {}
 
 impl Text {
     pub fn none() -> Text {
-        return Text.{ as_str: NONE, new: NONE, push: NONE, display: NONE, ty: NONE };
+        return Text.{ as_str: NONE, new: NONE, push: NONE, display: NONE, join: NONE, input: NONE, skip: NONE, ty: NONE };
     }
 }
 
@@ -203,6 +206,7 @@ pub struct Marks {
     pub strs: vec.Vec<u32>,
     pub unks: vec.Vec<u32>,
     pub fmts: vec.Vec<u32>,
+    pub joins: vec.Vec<u32>,
     pub ifs: vec.Vec<u32>,
     pub arrays: vec.Vec<u32>,
     pub binds: vec.Vec<u32>,
@@ -232,6 +236,7 @@ impl Marks {
             strs: vec.Vec::<u32>.new(),
             unks: vec.Vec::<u32>.new(),
             fmts: vec.Vec::<u32>.new(),
+            joins: vec.Vec::<u32>.new(),
             ifs: vec.Vec::<u32>.new(),
             arrays: vec.Vec::<u32>.new(),
             binds: vec.Vec::<u32>.new(),
@@ -245,6 +250,7 @@ impl Marks {
         self.strs.clear();
         self.unks.clear();
         self.fmts.clear();
+        self.joins.clear();
         self.ifs.clear();
         self.arrays.clear();
         self.binds.clear();
@@ -281,13 +287,15 @@ impl Marks {
                 self.ifs.push(r);
             } else if m == M_CAST {
                 self.casts.push(r);
-            } else if x.ix.tk(toks[i]) == terminals.T_KW_SPAWN {
-                self.lits.push(r);
+            } else {
+                let k = x.ix.tk(toks[i]);
+                if k == terminals.T_KW_SPAWN { self.lits.push(r); }
+                if k == terminals.T_KW_SCOPE { self.joins.push(toks[i]); }
             }
         }
     }
 
-    pub fn text(&self, tx: &Text, out: &mut vec.Vec<Step>) {
+    pub fn text(&self, tx: &Text, x: &cg_drops.In, d: u32, base: usize, top: usize, out: &mut vec.Vec<Step>) {
         out.clear();
         for i in 0..self.strs.len() {
             if tx.as_str != NONE { out.push(text_step(tx.as_str, self.strs.as_slice()[i])); }
@@ -296,6 +304,12 @@ impl Marks {
             if tx.new != NONE { out.push(text_step(tx.new, self.fmts.as_slice()[i])); }
             if tx.push != NONE { out.push(text_step(tx.push, self.fmts.as_slice()[i])); }
         }
+        for i in 0..self.joins.len() {
+            if tx.join != NONE { out.push(text_step(tx.join, self.joins.as_slice()[i])); }
+        }
+        let (at, skips) = cg_whole.input_marks(x.ix, d, base, top);
+        if at != NONE && tx.input != NONE { out.push(text_step(tx.input, at)); }
+        if skips && tx.skip != NONE { out.push(text_step(tx.skip, at)); }
     }
 }
 
@@ -421,7 +435,7 @@ fn scan(s: &Src, fit: u8, w: &mut Lane, st: &mut inst.St, d: u32, rows: &[u32], 
     }
     if w.calls.len() > 0 { open[0] = true; }
     let text = &mut w.text;
-    w.marks.text(&s.text, text);
+    w.marks.text(&s.text, x, d, base, top, text);
     for i in 0..text.len() {
         let mut p = text.as_slice()[i];
         if cg_whole.is_dead(&w.ranges, 0, p.site) { continue; }

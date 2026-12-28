@@ -86,12 +86,22 @@ pub struct Call {
 
 impl Copy for Call {}
 
+pub struct Proved {
+    pub f: u32,
+    pub site: u32,
+    pub form: u8,
+    pub kind: u8,
+}
+
+impl Copy for Proved {}
+
 pub struct Rows {
     pub base: vec.Vec<bounds_kept.Row>,
     pub kind: vec.Vec<u8>,
     pub how: vec.Vec<u8>,
     pub ty: vec.Vec<u32>,
     pub calls: vec.Vec<Call>,
+    pub proved: vec.Vec<Proved>,
     pub stray: u32,
     pub silent: u32,
 }
@@ -269,7 +279,7 @@ impl Joiner {
     }
 }
 
-fn join(m: &model.Module, ls: &Labels, gone: &[bool], j: &mut Joiner, f: usize, clo: usize, r: usize, told: u8, how: u8, ids: known.PanicIds, out: &mut Rows) {
+fn join(m: &model.Module, ls: &Labels, gone: &[bool], j: &mut Joiner, f: usize, clo: usize, r: usize, told: u8, how: u8, fits: bool, ids: known.PanicIds, out: &mut Rows) {
     j.skip(ls, gone);
     let op = m.ins_op[r];
     if !j.lost && (j.next == j.end || ls.rows[j.next].op != op) { j.lost = true; }
@@ -278,21 +288,22 @@ fn join(m: &model.Module, ls: &Labels, gone: &[bool], j: &mut Joiner, f: usize, 
         let set = trap_arith.kinds(m, clo, r, told);
         for k in 0..KINDS {
             if set & trap_arith.bit(k as% u8) == 0 { continue; }
-            out.push(blank(f as% u32, site_of(m, clo, r, form), form, WHY_UNCLASSED), k as% u8, how, m.ins_ty[r]);
+            let row = blank(f as% u32, site_of(m, clo, r, form), form, WHY_UNCLASSED);
+            if fits { out.fitted(&row, k as% u8); } else { out.push(row, k as% u8, how, m.ins_ty[r]); }
         }
         return;
     }
     let q = ls.rows[j.next].q;
     while j.next < j.end && ls.rows[j.next].q == q {
         let l = &ls.rows[j.next];
-        out.push(l.row, l.kind, how, m.ins_ty[r]);
+        if fits { out.fitted(&l.row, l.kind); } else { out.push(l.row, l.kind, how, m.ins_ty[r]); }
         j.next = j.next + 1;
     }
 }
 
 impl Rows {
     pub fn new() -> Rows {
-        return Rows.{ base: vec.Vec::<bounds_kept.Row>.new(), kind: vec.Vec::<u8>.new(), how: vec.Vec::<u8>.new(), ty: vec.Vec::<u32>.new(), calls: vec.Vec::<Call>.new(), stray: 0, silent: 0 };
+        return Rows.{ base: vec.Vec::<bounds_kept.Row>.new(), kind: vec.Vec::<u8>.new(), how: vec.Vec::<u8>.new(), ty: vec.Vec::<u32>.new(), calls: vec.Vec::<Call>.new(), proved: vec.Vec::<Proved>.new(), stray: 0, silent: 0 };
     }
 
     fn push(&mut self, row: bounds_kept.Row, kind: u8, how: u8, ty: u32) {
@@ -300,6 +311,10 @@ impl Rows {
         self.kind.push(kind);
         self.how.push(how);
         self.ty.push(ty);
+    }
+
+    fn fitted(&mut self, row: &bounds_kept.Row, kind: u8) {
+        self.proved.push(Proved.{ f: row.f, site: row.site, form: row.form, kind: kind });
     }
 
     fn read_call(&mut self, m: &model.Module, f: usize, clo: usize, r: usize, roles: &[u8], clone_of: &[u32]) {
@@ -358,6 +373,10 @@ fn body_size(m: &model.Module, f: usize) -> usize {
 }
 
 pub fn after(m: &model.Module, ls: &Labels, rem: &Removed) -> Rows {
+    return after_fits(m, ls, rem, &ragged.Ragged::<u32>.new());
+}
+
+pub fn after_fits(m: &model.Module, ls: &Labels, rem: &Removed, fits: &ragged.Ragged<u32>) -> Rows {
     let ids = known.panic_ids(&known.Table.new());
     let mut roles = vec.Vec::<u8>.with_capacity(m.fns());
     for g in 0..m.fns() { roles.push(role_of(m.fn_path.row(g))); }
@@ -371,6 +390,7 @@ pub fn after(m: &model.Module, ls: &Labels, rem: &Removed) -> Rows {
         let blo = m.fn_blk_lo[f] as usize;
         let size = body_size(m, f);
         let quiet = marks(size, rem.quiet.row(f));
+        let fit = if f < fits.rows() then marks(size, fits.row(f)) else col.filled(size, false);
         let (first, end) = (ls.lo[f] as usize, ls.lo[f + 1] as usize);
         let asked = if first < end then ls.rows[end - 1].q as usize + 1 else 0;
         let gone = if proved_of[f] == NONE then col.filled(asked, false) else marks(asked, rem.proved[proved_of[f] as usize].w.rm_inst.as_slice());
@@ -383,8 +403,8 @@ pub fn after(m: &model.Module, ls: &Labels, rem: &Removed) -> Rows {
                 if yes {
                     let how = if quiet[q as usize] then HOW_ENTRY else HOW_OWN;
                     let was = out.base.len();
-                    join(m, ls, gone.as_slice(), &mut j, f, clo, r, told, how, ids, &mut out);
-                    if out.base.len() == was { out.silent = out.silent + 1; }
+                    join(m, ls, gone.as_slice(), &mut j, f, clo, r, told, how, fit[q as usize], ids, &mut out);
+                    if out.base.len() == was && !fit[q as usize] { out.silent = out.silent + 1; }
                 } else if m.ins_op[r] == ops.IR_T_KW_CALL || m.ins_op[r] == ops.IR_T_CALL_DOT_IND {
                     out.read_call(m, f, clo, r, roles.as_slice(), rem.clone_of);
                 }

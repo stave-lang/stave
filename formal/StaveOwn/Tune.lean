@@ -3,7 +3,7 @@ import StaveOwn.Walk
 
 namespace StaveOwn.Tune
 
-open StaveCore (IntTy nth?)
+open StaveCore (IntTy BinOp nth?)
 open Oracle (Rng)
 
 def free : Int := 2 ^ 70
@@ -80,5 +80,47 @@ def guarded : Expr → StateM Unit Expr
   | e => pure e
 
 def keepProofs (P : Prog) : Prog := ((Walk.prog { expr := guarded } P).run ()).1
+
+def constE : Expr → Option StaveCore.Val
+  | .int t z => some (.int t (StaveCore.ofZ t z))
+  | .un op e => (constE e).bind fun v => scalar (StaveCore.evalUn op v)
+  | .bin op a b => (constE a).bind fun u => (constE b).bind fun v => scalar (StaveCore.evalBin op u v)
+  | .cast k e t => (constE e).bind fun v => scalar (StaveCore.evalCast k t v)
+  | _ => none
+where
+  scalar : StaveCore.Res StaveCore.Val → Option StaveCore.Val
+    | .ok (.int t v) => some (.int t v)
+    | _ => none
+
+def traps : StaveCore.Res StaveCore.Val → Bool
+  | .trap _ => true
+  | _ => false
+
+def byRight : BinOp → Bool
+  | .div | .rem | .shl | .shr => true
+  | _ => false
+
+def alwaysTraps (op : BinOp) (a b : Expr) : Bool :=
+  match constE b, constE a with
+  | some v, some u => traps (StaveCore.evalBin op u v)
+  | some (.int t v), none => byRight op && traps (StaveCore.evalBin op (.int t 0) (.int t v))
+  | _, _ => false
+
+def veil (e : Expr) : Expr :=
+  match constE e with
+  | some (.int t v) => .opaque t (StaveCore.toZ t v)
+  | _ => e
+
+def hidden : Expr → StateM Unit Expr
+  | .bin op a b => pure (.bin op a (if alwaysTraps op a b then veil b else b))
+  | .un op e => pure (.un op (if ((constE e).map (StaveCore.evalUn op)).any traps then veil e else e))
+  | .cast k e t => pure (.cast k (if ((constE e).map (StaveCore.evalCast k t)).any traps then veil e else e) t)
+  | e => pure e
+
+def hiddenS (_ : Ty) : Stmt → StateM Unit Stmt
+  | .opAssign op p e => pure (.opAssign op p (if alwaysTraps op (.copy p) e then veil e else e))
+  | st => pure st
+
+def hideTraps (P : Prog) : Prog := ((Walk.prog { expr := hidden, stmt := hiddenS } P).run ()).1
 
 end StaveOwn.Tune

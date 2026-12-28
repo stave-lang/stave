@@ -174,6 +174,22 @@ test fn roots_skip_error_bodies() {
     }
 }
 
+test fn roots_release_and_all_fns() {
+    let mut e = single_env("fn spare() -> u32 { return 1; }\nfn gen<T>(x: T) -> T { return x; }\nfn main() {}\n");
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        e.lo.s_mono.release = true;
+        e.lo.roots(&x);
+        debug.assert(e.lo.jobs.len() == 1, "release: main only");
+        e.lo.reset_pass(e.o.ds.decls());
+        e.lo.s_mono.all_fns = true;
+        e.lo.reset_pass(e.o.ds.decls());
+        debug.assert(e.lo.s_mono.release && e.lo.s_mono.all_fns, "a second pass keeps both modes");
+        e.lo.roots(&x);
+        debug.assert(e.lo.jobs.len() == 2, "release with all fns: spare and main, no generic");
+    }
+}
+
 test fn statics_and_const_cell_threshold() {
     let src = "static S0: u32 = 1;\nconst SMALL: [u8; 64] = [0u8; 64];\nconst BIG: [u8; 65] = [0u8; 65];\nconst PAIRS: [(u32, u32); 40] = [(0u32, 0u32); 40];\nconst NEST_OK: [[u8; 8]; 8] = [[0u8; 8]; 8];\nconst NEST_BIG: [[u8; 9]; 9] = [[0u8; 9]; 9];\nconst EMPTY: [u64; 0] = [];\nconst EMPTY_NEST: [[u8; 0]; 100] = [[]; 100];\nconst ONE: [u8; 1] = [0u8; 1];\nconst T64: (u64, [u8; 63]) = (0u64, [0u8; 63]);\nconst T65: (u64, [u8; 64]) = (0u64, [0u8; 64]);\nstatic S1: &str = \"hi\";\nfn main() {}\n";
     let mut e = single_env(src);

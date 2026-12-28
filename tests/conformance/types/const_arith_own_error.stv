@@ -1,0 +1,26 @@
+//~ CHECK-ONLY
+const A: u8 = 255 + 1;   //~ ERROR E0203
+const B: u32 = 1 / 0;    //~ ERROR E0203
+const C: i8 = -(-128i8); //~ ERROR E0203
+const D: u8 = if true then 7 else 255 + 1;
+static E: u32 = 1 % 0; //~ ERROR E0203
+static S: usize = 0;
+static mut M: usize = 0; //~ ERROR E0809
+
+fn one_error_each(x: u32, v: u32x4) -> u32 {
+    let a = [0u8; 1usize - 2];         //~ ERROR E0203
+    let b = 256u8 + 1;                 //~ ERROR E0203
+    let c = 1u32 << 32;                //~ ERROR E0205
+    let d = (1u32 << 32) + 4294967295; //~ ERROR E0205
+    let e = v.div_const(1u32 / 0);     //~ ERROR E0203
+    let f = A + 1;
+    return 4294967295u32 + 1u8; //~ ERROR E0201
+}
+
+fn changed(x: usize) -> usize {
+    return unsafe("no other thread") (x / M);
+}
+
+fn main() -> i32 {
+    return 0;
+}

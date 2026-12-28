@@ -53,10 +53,6 @@ fn vec_zero(n: usize) -> vec.Vec<u8> {
     return v;
 }
 
-fn put_sym_raw(syms: &mut vec.Vec<u8>, name: u32, info: u8, shndx: u64, value: u64, size: u64) {
-    elf.put_sym(syms, name, info, shndx, value, size);
-}
-
 fn put_rela_raw(rela: &mut vec.Vec<u8>, off: u64, sym: u64, rtype: u64, addend: i64) {
     stub.push64(rela, off);
     stub.push64(rela, (sym << 32) | rtype);
@@ -301,7 +297,7 @@ fn synth_elf_rel(text: &[u8], text_align: u64, syms_spec: &[(&str, u8, u8, u64, 
     for i in 0..syms_spec.len() {
         let (nm, bind, stt, shndx, val, sz) = syms_spec[i];
         let off = if nm.len() == 0 then 0u32 else elf.sym_name(&mut strtab, mem.str_bytes(nm));
-        put_sym_raw(&mut symtab, off, (bind << 4) | stt, shndx, val, sz);
+        elf.put_sym(&mut symtab, off, (bind << 4) | stt, shndx, val, sz);
         if bind == 0 { nlocal = nlocal + 1; }
     }
     let sym_off = elf.align_up(out.len() as u64, 8);
@@ -439,7 +435,7 @@ fn synth_elf_section(sec_name: &str, sh_type: u64, sh_flags: u64, sec_bytes: &[u
     for i in 0..syms_spec.len() {
         let (nm, bind, stt, shndx, val, sz) = syms_spec[i];
         let off = if nm.len() == 0 then 0u32 else elf.sym_name(&mut strtab, mem.str_bytes(nm));
-        put_sym_raw(&mut symtab, off, (bind << 4) | stt, shndx, val, sz);
+        elf.put_sym(&mut symtab, off, (bind << 4) | stt, shndx, val, sz);
         if bind == 0 { nlocal = nlocal + 1; }
     }
     let sym_off = elf.align_up(out.len() as u64, 8);

@@ -570,6 +570,49 @@ theorem cmpStated_sound (H : Here M w cx σ0 blk inst i σ) {x y : Opnd} {isLt :
     · exact hst2 t e
     · exact e
 
+theorem apartStated_sound (H : Here M w cx σ0 blk inst i σ) {x y : Opnd} {vx vy : Val} {st : List Triple}
+    (hx : evalO cx.fn σ x = some vx) (hy : evalO cx.fn σ y = some vy)
+    (hne : ∀ a b, vx = .int a → vy = .int b → a ≠ b) (hst : ∀ t ∈ st, TripleHolds σ t) :
+    ∀ t ∈ cx.apartStated x y st, TripleHolds σ t := by
+  unfold Cx.apartStated
+  cases x with
+  | val v =>
+    simp only
+    cases hk : cx.kst y with
+    | none => exact hst
+    | some c =>
+      simp only
+      by_cases hc : (c.hi == 0 && c.lo == 0 && (cx.topOf v).isSome) = true
+      · rw [iteT hc]
+        simp only [Bool.and_eq_true, beq_iff_eq] at hc
+        obtain ⟨⟨h1, h2⟩, h3⟩ := hc
+        intro t ht
+        rcases push_mem ht with e | e
+        · exact hst t e
+        · rw [e]
+          have hz : c.toInt = 0 := by
+            have : c = zero := by cases c; simp only at h1 h2; rw [h1, h2]; rfl
+            rw [this, zero_toInt]
+          have hty : (cx.intTyOf v).1 = true ∧ (cx.intTyOf v).2.1 = false := by
+            unfold Cx.topOf at h3
+            simp only at h3
+            split at h3
+            · cases h3
+            · rename_i hn; simpa using hn
+          obtain ⟨a, rfl, ea, la, _⟩ := denotes_val H.inv.typed hty.1 vx hx
+          obtain ⟨b, rfl, eb, _, _⟩ := denotes_const hk vy hy
+          have l0 := (intTyOf_bounds hty.1).2.2 hty.2
+          have hn := hne a b rfl rfl
+          rw [zero_toInt] at ea
+          rw [nodeInt_NZERO, hz] at eb
+          rw [l0] at la
+          unfold TripleHolds
+          dsimp only at ea ⊢
+          rw [nodeInt_NZERO, neg1_toInt]
+          omega
+      · rw [iteF hc]; exact hst
+  | _ => exact hst
+
 theorem cond_sound (H : Here M w cx σ0 blk inst i σ) {c : Opnd} {holds : Bool} {st st' : List Triple}
     (h : cx.cond c holds st = .ok st') (hav : ∀ v, c = .val v → AvailV cx.prog v blk i)
     (hβ : condVal cx.fn σ c = some holds) (hst : ∀ t ∈ st, TripleHolds σ t) : ∀ t ∈ st', TripleHolds σ t := by
@@ -600,7 +643,7 @@ theorem cond_sound (H : Here M w cx σ0 blk inst i σ) {c : Opnd} {holds : Bool}
     by_cases e : x = y
     · subst y
       have h0 : (if (5 == 5 && x == x) = true then cx.cmpStated x x true st
-          else (Except.ok st : E (List Triple))) = .ok st' := h
+          else (Except.ok (cx.apartStated x x (cx.apartStated x x st)) : E (List Triple))) = .ok st' := h
       have hc : (5 == 5 && x == x) = true := by simp
       rw [if_pos hc] at h0
       have hv : vx = vy := Option.some.inj (hx.symm.trans hy)
@@ -610,10 +653,13 @@ theorem cond_sound (H : Here M w cx σ0 blk inst i σ) {c : Opnd} {holds : Bool}
         cases ea
         simp [RelB] at hrel⟩ hst
     · have h0 : (if (5 == 5 && x == y) = true then cx.cmpStated x y true st
-          else (Except.ok st : E (List Triple))) = .ok st' := h
+          else (Except.ok (cx.apartStated y x (cx.apartStated x y st)) : E (List Triple))) = .ok st' := h
       have hc : ¬ ((5 == 5 && x == y) = true) := by simp [e]
       rw [if_neg hc] at h0
-      cases h0; exact hst
+      cases h0
+      have hne : ∀ a b, vx = .int a → vy = .int b → a ≠ b := fun a b ea eb => by
+        have := hr' a b ea eb; simpa [RelB] using this
+      exact apartStated_sound H hy hx (fun a b ea eb e' => hne b a eb ea e'.symm) (apartStated_sound H hx hy hne hst)
 
 end
 

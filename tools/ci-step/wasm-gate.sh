@@ -726,9 +726,13 @@ fn rd_u32(p: &u32) -> u32 {
     return *p;
 }
 
+fn first_of(a: &[u32; 4], n: u32) -> &[u32] from a {
+    return &a[0..((n & 3u32) as usize)];
+}
+
 pub extern "C" fn bounds_slice_hi_const(n: u32) -> u32 {
     let a: [u32; 4] = [11, 22, 33, 44];
-    let s: &[u32] = &a[0..((n & 3u32) as usize)];
+    let s: &[u32] = first_of(&a, n);
     return s[0x1_0000_0000usize];
 }
 

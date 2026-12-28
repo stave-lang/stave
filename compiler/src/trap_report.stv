@@ -4,6 +4,7 @@ import diag_effects;
 import diag_out;
 import effects;
 import effects_ir;
+import generated.terminals;
 import loops_cmd;
 import recursion;
 import text;
@@ -310,7 +311,9 @@ fn push_own(b: &mut vec.Vec<u8>, p: &Page, texts: &mut bounds_report.Texts, x: &
 }
 
 fn may_differ(p: &Page, x: &trap_kinds.Out) -> bool {
-    return x.back || x.form == trap_kinds.FORM_VALUE || x.form == trap_kinds.FORM_DROP || x.form == trap_kinds.FORM_SPAWN || x.form == trap_kinds.FORM_DISPATCH || trap_words.near(p.look, x.tok).clause;
+    let k = x.tok as usize;
+    let ends_scope = k < p.s.t.kind.len() && p.s.t.kind[k] == terminals.T_KW_SCOPE;
+    return ends_scope || x.back || x.form == trap_kinds.FORM_VALUE || x.form == trap_kinds.FORM_DROP || x.form == trap_kinds.FORM_SPAWN || x.form == trap_kinds.FORM_DISPATCH || trap_words.near(p.look, x.tok).clause;
 }
 
 fn push_out(b: &mut vec.Vec<u8>, p: &Page, x: &trap_kinds.Out) {
@@ -462,6 +465,46 @@ fn push_fns(b: &mut vec.Vec<u8>, p: &Page, mask: u32) {
     }
 }
 
+fn push_proved(b: &mut vec.Vec<u8>, p: &Page) {
+    let s = p.s;
+    let xs = s.kept.rows.proved.as_slice();
+    let mut at = vec.Vec::<Spot>.new();
+    let mut of = vec.Vec::<u32>.new();
+    for k in 0..xs.len() {
+        let site = xs[k].site;
+        if site == NONE || s.kept.site_fid[site as usize] == NONE || (p.opts.kind != EVERY_KIND && p.opts.kind != xs[k].kind) { continue; }
+        let f = s.kept.site_fid[site as usize];
+        let pkg = s.fl.file_pkg[f as usize];
+        if !trap_kinds.looked(s, pkg) { continue; }
+        at.push(Spot.{ file: f, line: s.kept.m.site_line[site as usize], col_n: s.kept.m.site_col[site as usize], pkg: pkg });
+        of.push(k as% u32);
+    }
+    let rank = s.ft.rank.as_slice();
+    let order = text.sorted(at.len(), fn(x: u32, y: u32) -> bool {
+        let (a, c) = (at[x as usize], at[y as usize]);
+        if a.file != c.file { return rank[a.file as usize] < rank[c.file as usize]; }
+        if a.line != c.line { return a.line < c.line; }
+        if a.col_n != c.col_n { return a.col_n < c.col_n; }
+        let (g, h) = (xs[of[x as usize] as usize], xs[of[y as usize] as usize]);
+        return if g.kind != h.kind then g.kind < h.kind else x < y;
+    });
+    let mut last = NONE;
+    for k in order.as_slice() {
+        let (a, x) = (at[*k as usize], xs[of[*k as usize] as usize]);
+        if last != NONE {
+            let (c, y) = (at[last as usize], xs[of[last as usize] as usize]);
+            if a.file == c.file && a.line == c.line && a.col_n == c.col_n && x.kind == y.kind { continue; }
+        }
+        last = *k;
+        start_json(b);
+        bytes.push_str(b, ",\"proved_row\":true");
+        push_head(b, p, a, s.kept.m.site_fn.row(x.site as usize));
+        bounds_report.push_words(b, "form", mem.str_bytes(trap_kinds.form_name(x.form as usize)));
+        bounds_report.push_words(b, "kind", mem.str_bytes(trap_kinds.kind_name(x.kind as usize)));
+        bytes.push_str(b, "\}\n");
+    }
+}
+
 fn push_rows(b: &mut vec.Vec<u8>, p: &Page) -> u64 {
     let mut texts = bounds_report.Texts.new(p.s.fl.abs_path.len());
     let wants = fn(k: u8) -> bool { return p.opts.kind == EVERY_KIND || p.opts.kind == k; };
@@ -482,6 +525,7 @@ fn push_rows(b: &mut vec.Vec<u8>, p: &Page) -> u64 {
         n = n + 1;
     }
     push_fns(b, p, mask);
+    if p.opts.json { push_proved(b, p); }
     return n;
 }
 

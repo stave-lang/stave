@@ -1,0 +1,82 @@
+//~ ARGS --release
+//~ STDOUT agg_slot_field_offsets_release.stdout
+//~ EXIT 0
+import std.io;
+
+struct Near {
+    pub a: u64,
+    pub b: u32,
+    pub c: u8,
+    pub d: i16,
+    pub e: f64,
+}
+
+struct Far {
+    pub head: u32,
+    pub near: Near,
+    pub fill: [u64; 5000],
+    pub rest: u64,
+    pub last: Near,
+}
+
+fn step(p: &mut Near, k: u64) {
+    p.a = p.a +% (k *% 3);
+    p.b = p.b +% 7;
+    p.c = p.c +% 1;
+    p.d = p.d -% 5;
+    p.e = p.e * 2.0 + 0.5;
+}
+
+fn turn(p: &mut Near, k: u64) {
+    p.a = p.a ^ (k *% 0x9e37_79b9);
+    p.b = p.b *% 3;
+    p.c = p.c -% 3;
+    p.d = p.d *% 7;
+    p.e = p.e - 0.25;
+}
+
+fn show(tag: &str, p: &Near) {
+    io.print(f"{tag} {p.a} {p.b} {p.c} {p.d} {p.e}\n");
+}
+
+fn work(n: u64) {
+    let mut one = Near.{ a: 1, b: 2, c: 250, d: -3, e: 0.5 };
+    let mut far = Far.{
+        head: 9,
+        near: Near.{ a: 3, b: 4, c: 5, d: 6, e: 1.5 },
+        fill: [7; 5000],
+        rest: 11,
+        last: Near.{ a: 12, b: 13, c: 14, d: 15, e: 2.5 },
+    };
+    let mut two = Near.{ a: 21, b: 22, c: 23, d: 24, e: 3.5 };
+    let mut sum: u64 = 0;
+    for i in 0..n {
+        let f: fn(&mut Near, u64) = if (sum ^ i) % 2 == 0 then step else turn;
+        f(&mut one, i);
+        f(&mut far.near, i + 1);
+        f(&mut far.last, i + 2);
+        f(&mut two, i + 3);
+        one.a = one.a +% (two.b as u64);
+        far.rest = far.rest ^ one.a;
+        far.last.b = far.last.b +% far.head;
+        far.head = far.head +% far.near.b;
+        far.fill[(i % 5000) as usize] = far.rest;
+        two.d = one.d;
+        two.e = far.last.e;
+        sum = (sum *% 31) +% one.a +% far.rest +% (far.last.b as u64) +% (two.c as u64);
+    }
+    show("one", &one);
+    show("near", &far.near);
+    show("last", &far.last);
+    show("two", &two);
+    let mut fill: u64 = 0;
+    for i in 0..5000usize {
+        fill = fill +% far.fill[i];
+    }
+    io.print(f"{far.head} {far.rest} {fill} {sum}\n");
+}
+
+fn main() {
+    work(3);
+    work(9);
+}

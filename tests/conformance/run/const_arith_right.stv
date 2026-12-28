@@ -1,0 +1,107 @@
+//~ EXIT 0
+//~ STDOUT const_arith_right.stdout
+import std.io;
+
+const TOP: u8 = 255;
+const LOW: i32 = -2147483648;
+const N: usize = 0;
+const WIDE: bool = false;
+static Z: u32 = 0;
+
+fn fits() -> u32 {
+    let a = 254u8 + 1;
+    let b = 255u8 - 255;
+    let c = -128i8 + 127;
+    let d = -(-127i8);
+    let e = LOW / 1 + 1;
+    let f = LOW % 2;
+    let g = 65535u32 * 65537;
+    let h = 0i32 / -1 + (b'z' - b'a' - 25) as i32;
+    return a as u32 + b as u32 + (c + 1) as% u32 + d as% u32 + (e == -2147483647) as u32 + f as% u32 + g % 7 + h as% u32;
+}
+
+fn named_forms() -> u32 {
+    let a = 255u8 +% 1;
+    let b = 0u8 -| 1;
+    let c = TOP *| 2;
+    let d = TOP *% 2;
+    let e = LOW -% 1;
+    let f = match TOP.checked_add(1) { Option.Some(_) => 1u32, Option.None => 2 };
+    let g = 1u32 <<% 33;
+    return a as u32 + b as u32 + c as u32 + d as u32 + (e == 2147483647) as u32 + f + g;
+}
+
+fn floats() -> bool {
+    return 1.0f64 / 0.0 > 1.0;
+}
+
+fn guarded(x: usize) -> usize {
+    let mut r = x;
+    if N > 0 { r = r / N; }
+    if N != 0 && x % N == 1 { r = 0; }
+    if N == 0 || x / N > 2 { r = r + 1; }
+    if WIDE { r = N - 1; } else { r = r + 2; }
+    if !(N == 0) { r = x / N; } else if WIDE || N >= 1 { r = x % N; }
+    r = r + (if N == 0 then 3 else x / N);
+    for i in 0..N { r = r + i % N; }
+    for i in 1..=N { r = r + (i / N); }
+    while WIDE { r = r / N; }
+    let mut i: usize = 0;
+    while i < N {
+        r = r + x / N;
+        i = i + 1;
+    }
+    match N {
+        0 => { r = r + 4; }
+        _ => { r = x / N; }
+    }
+    return r;
+}
+
+fn left_early(x: usize) -> usize {
+    if N == 0 { return x + 5; }
+    return x / N;
+}
+
+fn left_in_a_block(xs: &[usize]) -> usize {
+    let mut r: usize = 0;
+    for x in xs {
+        if N == 0 {
+            r = r + *x;
+            continue;
+        }
+        r = r + *x % N;
+    }
+    return r;
+}
+
+fn by_param<const M: usize>(x: usize) -> usize {
+    if M > 0 { return x / M; }
+    return x + (M + 1);
+}
+
+fn bound(x: u32, past: bool) -> u32 {
+    if past {
+        let z = Z;
+        let t = TOP;
+        let u = t + 1;
+        return x / z + u as u32;
+    }
+    let mut d: u32 = 4;
+    d /= 2;
+    d %= 3;
+    return x / d;
+}
+
+fn main() -> i32 {
+    let a = fits();
+    let b = named_forms();
+    let c = floats();
+    let d = guarded(20);
+    let e = left_early(1);
+    let f = left_in_a_block(&[3usize, 4]);
+    let g = by_param::<0>(9) + by_param::<4>(9);
+    let h = bound(9, false);
+    io.print(f"{a} {b} {c} {d} {e} {f} {g} {h}\n");
+    return 0;
+}
