@@ -106,6 +106,9 @@ S
     fi
   done
   "$stave" check hello --target wasm32
+  (PATH="$top/bin:$PATH" stave check hello) || die "stave found through PATH does not find its std folder"
+  ln -s "$stave" "$work/stave-link"
+  "$work/stave-link" check hello || die "stave started through a link does not find its std folder"
   made="a program and a C library"
   if [ "$target" != x86_64-linux ]; then
     made="a program and itself"

@@ -99,23 +99,45 @@ pub fn library_dir() -> Result<string.String, string.String> {
         }
         Option.None => {}
     }
+    match io.read_link("/proc/self/exe") {
+        Result.Ok(real) => {
+            match real {
+                Option.Some(exe) => {
+                    match library_near(exe.as_str()) {
+                        Option.Some(d) => { return Result.Ok(d); }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Result.Err(_) => {}
+    }
     let exe = arg_or_empty(0);
-    let exe_dir = paths.parent(exe.as_str());
+    match library_near(exe.as_str()) {
+        Option.Some(d) => { return Result.Ok(d); }
+        Option.None => {}
+    }
+    return Result.Err(string.String.from_str("cannot find the shipped std and runtime (set STAVE_STD_DIR=DIR with DIR/std and DIR/runtime)"));
+}
+
+fn library_near(exe: &str) -> Option<string.String> {
+    let exe_dir = paths.parent(exe);
     if exe_dir.len() > 0 {
         let prefix = paths.parent(exe_dir.as_str());
         let lib = paths.join(prefix.as_str(), "lib");
         let d = paths.join(lib.as_str(), "stave");
-        if is_library_dir(d.as_str()) { return Result.Ok(d); }
+        if is_library_dir(d.as_str()) { return Option.Some(d); }
     }
     let mut a = exe_dir;
     loop {
         let cargo = paths.join(a.as_str(), "Cargo.toml");
-        if files.is_file(cargo.as_str()) && is_library_dir(a.as_str()) { return Result.Ok(a); }
+        if files.is_file(cargo.as_str()) && is_library_dir(a.as_str()) { return Option.Some(a); }
         let ab = a.as_bytes();
         if ab.len() == 0 || (ab.len() == 1 && ab[0] == 47) { break; }
         a = paths.parent(a.as_str());
     }
-    return Result.Err(string.String.from_str("cannot find the shipped std and runtime (set STAVE_STD_DIR=DIR with DIR/std and DIR/runtime)"));
+    return Option.None;
 }
 
 // stage0's root rule: a `.stv` file, or a directory with a `stave.toml`.

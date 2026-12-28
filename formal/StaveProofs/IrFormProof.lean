@@ -1,6 +1,6 @@
 import IrCode.Words
-import Extracted.StaveStdIr
-import Specs.IrFormSpec
+import StaveExtracted.StaveStdIr
+import StaveSpecs.IrFormSpec
 
 set_option autoImplicit false
 
