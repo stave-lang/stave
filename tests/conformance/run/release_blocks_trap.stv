@@ -1,0 +1,20 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT release_blocks_trap.stdout
+//~ STDERR-CONTAINS "panic: Bounds at release_blocks_trap.stv:8:23 in main.set"
+import std.io;
+
+fn set(xs: &mut [u32], v: u32, n: usize) {
+    for i in 0..n { xs[i] = v; }
+}
+
+fn main() -> i32 {
+    let f: fn(&mut [u32], u32, usize) = set;
+    let mut a: [u32; 40] = [0; 40];
+    for n in 36..42usize {
+        f(&mut a[0..40], n as% u32, n);
+        let (p, q, r, s) = (a[0], a[34], a[38], a[39]);
+        io.print(f"{n}: {p} {q} {r} {s}\n");
+    }
+    return 0;
+}

@@ -133,6 +133,20 @@ fn rich_module() -> read.Loaded {
         "  %2 = vec.add.wrap t13 %0 %1",
         "  ret %2",
         "}",
+        "fn @13 main.sum_low(t9) -> t1 {",
+        "b0(%0: t9):",
+        "  br b1(0, 0)",
+        "b1(%1: t9, %2: t9):",
+        "  %3 = lt t8 %1 %0",
+        "  cbr %3 b2() b3()",
+        "b2():",
+        "  %4 = add.wrap t9 %2 %1",
+        "  %5 = add.wrap t9 %1 1",
+        "  br b1(%5, %4)",
+        "b3():",
+        "  %6 = cast t1 %2",
+        "  ret %6",
+        "}",
     ];
     let mut o = vec.Vec::<u8>.new();
     for i in 0..lines.len() {
@@ -348,6 +362,28 @@ fn run_mode(release: bool) {
     debug.assert(rows[of(10)].split && rows[of(10)].blocks.len() == 0 && rows[of(10)].locs.len() == 0, "the IR of a split fn is not the one shown");
     let narrow = &rows[of(12)];
     debug.assert(!narrow.split && (if release then in_xmm(narrow, 2) else in_slot(narrow, 0, 16)), "a vector is in an xmm register or has a home of 16 bytes");
+}
+
+fn reg_size(r: &map.Rec, v: u32) -> u32 {
+    let mut size: u32 = 99;
+    for l in &r.locs {
+        if l.val == v && l.place.kind == map.P_GPR { size = l.place.size; }
+    }
+    return size;
+}
+
+test fn a_map_tells_a_register_whose_upper_half_is_open() {
+    let ld = rich_module();
+    let r = build(&ld, true, true, 1000);
+    let d = build(&ld, false, true, 1000);
+    for x in &r.e.maps {
+        if x.func != 13 { continue; }
+        debug.assert(reg_size(x, 0) == 0, "a parameter of the fn is whole");
+        debug.assert(reg_size(x, 1) == 4 && reg_size(x, 2) == 4, "the counter and the sum of the loop are 32 bits");
+    }
+    for x in &d.e.maps {
+        for l in &x.locs { debug.assert(l.place.kind != map.P_GPR || l.place.size == 0, "every register of a debug build is whole"); }
+    }
 }
 
 test fn a_debug_map_names_every_place_and_changes_no_byte() {

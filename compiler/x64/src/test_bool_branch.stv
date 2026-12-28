@@ -92,9 +92,9 @@ test fn a_loaded_bool_keeps_its_register() {
     stays(&arg, "a value that a branch passes on");
 }
 
-test fn other_loads_and_builds_are_left_alone() {
+test fn a_byte_is_tested_like_a_bool_and_debug_builds_are_not() {
     let byte = code("fn @1 b.f(t8, t2) -> t2 {", &["b0(%0: t8, %1: t2):", "  %2 = load t7 %0", "  %3 = eq t0 %2 0", "  cbr %3 b1() b2()", "b1():", "  ret %1", "b2():", "  ret 7"], true);
-    debug.assert(byte_tests(byte.as_slice()) == 0, "a byte is no bool");
+    folds(&byte, "a byte compared with 0");
     let slow = code("fn @1 b.f(t1, t2) -> t2 {", &["b0(%0: t1, %1: t2):", "  %2 = load t0 %0", "  cbr %2 b1() b2()", "b1():", "  ret %1", "b2():", "  ret 7"], false);
     debug.assert(byte_tests(slow.as_slice()) == 0 && setne(slow.as_slice()) == 1, "a debug build");
 }

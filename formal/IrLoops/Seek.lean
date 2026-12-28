@@ -1,4 +1,5 @@
 import IrLoops.Path
+import IrLoops.Twin
 set_option autoImplicit false
 
 namespace Ir.Loops
@@ -170,18 +171,23 @@ inductive Next
 structure Way extends Arms.Plan where
   first : Nat
   clones : Bool
+  twin : Option (Std.TreeMap Nat Nat) := none
 
 def joins (sh : Std.TreeMap Nat Seek.Shape) (f : FnId) (b : Nat) : Bool := match sh[f]? with | some s => s.joins.contains b | none => false
 
 def Way.common (s : Way) (h : Half) : Bool := h.pos == 0 && joins s.shA s.fn h.blk && joins s.shB s.fn h.blk
 
-def Way.clone (s : Way) (h : Half) : Bool := s.clones && h.pos == 0 && s.first ≤ h.blk && joins s.shB s.fn h.blk
+def Way.clone (s : Way) (h : Half) : Bool := match s.twin with
+  | some m => h.pos == 0 && m.contains h.blk
+  | none => s.clones && h.pos == 0 && s.first ≤ h.blk && joins s.shB s.fn h.blk
 
 def Way.stopIn (s : Way) (h : Half) : Bool := if s.clones then h.pos == 0 && joins s.shA s.fn h.blk else s.common h
 
 def Way.stopOut (s : Way) (h : Half) : Bool := s.common h || s.clone h
 
-def Way.pairs (s : Way) (x : Cfg) : Bool := s.stopIn x.top && s.stopOut x.out && (x.top.blk == x.out.blk || s.clone x.out)
+def Way.pairs (s : Way) (x : Cfg) : Bool := s.stopIn x.top && s.stopOut x.out && match s.twin.bind (·[x.out.blk]?) with
+  | some b => x.top.blk == b
+  | none => x.top.blk == x.out.blk || s.clone x.out
 
 def tests (s : Way) (x : Cfg) (h : Half) : Option Next :=
   match Seek.caseIn h s.J.A.tab x.tab with
@@ -294,9 +300,14 @@ def bulk (M : Module) (f : FnId) : Nat := match M.body? f with | some bs => bs.f
 
 def blocks (M : Module) (f : FnId) : Nat := match M.body? f with | some bs => bs.size | none => 0
 
-def walk (kit : Kit) (opts : Seek.Options) (soft : Bool) (A B : Module) (f : FnId) : Except Why Cert :=
+def twinned (A B : Module) (f : FnId) : Option (Std.TreeMap Nat Nat) :=
+  match A.body? f, B.body? f with
+  | some a, some b => let m := twins a b (Seek.shape a).joins (Seek.shape b).joins; if m.isEmpty then none else some m
+  | _, _ => none
+
+def walk (kit : Kit) (opts : Seek.Options) (soft : Bool) (A B : Module) (f : FnId) (twin : Option (Std.TreeMap Nat Nat) := none) : Except Why Cert :=
   match ready kit opts {} soft A B f with
-  | .ok (s, x) => match finish ⟨s, blocks A f, heads A f != heads B f⟩ opts.rounds (arrive s {} x).1 with
+  | .ok (s, x) => match finish { toPlan := s, first := blocks A f, clones := heads A f != heads B f, twin } opts.rounds (arrive s {} x).1 with
     | .ok m => match scripts m.places.toList with
       | some l => .ok ⟨[], x.top.pick, l.toArray⟩
       | none => .error (.search 0 "a place has no script")
@@ -316,9 +327,15 @@ def seekWith (soft : Bool) (A B : Module) (f : FnId) : Except Why Cert :=
   if alike then match own () with
     | .ok c => .ok c
     | .error w => match old () with | .ok c => .ok c | .error _ => .error w
-  else match old () with
+  else
+    let next := fun (_ : Unit) => match twinned A B f with
+      | some m => walk Arms.kit { opts n with steps := 80000 } soft A B f (some m)
+      | none => .error .limit
+    match old () with
     | .ok c => .ok c
-    | .error w => match own () with | .ok c => .ok c | .error _ => .error w
+    | .error w => match next () with
+      | .ok c => .ok c
+      | .error _ => match own () with | .ok c => .ok c | .error _ => .error w
 
 def seek (soft : Bool) : Search := lone (seekWith soft)
 

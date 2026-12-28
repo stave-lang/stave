@@ -708,6 +708,7 @@ def pickBoolRun (T : Tables) (op : Op) (ty : Option Ty) (tys : List (Option Ty))
       | .bool true, .bool false => some c
       | .bool false, .bool true => negate T.types ty c
       | .int 1, .int 0 => if (num T.types ty).isSome then widen T.types ty (tys.getD 0 none) c else none
+      | .int 0, .int 1 => if (num T.types ty).isSome then (negate T.types (tys.getD 0 none) c).bind (widen T.types ty (tys.getD 0 none)) else none
       | _, _ => none
     else none
   | _, _ => none
@@ -740,6 +741,20 @@ def pickBoolRule : Rule where
             cases x
             · exact congrArg Val.int (wrap_same (fits_zero s w))
             · exact congrArg Val.int (wrap_same (fits_one s w))
+          · cases k
+        · split at k
+          · rename_i hn
+            obtain ⟨d, hd, k⟩ := Option.bind_eq_some_iff.mp k
+            obtain ⟨v, hv, hb⟩ := truth_key h2
+            rw [hv] at k
+            have hy := negate_eval hd hx
+            obtain ⟨⟨s, w⟩, hn⟩ := Option.isSome_iff_exists.mp hn
+            obtain ⟨u, rfl, hu⟩ := num_key hn
+            refine widen_got (k := ⟨false, 1⟩) e (by unfold kind; dsimp only; rw [hb]) (by rw [hy]; unfold Types.ok Types.depth Types.has; rw [hb]) k ?_
+            simp only [hy, Option.getD_some, Cast.run, hu, Key.isInt, ite_true, Key.val, Key.it, Tm.eval]
+            cases x
+            · exact congrArg Val.int (wrap_same (fits_one s w))
+            · exact congrArg Val.int (wrap_same (fits_zero s w))
           · cases k
         · cases k
       · cases k
@@ -792,6 +807,74 @@ def boolRule : Rule where
       · rename_i b a _; obtain ⟨x, hx⟩ := at1 rfl; cases k; rw [got_plain h1 rfl]; exact boolRun_or h2 hx |>.2
       · rename_i a; obtain ⟨x, hx⟩ := at0 rfl; cases k; rw [got_plain h1 rfl]; exact boolRun_xor h2 hx |>.1
       · rename_i a _; obtain ⟨x, hx⟩ := at1 rfl; cases k; rw [got_plain h1 rfl]; exact boolRun_xor h2 hx |>.2
+      · cases k
+    · cases k
+
+def beyond (t : IT) (o : Total) (k : Int) : Option Bool :=
+  match o with
+  | .lt => if k ≤ t.lo then some false else if t.hi < k then some true else none
+  | .le => if t.hi ≤ k then some true else if k < t.lo then some false else none
+  | .gt => if t.hi ≤ k then some false else if k < t.lo then some true else none
+  | .ge => if k ≤ t.lo then some true else if t.hi < k then some false else none
+  | _ => none
+
+def across : Total → Total | .lt => .gt | .gt => .lt | .le => .ge | .ge => .le | o => o
+
+theorem one_if {p : Prop} [Decidable p] : ((if p then (1 : Int) else 0) != 0) = decide p := by by_cases h : p <;> simp [h]
+
+theorem beyond_run {T : Types} {t : IT} {o : Total} {k z : Int} {c : Bool} {ty arg : Ty} (h : beyond t o k = some c) (hk : T.key ty = .bool)
+    (hz : t.fits z = true) : o.run T ty arg (.int z) (.int k) = .bool c := by
+  simp only [IT.fits, Bool.and_eq_true, decide_eq_true_eq] at hz
+  unfold beyond at h
+  split at h
+  case h_5 => cases h
+  all_goals
+    simp only [Total.run, hk, Key.val, Total.int, Val.bool.injEq]
+    split at h
+    · cases h; first | exact one_if.trans (decide_eq_true (by simp only [Val.toInt]; omega)) | exact one_if.trans (decide_eq_false (by simp only [Val.toInt]; omega))
+    · split at h
+      · cases h; first | exact one_if.trans (decide_eq_true (by simp only [Val.toInt]; omega)) | exact one_if.trans (decide_eq_false (by simp only [Val.toInt]; omega))
+      · cases h
+
+theorem across_run {T : Types} {t : IT} {o : Total} {k z : Int} {c : Bool} {ty arg : Ty} (h : beyond t (across o) k = some c) (hk : T.key ty = .bool)
+    (hz : t.fits z = true) : o.run T ty arg (.int k) (.int z) = .bool c := by
+  have := beyond_run (arg := arg) h hk hz
+  cases o <;> first | (cases h; done) | (simp only [across, Total.run, hk, Key.val, Total.int, Val.toInt] at this ⊢; exact this)
+
+def beyondRun (T : Tables) (op : Op) (ty : Option Ty) (tys : List (Option Ty)) (as : List Tm) : Option Tm :=
+  match op, as with
+  | .total o, [_, .int k] => if T.types.plain (.total o) ty tys && isBool T.types ty then
+      (num T.types (tys.getD 0 none)).bind fun q => (beyond ⟨q.1, q.2.bits⟩ o k).map .bool else none
+  | .total o, [.int k, _] => if T.types.plain (.total o) ty tys && isBool T.types ty then
+      (num T.types (tys.getD 1 none)).bind fun q => (beyond ⟨q.1, q.2.bits⟩ (across o) k).map .bool else none
+  | _, _ => none
+
+def beyondRule : Rule where
+  run := beyondRun
+  sound {F T φ op ty tys as t} h k := by
+    unfold beyondRun at k
+    split at k
+    · rename_i o a c
+      split at k
+      · rename_i hp
+        simp only [Bool.and_eq_true, isBool, beq_iff_eq] at hp
+        obtain ⟨⟨s, w⟩, hn, k⟩ := Option.bind_eq_some_iff.mp k
+        obtain ⟨b, hb, rfl⟩ := Option.map_eq_some_iff.mp k
+        obtain ⟨z, hz, hf⟩ := typed_int h (k := 0) hn (v := a.eval F T φ) rfl
+        rw [got_plain hp.1 rfl]
+        simp only [runScalar, Tm.evals, List.getD_cons_zero, List.getD_cons_succ, Tm.eval, hz]
+        rw [beyond_run hb hp.2 hf]
+      · cases k
+    · rename_i o c a _
+      split at k
+      · rename_i hp
+        simp only [Bool.and_eq_true, isBool, beq_iff_eq] at hp
+        obtain ⟨⟨s, w⟩, hn, k⟩ := Option.bind_eq_some_iff.mp k
+        obtain ⟨b, hb, rfl⟩ := Option.map_eq_some_iff.mp k
+        obtain ⟨z, hz, hf⟩ := typed_int h (k := 1) hn (v := a.eval F T φ) rfl
+        rw [got_plain hp.1 rfl]
+        simp only [runScalar, Tm.evals, List.getD_cons_zero, List.getD_cons_succ, Tm.eval, hz]
+        rw [across_run hb hp.2 hf]
       · cases k
     · cases k
 
@@ -886,6 +969,6 @@ def sureSet : Sure where
 
 def sures : List Sure := baseSures ++ [sureField, sureSet, sureParam]
 
-def rules : List Rule := baseRules ++ [unitRule, notRule, shiftRule, pickBoolRule, boolRule, widenRule, floorRule, closeRule]
+def rules : List Rule := baseRules ++ [unitRule, notRule, shiftRule, pickBoolRule, boolRule, widenRule, floorRule, closeRule, beyondRule]
 
 end Ir.Arms

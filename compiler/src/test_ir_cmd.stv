@@ -134,6 +134,25 @@ test fn dump_phase_late_follows_late_limit_and_target_phases() {
     debug.assert(c_wasm == 0 && e_wasm.len() == 0 && o_wasm.len() > 0, "late skipped on target without phases");
 }
 
+test fn the_proved_text_stands_before_the_rest_of_the_late_step() {
+    let src = "stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 64\ntype t1 bool\nsite 0 \"a.stv\" 1 1 m.f\nfn @0 m.f(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = lt t1 %0 %1\n  cbr %2 b1() b2()\nb1():\n  %3 = add t0 %0 1 !0\n  ret 0\nb2():\n  ret 1\n}\n";
+    let shown = [ir_cmd.SHOW_OUTPUT, ir_cmd.SHOW_PROVED, ir_cmd.SHOW_LATE];
+    let trapping = [true, false, false];
+    let wrapping = [false, true, false];
+    for k in 0..3usize {
+        let mut ld = load.load(mem.str_bytes(src));
+        debug.assert(ld.ok(), "the module loads");
+        let lim = decide.Limits.table();
+        let mut out = vec.Vec::<u8>.new();
+        let mut err = vec.Vec::<u8>.new();
+        let file = text.string_of(mem.str_bytes("t.ir"));
+        let code = ir_cmd.optimize(&file, &mut ld.m, &lim, 1, shown[k], false, fn(_m: &mut model.Module, _r: u64, _ph: u8) {}, &mut out, &mut err);
+        debug.assert(code == 0 && err.len() == 0, "the text is printed");
+        debug.assert(out.as_slice().contains(mem.str_bytes("= add t")) == trapping[k], "the sum that may trap is in front of the proofs only");
+        debug.assert(out.as_slice().contains(mem.str_bytes("= add.wrap t")) == wrapping[k], "the sum that wraps goes behind them, because nothing reads it");
+    }
+}
+
 const FNS: usize = 14;
 
 fn changing() -> vec.Vec<u8> {
@@ -203,8 +222,8 @@ fn changed(a: &[u8], b: &[u8]) -> u32 {
 }
 
 test fn each_text_differs_from_the_one_before_by_one_phase() {
-    let names = ["tidy", "load", "slot", "mem", "scalar", "unroll", "unswitch", "loops", "load2", "slot2", "mem2", "scalar2", "site"];
-    let want: [u32; 13] = [1 << 2 | 1 << 10 | 1 << 11, 1 << 3 | 1 << 4 | 1 << 13, 1 << 3, 0, 1 << 5, 1 << 6 | 1 << 9, 1 << 7, 1 << 8, 1 << 9, 1 << 9, 0, 0, 1 << 10 | 1 << 11];
+    let names = ["tidy", "load", "slot", "mem", "scalar", "unroll", "unswitch", "hoist", "loops", "load2", "slot2", "mem2", "scalar2", "site"];
+    let want: [u32; 14] = [1 << 2 | 1 << 10 | 1 << 11, 1 << 3 | 1 << 4 | 1 << 13, 1 << 3, 0, 1 << 5, 1 << 6 | 1 << 9, 1 << 7, 1 << 8, 0, 1 << 9, 1 << 9, 0, 0, 1 << 10 | 1 << 11];
     let mut last = behind(decide.NO_STOP, 1, ir_cmd.SHOW_INLINE);
     for k in 0..names.len() {
         let name = names[k];
@@ -227,7 +246,30 @@ test fn only_the_last_round_stops() {
     let one = behind(phase.TIDY, 1, ir_cmd.SHOW_CLEAN);
     let two = behind(phase.TIDY, 2, ir_cmd.SHOW_CLEAN);
     debug.assert(bytes.find_bytes(one.as_slice(), call) < one.len(), "the store calls are kept");
-    debug.assert(bytes.find_bytes(two.as_slice(), call) == two.len(), "round 1 of 2 writes them");
+    debug.assert(bytes.find_bytes(two.as_slice(), call) < two.len(), "in round 1 of 2 too");
+    let end = behind(decide.NO_STOP, 2, ir_cmd.SHOW_CLEAN);
+    debug.assert(bytes.find_bytes(end.as_slice(), call) == end.len(), "the end of the last round writes them");
+}
+
+fn of_round(round: u64, rounds: u64, show: u8) -> vec.Vec<u8> {
+    let src = changing();
+    let mut ld = load.load(src.as_slice());
+    let mut lim = decide.Limits.table();
+    lim.stop_round = round;
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    let file = text.string_of(mem.str_bytes("t.ir"));
+    let code = ir_cmd.optimize(&file, &mut ld.m, &lim, rounds, show, true, fn(_m: &mut model.Module, _r: u64, _ph: u8) {}, &mut out, &mut err);
+    debug.assert(code == 0 && err.len() == 0, "the verifier accepts every text");
+    return out;
+}
+
+test fn a_text_of_an_earlier_round_is_the_input_of_the_next_one() {
+    let first = of_round(1, 2, ir_cmd.SHOW_CLEAN);
+    debug.assert(first.as_slice().eq(behind(phase.TIDY, 1, ir_cmd.SHOW_CLEAN).as_slice()), "no phase ran in round 1, and the store calls stay");
+    debug.assert(of_round(1, 2, ir_cmd.SHOW_INLINE).as_slice().eq(behind(decide.NO_STOP, 1, ir_cmd.SHOW_INLINE).as_slice()), "the expansion of round 1");
+    debug.assert(of_round(2, 2, ir_cmd.SHOW_CLEAN).as_slice().eq(behind(decide.NO_STOP, 2, ir_cmd.SHOW_CLEAN).as_slice()), "the last round by its number");
+    debug.assert(of_round(2, 2, ir_cmd.SHOW_INLINE).as_slice().eq(behind(decide.NO_STOP, 2, ir_cmd.SHOW_INLINE).as_slice()), "its expansion too");
 }
 
 struct Opens {}
@@ -251,7 +293,7 @@ fn listed(src: &[u8], rows: &str, show: u8) -> vec.Vec<u8> {
     let mut out = vec.Vec::<u8>.new();
     let mut err = vec.Vec::<u8>.new();
     let file = text.string_of(mem.str_bytes("t.ir"));
-    let code = ir_cmd.optimize_in(&file, &mut ld.m, &decide.Limits.table(), off.as_slice(), 1, show, false, true, true, fn(_m: &mut model.Module, _r: u64, _ph: u8) {}, &mut out, &mut err);
+    let code = ir_cmd.optimize_in(&file, &mut ld.m, &decide.Limits.table(), off.as_slice(), decide.Limits.table().rounds, show, false, true, true, fn(_m: &mut model.Module, _r: u64, _ph: u8) {}, &mut out, &mut err);
     debug.assert(code == 0 && err.len() == 0, "the module is optimized");
     return out;
 }

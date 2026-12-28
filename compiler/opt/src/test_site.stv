@@ -41,36 +41,68 @@ impl clean.BodyPhase<phase.Work> for Only {
     }
 }
 
-fn whole(code: &[&str]) -> vec.Vec<u8> {
-    let hs: [&str; 39] = [
-        "decl d9 struct runtime.state.Block",
+const FIELD: u32 = 0;
+const SUM: u32 = 1;
+const PAST: u32 = 2;
+const HALF: u32 = 3;
+const KEPT: u32 = 4;
+const SPOKEN: u32 = 5;
+const ADDED: u32 = 6;
+const FAILED: u32 = 7;
+
+fn types() -> vec.Vec<u8> {
+    let hs: [&str; 23] = [
+        "decl d9 struct runtime.block.Block",
+        "decl d10 struct std.cell.Cell",
+        "decl d11 struct std.cell.UnsafeCell",
         "type t0 int u 32",
         "type t1 bool",
         "type t2 int u size",
         "type t3 adt d9",
-        "type t4 ptr mut t3",
+        "type t4 ref t3",
         "type t5 ptr mut t0",
         "type t6 fntype -> t0",
-        "shape t3 struct t2 t2 t0",
-        "fn @0 runtime.panic.set_user_site(t0) known {",
-        "b0(%0: t0):",
-        "  %1 = intrinsic.thread_block t2",
-        "  %2 = cast t4 %1",
-        "  %3 = addr.field t5 %2 2",
-        "  store () %3 %0",
+        "type t7 adt d10 t0",
+        "type t8 adt d11 t0",
+        "type t9 ref t7",
+        "type t10 ref t8",
+        "type t11 ptr const t3",
+        "type t12 ptr const t8",
+        "type t13 int u 16",
+        "type t14 ptr mut t13",
+        "type t15 ptr mut t9",
+        "type t16 ptr const t15",
+        "shape t3 struct t2 t2 t7",
+        "shape t7 struct t8",
+        "shape t8 struct t0",
+    ];
+    return test_ground.lines(&hs);
+}
+
+fn runtime(o: &mut vec.Vec<u8>, how: u32) {
+    test_ground.put(o, &["fn @0 runtime.panic.set_user_site(t0) known {", "b0(%0: t0):", "  %1 = call t4 @1"]);
+    if how == FIELD {
+        test_ground.put(o, &["  %2 = addr.field t9 %1 2", "  %3 = addr.field t10 %2 0", "  %4 = cast t12 %3", "  %5 = cast t5 %4", "  store () %5 %0"]);
+    } else if how == HALF {
+        test_ground.put(o, &["  %2 = cast t11 %1", "  %3 = cast t2 %2", "  %4 = add.wrap t2 %3 16", "  %5 = cast t14 %4", "  %6 = cast.wrap t13 %0", "  store () %5 %6"]);
+    } else {
+        test_ground.put(o, &["  %2 = cast t11 %1", "  %3 = cast t2 %2", if how == PAST then "  %4 = add.wrap t2 %3 20" else "  %4 = add.wrap t2 %3 16", "  %5 = cast t5 %4", "  store () %5 %0"]);
+    }
+    let rs: [&str; 33] = [
         "  ret",
         "}",
-        "fn @1 runtime.state.block() -> t4 {",
+        "fn @1 runtime.block.me() -> t4 {",
         "b0():",
         "  %0 = intrinsic.thread_block t2",
-        "  %1 = cast t4 %0",
-        "  ret %1",
+        "  %1 = cast t11 %0",
+        "  %2 = cast t4 %1",
+        "  ret %2",
         "}",
         "fn @2 runtime.panic.user_site() -> t0 {",
         "b0():",
         "  %0 = call t4 @1",
-        "  %1 = addr.field t5 %0 2",
-        "  %2 = load t0 %1",
+        "  %1 = addr.field t9 %0 2",
+        "  %2 = call t0 @7 %1",
         "  ret %2",
         "}",
         "fn @3 std.stop(t0) -> t0 {",
@@ -82,8 +114,6 @@ fn whole(code: &[&str]) -> vec.Vec<u8> {
         "fn @4 std.calm(t0) -> t0 {",
         "b0(%0: t0):",
         "  ret %0",
-    ];
-    let ms: [&str; 8] = [
         "}",
         "fn @5 std.sets(t0) -> t0 {",
         "b0(%0: t0):",
@@ -93,11 +123,50 @@ fn whole(code: &[&str]) -> vec.Vec<u8> {
         "}",
         "fn @6 main.f(t0, t1, t6) -> t0 {",
     ];
-    let mut out = test_ground.lines(&hs);
-    test_ground.put(&mut out, &ms);
+    test_ground.put(o, &rs);
+}
+
+fn cells(o: &mut vec.Vec<u8>, how: u32) {
+    let cs: [&str; 19] = [
+        "fn @7 std.cell.Cell.get<t0>(t9) -> t0 {",
+        "b0(%0: t9):",
+        "  %1 = addr.field t10 %0 0",
+        "  %2 = call t5 @8 %1",
+        "  %3 = load t0 %2",
+        "  ret %3",
+        "}",
+        "fn @8 std.cell.UnsafeCell.get<t0>(t10) -> t5 {",
+        "b0(%0: t10):",
+        "  %1 = cast t12 %0",
+        "  %2 = cast t5 %1",
+        "  ret %2",
+        "}",
+        "fn @9 std.cell.Cell.set<t0>(t9, t0) {",
+        "b0(%0: t9, %1: t0):",
+        "  %2 = addr.field t10 %0 0",
+        "  %3 = call t5 @8 %2",
+        "  store () %3 %1",
+        "  ret",
+    ];
+    test_ground.put(o, &cs);
+    test_ground.put(o, &["}"]);
+    if how == KEPT { test_ground.put(o, &["fn @10 std.keeps(t16) {", "b0(%0: t16):", "  %1 = call t4 @1", "  %2 = addr.field t9 %1 2", "  %3 = load t15 %0", "  store () %3 %2", "  ret", "}"]); }
+    if how == SPOKEN { test_ground.put(o, &["fn @10 runtime.panic.on_signal(t2, t2, t2) known {", "b0(%0: t2, %1: t2, %2: t2):", "  %3 = call t0 @2", "  ret", "}"]); }
+    if how == FAILED { test_ground.put(o, &["fn @10 runtime.panic.trap(t0, t0) known altstack {", "b0(%0: t0, %1: t0):", "  %2 = call t0 @2", "  unreachable", "}"]); }
+    if how == ADDED { test_ground.put(o, &["fn @10 std.adds(t2) -> t2 {", "b0(%0: t2):", "  %1 = call t4 @1", "  %2 = cast t11 %1", "  %3 = cast t2 %2", "  %4 = add.wrap t2 %3 %0", "  ret %4", "}"]); }
+}
+
+fn whole_with(how: u32, code: &[&str]) -> vec.Vec<u8> {
+    let mut out = types();
+    runtime(&mut out, how);
     test_ground.put(&mut out, code);
     test_ground.put(&mut out, &["}"]);
+    cells(&mut out, how);
     return out;
+}
+
+fn whole(code: &[&str]) -> vec.Vec<u8> {
+    return whole_with(SUM, code);
 }
 
 fn after(src: &[u8]) -> vec.Vec<u8> {
@@ -110,6 +179,7 @@ fn after(src: &[u8]) -> vec.Vec<u8> {
     let ends = sitesum.Sums.build(&m, 0);
     debug.assert(ends.on(), "the word is found");
     debug.assert(ends.reads(3) && !ends.reads(4) && ends.reads(5) == false && ends.writes(5) && !ends.writes(3), "what a call does to the word");
+    debug.assert(ends.is_get(2) && !ends.is_get(3) && !ends.is_get(4) && !ends.is_get(7) && ends.writes(0), "which call only gives the word");
     let at = sites.build(&mut m, &p, &cl, ends);
     for i in 0..m.ins_op.len() {
         let x = m.ins_opnd_lo.as_slice()[i] as usize;
@@ -137,10 +207,32 @@ fn body(x: &[u8]) -> &[u8] from x {
 }
 
 fn makes(src: &[&str], want: &[&str]) -> bool {
-    let got = after(whole(src).as_slice());
-    let m = test_ground.loaded(whole(want).as_slice());
-    let to = print.print(&m);
-    return test_ground.same(body(got.as_slice()), body(to.as_slice()));
+    for how in FIELD..PAST {
+        let got = after(whole_with(how, src).as_slice());
+        let m = test_ground.loaded(whole_with(how, want).as_slice());
+        let to = print.print(&m);
+        if !test_ground.same(body(got.as_slice()), body(to.as_slice())) { return false; }
+    }
+    return true;
+}
+
+fn finds(how: u32) -> bool {
+    let m = test_ground.loaded(whole_with(how, &["b0(%0: t0, %1: t1, %2: t6):", "  ret %0"]).as_slice());
+    return sitesum.Sums.build(&m, 0).on();
+}
+
+test fn the_word_is_found_through_a_field_and_through_a_sum() {
+    debug.assert(finds(FIELD), "an address made of fields");
+    debug.assert(finds(SUM), "the block's address plus the offset of the field");
+    debug.assert(!finds(PAST), "no field starts at this offset");
+    debug.assert(!finds(HALF), "the store writes a part of the field");
+}
+
+test fn the_word_is_given_up_when_another_way_to_it_exists() {
+    debug.assert(!finds(KEPT), "the address of the word is stored");
+    debug.assert(!finds(SPOKEN), "a signal may come between any two stores, and its handler reads the word");
+    debug.assert(!finds(FAILED), "a failed check calls the report without a call in the text");
+    debug.assert(!finds(ADDED), "an unknown number is added to the address of the block");
 }
 
 test fn a_store_nobody_reads_goes() {
@@ -164,14 +256,36 @@ test fn a_known_word_is_not_read() {
     debug.assert(makes(&["b0(%0: t0, %1: t1, %2: t6):", "  call () @0 9", "  %3 = call t0 @2", "  %4 = add.wrap t0 %3 %0", "  ret %4"], &["b0(%0: t0, %1: t1, %2: t6):", "  call () @0 9", "  %3 = add.wrap t0 9 %0", "  ret %3"]), "the constant takes the place of the read");
 }
 
+test fn a_read_through_a_cell_is_a_read_of_the_word() {
+    debug.assert(makes(&["b0(%0: t0, %1: t1, %2: t6):", "  call () @0 9", "  %3 = call t4 @1", "  %4 = intrinsic.thread_block t2", "  %5 = cast t11 %4", "  %6 = addr.field t9 %5 2", "  %7 = call t0 @7 %6", "  call () @0 8", "  %8 = call t0 @3 %7", "  ret %8"], &["b0(%0: t0, %1: t1, %2: t6):", "  %3 = call t4 @1", "  %4 = intrinsic.thread_block t2", "  call () @0 8", "  %5 = call t0 @3 9", "  ret %5"]), "the cell gives the constant that was stored, and nobody reads the first store");
+}
+
+test fn a_store_through_a_cell_is_a_wall() {
+    let same = ["b0(%0: t0, %1: t1, %2: t6):", "  call () @0 9", "  %3 = intrinsic.thread_block t2", "  %4 = cast t11 %3", "  %5 = addr.field t9 %4 2", "  call () @9 %5 %0", "  %6 = call t0 @2", "  call () @0 8", "  %7 = call t0 @3 %6", "  ret %7"];
+    debug.assert(makes(&same, &same), "the call may write the word, so the constant is not known behind it");
+}
+
+test fn a_store_of_a_part_is_a_wall() {
+    let same = ["b0(%0: t0, %1: t1, %2: t6):", "  call () @0 9", "  %3 = intrinsic.thread_block t2", "  %4 = cast t11 %3", "  %5 = addr.field t9 %4 2", "  %6 = cast t14 %5", "  store () %6 7", "  %7 = call t0 @2", "  %8 = call t0 @3 %7", "  ret %8"];
+    debug.assert(makes(&same, &same), "half of the word is still the first store");
+}
+
+test fn a_body_that_gives_the_address_away_is_left_alone() {
+    let same = ["b0(%0: t0, %1: t1, %2: t6):", "  call () @0 1", "  call () @0 2", "  %3 = intrinsic.thread_block t2", "  %4 = add.wrap t2 %3 16", "  %5 = cast t5 %4", "  %6 = load t0 %5", "  ret %6"];
+    let at = whole_with(SUM, &same);
+    let m = test_ground.loaded(at.as_slice());
+    debug.assert(!sitesum.Sums.build(&m, 0).on(), "a sum with the block's address outside the store turns the phase off");
+}
+
 fn num(o: &mut vec.Vec<u8>, a: &str, k: u32) {
     bytes.push_str(o, a);
     bytes.push_u32(o, k);
 }
 
 test fn the_work_on_a_big_body_is_bounded() {
-    let mut o = whole(&["b0(%0: t0, %1: t1, %2: t6):", "  br b1()"]);
-    o.truncate(o.len() - 2);
+    let mut o = types();
+    runtime(&mut o, SUM);
+    test_ground.put(&mut o, &["b0(%0: t0, %1: t1, %2: t6):", "  br b1()"]);
     let groups: u32 = 10000;
     for k in 0..groups {
         let b = 1 + 3 * k;
@@ -190,6 +304,7 @@ test fn the_work_on_a_big_body_is_bounded() {
     }
     num(&mut o, "b", 1 + 3 * groups);
     bytes.push_str(&mut o, "():\n  ret %0\n}\n");
+    cells(&mut o, SUM);
     let got = after(o.as_slice());
     debug.assert(!test_ground.same(got.as_slice(), o.as_slice()), "the stores move");
 }

@@ -632,7 +632,7 @@ test fn static_addr_hoisting_and_caching() {
         w_i = w_i + 1;
     }
     debug.assert((flushed_mask & 0x7e00u32) == 0x7e00u32, "preheader term flushes live x9..x14");
-    debug.assert(term_ldr_low, "preheader term reloads operand into x0..x7 without clobbering hoisted regs");
+    debug.assert(!term_ldr_low, "preheader term reads its operands in registers");
 }
 
 test fn flag_nan_trap_and_edge_guards() {

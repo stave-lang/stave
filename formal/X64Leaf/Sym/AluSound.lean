@@ -365,6 +365,23 @@ theorem ov_sub_narrow {wd : X64.Width} (h : wd = .b ∨ wd = .w) (ha : evalSymEx
   rw [Leaf.ArithNarrow.ov_sub (x := x) (y := y) (narrow_bits h) (low_n h (by rw [ha, trunc_idem])) (low_n h (by rw [hb, trunc_idem])),
     msb_congr (trunc_sub_low wd x y), msb_n wd _ h, msb_n wd _ h, msb_n wd _ h, hs]
 
+theorem carry_narrow {wd : X64.Width} (h : wd = .b ∨ wd = .w) (ha : evalSymExpr ρ a = X64.trunc wd x)
+    (hb : evalSymExpr ρ b = X64.trunc wd y) :
+    evalSymCond ρ (.cmp .ult .w (.const (BitVec.ofNat 64 (2 ^ wd.bits - 1))) (.bin .add (awOf wd) a b)) =
+      decide (2 ^ wd.bits ≤ (X64.trunc wd x).toNat + (X64.trunc wd y).toNat + false.toNat) := by
+  have h1 := trunc_toNat wd x
+  have h2 := trunc_toNat wd y
+  generalize X64.trunc wd x = u at ha h1 ⊢
+  generalize X64.trunc wd y = v at hb h2 ⊢
+  rcases h with rfl | rfl <;>
+    (simp only [evalSymCond, evalSymCmp, evalSymExpr, evalSymBin, awOf, A64.State.maskWidth, ha, hb, X64.Width.bits,
+       BitVec.toNat_setWidth, BitVec.toNat_add, BitVec.toNat_ofNat, Bool.toNat_false, Nat.reducePow, Nat.reduceSub,
+       Nat.reduceMod] at h1 h2 ⊢
+     rw [Bool.eq_iff_iff]
+     simp only [decide_eq_true_eq]
+     refine Iff.trans ?_ decide_eq_true_iff.symm
+     omega)
+
 theorem addFlags_rel {wd : X64.Width} (ha : evalSymExpr ρ a = X64.trunc wd x)
     (hb : evalSymExpr ρ b = X64.trunc wd y) : FlagsRel ρ (addFlags wd a b) (X64.flagsAdd wd x y false).2 := by
   have hv := eval_add ha hb
@@ -373,7 +390,7 @@ theorem addFlags_rel {wd : X64.Width} (ha : evalSymExpr ρ a = X64.trunc wd x)
       X64.trunc wd (X64.trunc wd (x + y + (if false = true then 1#64 else 0#64))) := hv.trans hr.symm
   cases wd with
   | b | w =>
-    refine ⟨FlagRel.none _, FlagRel.none _, FlagRel.none _, FlagRel.some ?_, FlagRel.none _,
+    refine ⟨FlagRel.some (carry_narrow (by simp) ha hb), FlagRel.none _, FlagRel.none _, FlagRel.some ?_, FlagRel.none _,
       FlagRel.some (ov_add_narrow (by simp) ha hb)⟩
     change evalSymCmp .eq .w (evalSymExpr ρ (zextE _ _)) 0#64 = _
     rw [eval_zextE]

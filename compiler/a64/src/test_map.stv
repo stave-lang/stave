@@ -323,3 +323,37 @@ test fn map_debug_covers_all_features_and_matches_bytes() {
 test fn map_release_covers_all_features_and_matches_bytes() {
     run_mode(true);
 }
+
+test fn a_map_tells_a_register_whose_upper_half_is_open() {
+    let ld = read_mod(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int s 32",
+        "type t1 int s 64",
+        "type t2 bool",
+        "fn @0 t.sum(t0) -> t1 {",
+        "b0(%0: t0):",
+        "  br b1(0, 0)",
+        "b1(%1: t0, %2: t0):",
+        "  %3 = lt t2 %1 %0",
+        "  cbr %3 b2() b3()",
+        "b2():",
+        "  %4 = add.wrap t0 %2 %1",
+        "  %5 = add.wrap t0 %1 1",
+        "  br b1(%5, %4)",
+        "b3():",
+        "  %6 = cast t1 %2",
+        "  ret %6",
+        "}",
+    ]);
+    let slots = [cg.NONE];
+    let none64 = [0u64; 0];
+    for release in [true, false] {
+        let opts = if release then image.Options.release(image.M_AARCH64) else image.Options.debug(image.M_AARCH64);
+        let mut img = image.Image.new(image.M_AARCH64, opts);
+        let mut mp = map.Map.new();
+        let _ = module.emit_with_map(&ld.m, release, features.baseline(ld.m.target), &slots, &mut img, Option.Some(&mut mp)).unwrap();
+        let text = mp.render("aarch64-linux", release, &img, 0, 0, &none64, &none64);
+        debug.assert(has_sub(text.as_slice(), "loc %1 reg w") == release && has_sub(text.as_slice(), "loc %2 reg w") == release, "the counter and the sum of the loop are 32 bits in a release build");
+        debug.assert(!has_sub(text.as_slice(), "loc %6 reg w"), "the value of the cast is whole");
+    }
+}

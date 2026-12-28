@@ -91,7 +91,7 @@ def read_ir(path):
 
 
 def key_of(place):
-    if place.startswith("reg x"):
+    if place.startswith(("reg x", "reg w")):
         return int(place[5:])
     if place.startswith("reg v"):
         return XMM + int(place[5:])

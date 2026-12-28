@@ -13,3 +13,4 @@ import IrLate.Stage
 import IrLate.Closed
 import IrLate.Planted
 import IrLate.Real
+import IrLate.Passed

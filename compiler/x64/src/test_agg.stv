@@ -235,3 +235,37 @@ test fn an_entry_copy_keeps_the_upper_lanes_of_the_vector_params_after_it() {
     let s = first_at(c, &st0);
     debug.assert(s < c.len() && first_at(c, &vz) > s, "the f32x8 is stored before any vzeroupper");
 }
+
+test fn a_v3_fn_that_only_moves_vectors_runs_without_avx() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 int u size",
+        "type t2 vec t0 16",
+        "type t3 ref mut t4",
+        "type t4 array t0 64",
+        "fn @0 a.fill(t3, t0, t1) {",
+        "b0(%0: t3, %1: t0, %2: t1):",
+        "  %3 = vec.splat t2 %1",
+        "  vec.store () %0 %2 %3",
+        "  %4 = vec.load t2 %0 0",
+        "  vec.store () %0 16 %4",
+        "  ret",
+        "}",
+        "fn @1 a.twice(t3) {",
+        "b0(%0: t3):",
+        "  %1 = vec.load t2 %0 0",
+        "  %2 = vec.add.wrap t2 %1 %1",
+        "  vec.store () %0 0 %2",
+        "  ret",
+        "}",
+    ];
+    for release in [false, true] {
+        for f in 0..2u32 {
+            let v2 = code_on("x86_64-linux-v2", &lines, release, f);
+            for target in ["x86_64-linux-v3", "x86_64-linux-v4"] {
+                let more = code_on(target, &lines, release, f);
+                debug.assert(more.as_slice().eq(v2.as_slice()) == (release && f == 0), "only the release fn that moves vectors has the -v2 code");
+            }
+        }
+    }
+}

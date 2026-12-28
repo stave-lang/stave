@@ -1,3 +1,154 @@
+import ir.generated.ir_text_terminals as ops;
 import ir.model;
+import prims.col;
+import std.idx;
+import std.thread;
+import std.vec;
 
-pub fn run(_m: &mut model.Module) {}
+const NONE: u32 = idx.NONE;
+const STEPS: u32 = 16;
+
+struct Read {
+    at: u32,
+    kind: u8,
+    id: u32,
+}
+
+impl Copy for Read {}
+
+struct Part {
+    lo: usize,
+    hi: usize,
+    f: usize,
+    def: vec.Vec<u32>,
+    reads: vec.Vec<Read>,
+    casts: vec.Vec<u32>,
+}
+
+fn is_part(op: u16) -> bool {
+    return op == ops.IR_T_SLICE_DOT_PTR || op == ops.IR_T_SLICE_DOT_LEN;
+}
+
+impl Part {
+    fn row_of(&self, kind: u8, id: u32) -> u32 {
+        return if kind == model.O_VALUE && (id as usize) < self.def.len() then self.def.as_slice()[id as usize] else NONE;
+    }
+
+    fn source(&self, m: &model.Module, i: usize) -> u32 {
+        if !is_part(m.ins_op.as_slice()[i]) { return NONE; }
+        let at = m.ins_opnd_lo.as_slice()[i] as usize;
+        let d = self.row_of(m.opnd_kind.as_slice()[at], m.opnd_id.as_slice()[at]);
+        if d == NONE || m.ins_op.as_slice()[d as usize] != ops.IR_T_SLICE_DOT_MAKE { return NONE; }
+        return m.ins_opnd_lo.as_slice()[d as usize] + (if m.ins_op.as_slice()[i] == ops.IR_T_SLICE_DOT_LEN then 1 else 0);
+    }
+
+    fn same_type(&self, m: &model.Module, i: usize, src: usize) -> bool {
+        if m.opnd_kind.as_slice()[src] != model.O_VALUE { return m.ins_op.as_slice()[i] == ops.IR_T_SLICE_DOT_LEN; }
+        let v = m.fn_val_lo.as_slice()[self.f] + m.opnd_id.as_slice()[src];
+        return m.val_ty.as_slice()[v as usize] == m.ins_ty.as_slice()[i];
+    }
+
+    fn forward(&self, m: &model.Module, v: u32) -> (u8, u32) {
+        let mut kind = model.O_VALUE;
+        let mut id = v;
+        for _ in 0..STEPS {
+            let d = self.row_of(kind, id);
+            if d == NONE { break; }
+            let src = self.source(m, d as usize);
+            if src == NONE || !self.same_type(m, d as usize, src as usize) { break; }
+            kind = m.opnd_kind.as_slice()[src as usize];
+            id = m.opnd_id.as_slice()[src as usize];
+        }
+        return (kind, id);
+    }
+
+    fn beside_value(&self, m: &model.Module, lo: u32, n: u32, v: u32) -> bool {
+        for y in lo..lo + n {
+            let w = m.opnd_id.as_slice()[y as usize];
+            if m.opnd_kind.as_slice()[y as usize] != model.O_VALUE || w == v { continue; }
+            let (kind, _) = self.forward(m, w);
+            if kind == model.O_VALUE { return true; }
+        }
+        return false;
+    }
+
+    fn uses(&mut self, m: &model.Module, lo: u32, n: u32, typed: bool) {
+        for x in lo..lo + n {
+            let v = m.opnd_id.as_slice()[x as usize];
+            if m.opnd_kind.as_slice()[x as usize] != model.O_VALUE { continue; }
+            let (kind, id) = self.forward(m, v);
+            if kind == model.O_VALUE && id == v { continue; }
+            if kind != model.O_VALUE && !typed && !self.beside_value(m, lo, n, v) { continue; }
+            self.reads.push(Read.{ at: x, kind: kind, id: id });
+        }
+    }
+
+    fn body(&mut self, m: &model.Module, f: usize) {
+        self.f = f;
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let bhi = blo + m.fn_blk_n.as_slice()[f] as usize;
+        let nv = m.fn_val_n.as_slice()[f] as usize;
+        let mut made = false;
+        let mut parts = false;
+        for b in blo..bhi {
+            let lo = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in lo..lo + m.blk_ins_n.as_slice()[b] as usize {
+                let op = m.ins_op.as_slice()[i];
+                if op == ops.IR_T_SLICE_DOT_MAKE { made = true; } else if is_part(op) { parts = true; }
+            }
+        }
+        if !made || !parts { return; }
+        col.refill(&mut self.def, nv, NONE);
+        for b in blo..bhi {
+            let lo = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in lo..lo + m.blk_ins_n.as_slice()[b] as usize {
+                let op = m.ins_op.as_slice()[i];
+                let v = m.ins_res.as_slice()[i] as usize;
+                if v < nv && (op == ops.IR_T_SLICE_DOT_MAKE || is_part(op)) { self.def.as_mut_slice()[v] = i as% u32; }
+            }
+        }
+        for b in blo..bhi {
+            let lo = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in lo..lo + m.blk_ins_n.as_slice()[b] as usize {
+                self.uses(m, m.ins_opnd_lo.as_slice()[i], m.ins_opnd_n.as_slice()[i], false);
+                let src = self.source(m, i);
+                if src != NONE && m.ins_op.as_slice()[i] == ops.IR_T_SLICE_DOT_PTR && !self.same_type(m, i, src as usize) {
+                    self.casts.push(i as% u32);
+                    let (kind, id) = self.forward(m, m.opnd_id.as_slice()[src as usize]);
+                    self.reads.push(Read.{ at: m.ins_opnd_lo.as_slice()[i], kind: kind, id: id });
+                }
+            }
+            let x = m.blk_topnd.as_slice()[b];
+            if x != NONE { self.uses(m, x, 1, true); }
+            let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+            for t in tl..tl + m.blk_tgt_n.as_slice()[b] as usize {
+                self.uses(m, m.tgt_opnd_lo.as_slice()[t], m.tgt_opnd_n.as_slice()[t], true);
+            }
+        }
+    }
+}
+
+pub fn run(m: &mut model.Module) {
+    let cuts = m.fn_runs(m.run_count());
+    let mut parts = vec.Vec::<Part>.with_capacity(cuts.len() - 1);
+    for k in 0..cuts.len() - 1 {
+        parts.push(Part.{ lo: cuts.as_slice()[k], hi: cuts.as_slice()[k + 1], f: 0, def: vec.Vec::<u32>.new(), reads: vec.Vec::<Read>.new(), casts: vec.Vec::<u32>.new() });
+    }
+    let sh = &*m;
+    thread.par_for_mut(parts.as_mut_slice(), fn(_k: usize, p: &mut Part) {
+        for f in p.lo..p.hi {
+            if sh.has_body(f) { p.body(sh, f); }
+        }
+    });
+    for k in 0..parts.len() {
+        let p = &parts.as_slice()[k];
+        for j in 0..p.reads.len() {
+            let r = p.reads.as_slice()[j];
+            m.opnd_kind.as_mut_slice()[r.at as usize] = r.kind;
+            m.opnd_id.as_mut_slice()[r.at as usize] = r.id;
+        }
+        for j in 0..p.casts.len() {
+            m.ins_op.as_mut_slice()[p.casts.as_slice()[j] as usize] = ops.IR_T_KW_CAST;
+        }
+    }
+}

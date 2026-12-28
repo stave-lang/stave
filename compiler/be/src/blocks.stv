@@ -199,16 +199,17 @@ impl Edges {
 // One execution per entry of the fn, in `frequencies`' fixed point.
 pub const FREQ_ONE: u64 = 1u64 << 16;
 // The estimated executions per loop entry of a block in the loop.
-const TRIPS: u64 = 8;
+pub const TRIPS: u64 = 8;
 // The weight of an edge into a block that only leaves the fn against any other edge.
 const EXIT_EDGE: u64 = 1;
 const STAY_EDGE: u64 = 16;
+const LEAVE_EDGE: u64 = 2;
 
 // Per block an estimate of how often it runs per entry of fn f (`FREQ_ONE` once), from the
 // shape of the control flow alone. Over the reverse postorder, a block gets from each forward
 // edge into it its source's estimate times the edge's share among the source's forward edges: an
 // edge into an exit block (one that ends in `ret` or `unreachable`, or a `br` into an exit
-// block: an early return, an error path, a trap) weighs `EXIT_EDGE`, every other `STAY_EDGE`.
+// block: an early return, an error path, a trap) weighs `EXIT_EDGE`.
 // A loop header (the target of a back edge) runs `TRIPS` times per entry; an edge out of loops
 // multiplies its share by `TRIPS` per loop it leaves, up to the flow into the outermost loop it
 // leaves (taken at most once per entry of that loop); a block gets at most `FREQ_ONE` times
@@ -296,7 +297,7 @@ pub fn frequencies(m: &model.Module, f: usize, g: &Edges, loops: &Loops) -> vec.
                 for e in 0..ss.len() {
                     let t = ss[e] as usize;
                     if t >= nb || at.as_slice()[t] <= at.as_slice()[p] { continue; }
-                    let w = if exit.as_slice()[t] then EXIT_EDGE else STAY_EDGE;
+                    let w = if exit.as_slice()[t] then EXIT_EDGE else if dep[t] < dep[p] then LEAVE_EDGE else STAY_EDGE;
                     total = total + w;
                     if t == b { mine = mine + w; }
                 }

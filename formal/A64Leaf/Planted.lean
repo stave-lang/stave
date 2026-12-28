@@ -5,9 +5,9 @@ set_option autoImplicit false
 namespace A64Leaf.Planted
 
 def types : Ir.Types where
-  keys := #[.int false .w64, .ptr true 0, .bool, .int true .w64, .int false .w32]
-  shapes := #[none, none, none, none, none]
-  lays := #[⟨8, 8, []⟩, ⟨8, 8, []⟩, ⟨1, 1, []⟩, ⟨8, 8, []⟩, ⟨4, 4, []⟩]
+  keys := #[.int false .w64, .ptr true 0, .bool, .int true .w64, .int false .w32, .int true .w32]
+  shapes := #[none, none, none, none, none, none]
+  lays := #[⟨8, 8, []⟩, ⟨8, 8, []⟩, ⟨1, 1, []⟩, ⟨8, 8, []⟩, ⟨4, 4, []⟩, ⟨4, 4, []⟩]
 
 def one (params : List Ir.Ty) (ret : Option Ir.Ty) (block : Ir.Block) : Ir.Module where
   tab := { WitnessMem.module.tab with types := types }
@@ -117,6 +117,41 @@ theorem ill_typed_operand : verdict (addOf [0, 4] [0, 4] 0) addWord = .operation
 theorem ill_typed_entry : verdict (addOf [0, 4] [0, 0] 0) addWord = .abi := by decide +kernel
 
 theorem ill_typed_return : verdict (addOf [0, 0] [0, 0] 4) addWord = .terminator := by decide +kernel
+
+def wordChain : Ir.Module :=
+  one [5, 5] (some 5) {
+    params := [(0, 5), (1, 5)]
+    insts := #[
+      { res := some 2, op := .total .addWrap, ty := some 5, tys := [some 5, some 5], args := [.val 0, .val 1], site := none },
+      { res := some 3, op := .total .subWrap, ty := some 5, tys := [some 5, some 5], args := [.val 2, .int 7 (some 5)], site := none }]
+    term := .ret (some (.val 3)) }
+
+theorem word_extended_at_the_return :
+    verdict wordChain [0x0b01_0009#32, 0x5100_1d20#32, 0x9340_7c00#32, 0xd65f_03c0#32] = .accepted := by decide +kernel
+
+theorem word_extended_twice :
+    verdict wordChain [0x0b01_0009#32, 0x9340_7d29#32, 0x5100_1d20#32, 0x9340_7c00#32, 0xd65f_03c0#32] = .accepted := by
+  decide +kernel
+
+theorem word_not_extended_at_the_return :
+    verdict wordChain [0x0b01_0009#32, 0x5100_1d20#32, 0xd65f_03c0#32] = .other := by decide +kernel
+
+theorem word_extended_too_early :
+    verdict wordChain [0x0b01_0009#32, 0x9340_7d29#32, 0x5100_1d20#32, 0xd65f_03c0#32] = .other := by decide +kernel
+
+def wordToWide : Ir.Module :=
+  one [5, 5] (some 4) {
+    params := [(0, 5), (1, 5)]
+    insts := #[
+      { res := some 2, op := .total .addWrap, ty := some 5, tys := [some 5, some 5], args := [.val 0, .val 1], site := none },
+      { res := some 3, op := .cast .wrap, ty := some 4, tys := [some 5], args := [.val 2], site := none }]
+    term := .ret (some (.val 3)) }
+
+theorem word_open_below_a_cast_to_unsigned :
+    verdict wordToWide [0x0b01_0009#32, 0x2a09_03e0#32, 0xd65f_03c0#32] = .accepted := by decide +kernel
+
+theorem word_signed_below_a_cast_to_unsigned :
+    verdict wordToWide [0x0b01_0009#32, 0x9340_7d20#32, 0xd65f_03c0#32] = .other := by decide +kernel
 
 def subOf : Ir.Module :=
   one [0, 0] (some 0) {

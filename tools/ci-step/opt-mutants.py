@@ -8,7 +8,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUT = os.path.join(ROOT, "target", "opt-mutants")
-FILTERS = ("test_fill", "test_w13_zero", "test_memfacts")
+FILTERS = ("test_fill", "test_blocks", "test_w13_zero", "test_memfacts")
 LIMIT = 300
 
 

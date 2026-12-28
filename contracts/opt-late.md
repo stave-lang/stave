@@ -2,10 +2,10 @@
 
 Part of [opt-passes.md](opt-passes.md), section 12, H6: what runs behind the bounds audit of an
 `x86_64-linux` release build, and the rules the audit has at level `opt` only. Files:
-`compiler/ir/src/bopt.stv` (rules), `compiler/opt/src/late.stv` (order), `prove.stv` (proofs),
-`combine.stv` (byte loads), `split.stv` (fat values). `shuffle.stv`, which turns a lookup in a constant
-table into a permute for `x86_64-linux` and the AArch64 targets, is described in H6 only. The switch is `late` (`late=0`: the audit runs,
-nothing is applied).
+`compiler/ir/src/bopt.stv` (rules), `compiler/opt/src/late.stv` (order, dead rows), `prove.stv` (proofs),
+`combine.stv` (byte loads), `split.stv` (parts of made slices), `share.stv` (addresses). `shuffle.stv`,
+which turns a lookup in a constant table into a permute for `x86_64-linux` and the AArch64 targets, is
+described in H6 only. The switch is `late` (`late=0`: the audit runs, nothing is applied).
 
 ## 1. Rules of the audit at level `opt`
 
@@ -13,6 +13,11 @@ The audit asks, for an access or a `check.bounds` at the place `P`, whether `t <
 `n` are a value or a slice length plus a constant. The facts are those of every level: tests on
 dominating edges, checks and trapping arithmetic that ran before `P`, types. Only when these do not
 answer, a fn body of level `opt` is asked further, in this order.
+
+**L0. Checks and tests against zero.** Two kinds of facts count at level `opt` only: a `check.bounds x n`
+that ran before `P` says `x < n`, and an edge on which `x != 0` holds, `x` unsigned, says `1 <= x`. The
+checker of the witnesses knows both (`checked-ir.md`). A search takes them only when it found no answer
+without them, so they take no proof away.
 
 **L1. Loads of one address.** Two loads that no write separates give one value. The fact may be
 about any of them that dominates `P`, not only about the first one. The nearest 64 loads of the
@@ -22,7 +27,14 @@ Not used inside a body the audit reads as an inlined callee.
 **L2. A counter that falls.** `t` is a block param `v` plus a constant. The claim holds at `v` when it
 holds for the value each edge into the block passes. An edge out of a block that `v`'s block
 dominates may pass `v` itself plus a constant `<= 0`: then it holds by induction over the steps of
-the loop, because the sum is not a wrapping one.
+the loop, because the sum is not a wrapping one. The audit of an access also takes a
+`check.bounds x y` that dominates the source of another edge; the proof of a check does not. When L1 to L5 give no answer, the claim is asked of the
+params the facts put above `t`: with `t <= v + k` it is enough that `v + k < n` whenever `v` is written.
+That stands when on every edge into the block of `v` the facts prove it of the value passed, or put that
+value at or below a param whose own claim is in the set; such a param joins the set, at most 8 of them,
+and every claim of the set is asked in the same way. The claims hold together, by induction over the
+steps of the program, because `n` is fixed above every one of the blocks. A param with more than 8 edges
+gives no answer; at most 4 params are tried per value.
 
 **L3. Difference.** A trapping `d = sub x y` that dominates `P` ran, so `d = x - y` without wrap.
 With `t = y + a`, `n = x + b` and a proof of `d >= a - b + 1` at `P`, `t < n`. Only `sub` counts, not
@@ -36,8 +48,13 @@ operands have ranges (`add sub mul shl shr and or xor div rem`, `select`, int ca
 at a place by the facts that hold there. A `.wrap` result has the exact range only when the exact range
 fits the type, else that of the type. `t < n` when the upper end of `t`'s range is `< n`.
 A range is computed when it is asked for, once per value, the operands of a definition before the
-definition; a block param has the range of its type. A value the facts put above `t` counts with the
+definition. A value the facts put above `t`, or below it when the type is signed, counts with the
 range its definition gives from the types of its operands alone.
+The range of a block param with at most 8 edges covers the ranges of what they pass, each at the end
+of its edge's source. An edge that passes the param itself plus a constant, by a trapping sum or by a
+`.wrap` one whose exact result fits, is left out: when every such constant is `>= 0` the param keeps the
+lower end, when every one is `<= 0` the upper end, by induction over the steps of the loop; the other end
+is that of the type. A value asked for while its own range is computed counts with its type.
 
 **L6. Raw pointers through block params.** An access through a raw pointer that is loaded, returned
 by a call, or cast from a constant int is the program's own claim (`unsafe`), as before. A block
@@ -77,7 +94,30 @@ stage `late`.
 
 A text of level `opt` the audit refuses (`stave ir build` of a hand-made text) gets no proofs.
 
-## 3. Combined loads
+## 3. Parts of made slices
+
+**F1.** What reads the `slice.ptr` or `slice.len` of a `slice.make` reads the operand instead, through as many
+steps as there are. The bounds audit ties a guard to its slice through these parts, so this runs behind it and
+nowhere before. The slice stays where a call, a return, a block param, or an aggregate needs the pair, else D1
+deletes it.
+
+**F2.** The type stays: a part whose operand has another type is not replaced; a `slice.ptr` then becomes a `cast`
+of the pointer. A constant length goes only into an instruction that reads a value beside it, and into the
+operands of terminators and edges: elsewhere the type of a constant would be lost.
+
+**F3.** No check, trap, or access is moved, added, or removed.
+
+## 4. Addresses of aggregates
+
+**A1.** What reads an `addr.elem` reads the one of the same type, base, and index that dominates it instead. This
+is not done before the audit, which asks for a guard in front of every address that is accessed: a dominating
+address may have none, because it is only the end of a range.
+
+**A2.** Only addresses of elements that are a struct, an enum, a tuple, or an array. The access itself takes a scale
+of 1, 2, 4, or 8 bytes on both CPUs, so the address of a scalar costs nothing twice, and a register over
+blocks once.
+
+## 5. Combined loads
 
 **C1.** The root is an `or`, `xor`, `add` or `add.wrap` of an unsigned type of 16, 32 or 64 bits. From
 it a tree goes through the same operations, `shl` by a constant multiple of 8, and unsigned casts that
@@ -97,7 +137,16 @@ needs no alignment, `bswap` for the second form of C2, and a widening cast when 
 is wider. The number of rows of a body only falls. No type is looked up by a later step in stored
 order, so the new types are appended.
 
-## 4. Strings of the image
+## 6. Dead rows
+
+**D1.** Last in the step, an instruction that is removable (K2 in [opt-passes.md](opt-passes.md)) and whose
+result nothing reads is deleted, and then the ones only it read, until none is left. What reads a value is
+an instruction, a terminator, and an argument of an edge. Params stay, also those only a cycle reads.
+Before the audit such a row had a reader: a check that was proved, a byte load that was combined.
+
+**D2.** Instructions that may trap, write, call, or load are not removable, so no trap and no access goes.
+
+## 7. Strings of the image
 
 Behind the late step the x86-64 back end writes a string literal only when an operand of a live
 instruction, a target argument, or a static names it. The numbers of the strings do not change. Code

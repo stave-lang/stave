@@ -23,7 +23,8 @@ def addFlags (wd : X64.Width) (a b : SymExpr) : SymFlags :=
   match wd with
   | .d | .q => ⟨some (.addCarry (awOf wd) a b), none, none, some (.cmp .eq (awOf wd) r (.const 0#64)),
       some (.bit (awOf wd) r ((awOf wd).bits - 1)), some (.addOv (awOf wd) a b)⟩
-  | .b | .w => ⟨none, none, none, some (.cmp .eq .w (zextE wd r) (.const 0#64)), none, some (Leaf.ovNarrow .add wd.bits a b)⟩
+  | .b | .w => ⟨some (.cmp .ult .w (.const (BitVec.ofNat 64 (2 ^ wd.bits - 1))) r), none, none,
+      some (.cmp .eq .w (zextE wd r) (.const 0#64)), none, some (Leaf.ovNarrow .add wd.bits a b)⟩
 
 def subFlags (wd : X64.Width) (a b : SymExpr) : SymFlags :=
   if b = .const 0#64 then zeroFlags wd a else

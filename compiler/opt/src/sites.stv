@@ -48,7 +48,8 @@ pub fn build(m: &mut model.Module, p: &expand.Plan, cl: &clean.Classes, sums: si
     if o.blk_tkind.len() != 1 || o.blk_tkind.as_slice()[0] != model.TM_RET { return s; }
     s.site = p.site;
     s.take(o);
-    if s.sums.on() { s.place = sitesum.Place.of(&*m, p.site); }
+    if s.sums.on() { s.place = sitesum.Place.in_body(&*m, o, 0); }
+    if s.place.block == NONE { s.sums = sitesum.Sums.only(p.site); }
     return s;
 }
 

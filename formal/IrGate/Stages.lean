@@ -50,8 +50,8 @@ def scalar (name : String) : Rung := ({ plain := Scalar.firm, wide := Scalar.sta
 def loops (name : String) : Rung := (Rung.alone Loops.stage ⟨fun _ _ _ => rfl, fun _ _ _ => rfl⟩ Loops.check_near).called name
 def late : Rung := { plain := Late.sureStage, wide := Late.stage, kin := some ⟨Late.kin⟩, owns := some ⟨owns_of Late.sober⟩ }
 
-def rungs : List Rung := [elide, calls, part "tidy", load "load", slot "slot", part "mem", scalar "scalar", loops "unroll", loops "unswitch", loops "loops",
-  load "load2", slot "slot2", part "mem2", scalar "scalar2", part "site", arms, base, late]
+def rungs : List Rung := [elide, calls.called "calls1", part "clean1", calls, part "tidy", load "load", slot "slot", part "mem", scalar "scalar", loops "unroll", loops "unswitch", loops "hoist", loops "loops",
+  load "load2", slot "slot2", part "mem2", scalar "scalar2", part "site", arms, base, late, base.called "swept"]
 
 def stages : List Stage := rungs.map (·.plain)
 def wide : List Stage := rungs.map (·.wide)
@@ -72,7 +72,7 @@ theorem roomOnly_right (name : String) : (roomOnly name).Right := ⟨⟨fun _ _ 
 theorem rungs_right : ∀ r ∈ rungs, r.Right := by
   intro r h
   simp only [rungs, List.mem_cons, List.not_mem_nil, or_false] at h
-  rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
     first | exact elide_right | exact late_right | exact ⟨⟨fun _ _ _ => rfl, fun _ _ _ => rfl⟩, Opt.Load.sober.door⟩ | exact Rung.Right.leaning.called _ | exact Rung.Right.leaning | exact ⟨⟨fun _ _ _ => rfl, fun _ _ _ => rfl⟩, fun _ _ _ _ => rfl⟩
 
 theorem plains {rs : List Rung} (h : ∀ r ∈ rs, r.Right) : ∀ s ∈ rs.map (·.plain), s.Plain := by

@@ -1,0 +1,87 @@
+import clean;
+import walk;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const BY_MASK: [u16; 7] = [0, term.IR_T_KW_LT, term.IR_T_KW_EQ, term.IR_T_KW_LE, term.IR_T_KW_GT, term.IR_T_KW_NE, term.IR_T_KW_GE];
+
+pub struct Reads {
+    pub def: vec.Vec<u32>,
+    pub uses: vec.Vec<u32>,
+    pub home: vec.Vec<u32>,
+}
+
+impl Reads {
+    fn reads(&mut self, b: &clean.Body, lo: u32, n: u32) {
+        for x in lo as usize..(lo + n) as usize {
+            if b.ok.as_slice()[x] != model.O_VALUE { continue; }
+            let v = b.oi.as_slice()[x] as usize;
+            let n = self.uses.as_slice()[v];
+            self.uses.as_mut_slice()[v] = n + 1;
+        }
+    }
+
+    pub fn count(&mut self, b: &clean.Body) {
+        let nv = b.rk.len();
+        col.refill(&mut self.def, nv, NONE);
+        col.refill(&mut self.uses, nv, 0u32);
+        col.refill(&mut self.home, nv, NONE);
+        for x in 0..b.live.len() {
+            if !b.live.as_slice()[x] { continue; }
+            let plo = b.p_lo.as_slice()[x] as usize;
+            for j in plo..plo + b.p_n.as_slice()[x] as usize {
+                self.home.as_mut_slice()[b.pv.as_slice()[j] as usize] = x as% u32;
+            }
+            let lo = b.l_lo.as_slice()[x] as usize;
+            for j in lo..lo + b.l_n.as_slice()[x] as usize {
+                let i = b.il.as_slice()[j] as usize;
+                if !b.i_live.as_slice()[i] { continue; }
+                let r = b.i_res.as_slice()[i];
+                if r != NONE { self.def.as_mut_slice()[r as usize] = i as% u32; }
+                self.reads(b, b.i_lo.as_slice()[i], b.i_n.as_slice()[i]);
+            }
+            if b.top.as_slice()[x] != NONE { self.reads(b, b.top.as_slice()[x], 1); }
+            let glo = b.g_lo.as_slice()[x] as usize;
+            for t in glo..glo + b.g_n.as_slice()[x] as usize {
+                self.reads(b, b.t_lo.as_slice()[t], b.t_n.as_slice()[t]);
+            }
+        }
+    }
+
+    pub fn read(&mut self, v: u32) {
+        let n = self.uses.as_slice()[v as usize];
+        self.uses.as_mut_slice()[v as usize] = n + 1;
+    }
+
+    pub fn unread(&mut self, v: u32) {
+        let n = self.uses.as_slice()[v as usize];
+        self.uses.as_mut_slice()[v as usize] = n - 1;
+    }
+
+    pub fn fit(&mut self, b: &clean.Body) {
+        let nv = b.rk.len();
+        walk.fit(&mut self.def, nv, NONE);
+        walk.fit(&mut self.uses, nv, 0u32);
+        walk.fit(&mut self.home, nv, NONE);
+    }
+
+    pub fn def_of(&self, b: &clean.Body, x: usize) -> u32 {
+        if b.ok.as_slice()[x] != model.O_VALUE { return NONE; }
+        let v = b.oi.as_slice()[x] as usize;
+        let d = if v < self.def.len() then self.def.as_slice()[v] else NONE;
+        return if d != NONE && b.i_live.as_slice()[d as usize] then d else NONE;
+    }
+
+    pub fn turn(&self, b: &mut clean.Body, m: &model.Module, x: usize) -> bool {
+        let d = self.def_of(&*b, x);
+        if d == NONE || self.uses.as_slice()[b.oi.as_slice()[x] as usize] != 1 { return false; }
+        let r = walk.relation(b.i_op.as_slice()[d as usize]);
+        if r == 0 || !walk.ordered(m, &*b, b.i_lo.as_slice()[d as usize] as usize) { return false; }
+        b.i_op.as_mut_slice()[d as usize] = BY_MASK[(walk.ANY & ~r) as usize];
+        return true;
+    }
+}

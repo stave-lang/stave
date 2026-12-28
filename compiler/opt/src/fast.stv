@@ -1,0 +1,599 @@
+import clean;
+import flow;
+import grow;
+import phase;
+import shape;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const MOST_ROWS: u32 = 400;
+const MOST_TESTS: usize = 8;
+const DEPTH: u32 = 4;
+const STEPS: u32 = 8;
+const CLIMB: u32 = 32;
+const PART: i64 = 1048576;
+const FAR: i64 = 1099511627776;
+const NEST: u32 = 5;
+
+const T_NONE: u8 = 0;
+const T_SURE: u8 = 1;
+const T_LESS: u8 = 2;
+
+struct End {
+    ok: bool,
+    v: u32,
+    c: i64,
+}
+
+impl Copy for End {}
+
+const NO_END: End = End.{ ok: false, v: NONE, c: 0 };
+
+struct Opnd {
+    k: u8,
+    id: u32,
+}
+
+impl Copy for Opnd {}
+
+const NO_OPND: Opnd = Opnd.{ k: 255, id: NONE };
+
+struct Len {
+    of: bool,
+    o: Opnd,
+}
+
+impl Copy for Len {}
+
+struct Test {
+    kind: u8,
+    top: End,
+    n: Len,
+}
+
+impl Copy for Test {}
+
+const NO_TEST: Test = Test.{ kind: T_NONE, top: NO_END, n: Len.{ of: false, o: NO_OPND } };
+
+fn same(x: Opnd, y: Opnd) -> bool {
+    return x.k == y.k && x.id == y.id;
+}
+
+fn at_const(c: i64) -> End {
+    return End.{ ok: c > 0 - FAR && c < FAR, v: NONE, c: c };
+}
+
+fn plus(e: End, c: i64) -> End {
+    if !e.ok || c <= 0 - FAR || c >= FAR { return NO_END; }
+    let s = e.c + c;
+    return End.{ ok: s > 0 - FAR && s < FAR, v: e.v, c: s };
+}
+
+fn most(x: i64, y: i64) -> i64 {
+    return if x < y then y else x;
+}
+
+view struct Look {
+    b: &clean.Body,
+    m: &model.Module,
+    fl: &flow.Flow,
+    us: &shape.Uses,
+    mv: &shape.Moves,
+    caps: &[i64],
+    l: u32,
+}
+
+struct Seen {
+    ok: bool,
+    x: Opnd,
+    c: i64,
+    at: u32,
+}
+
+impl Copy for Seen {}
+
+const NOT_SEEN: Seen = Seen.{ ok: false, x: NO_OPND, c: 0, at: NONE };
+
+fn listed_cast(op: u16) -> bool {
+    return op == term.IR_T_KW_CAST || op == term.IR_T_CAST_DOT_WRAP;
+}
+
+impl Look {
+    fn opnd(&self, x: usize) -> Opnd {
+        return Opnd.{ k: self.b.ok[x], id: self.b.oi[x] };
+    }
+
+    fn outer(&self, v: u32) -> bool {
+        return !self.us.varies(self.fl, self.l, v);
+    }
+
+    fn is_outer(&self, o: Opnd) -> bool {
+        return o.k == model.O_CONST || (o.k == model.O_VALUE && self.outer(o.id));
+    }
+
+    fn fixed(&self, o: Opnd) -> bool {
+        return o.k == model.O_VALUE && self.outer(o.id);
+    }
+
+    fn def(&self, o: Opnd) -> u32 {
+        return if o.k == model.O_VALUE && (o.id as usize) < self.mv.def.len() then self.mv.def[o.id as usize] else NONE;
+    }
+
+    fn number(&self, o: Opnd) -> End {
+        if o.k != model.O_CONST || self.b.ck[o.id as usize] != model.C_INT { return NO_END; }
+        let (hi, lo) = self.b.w.value(&self.m.wide, self.b.cb[o.id as usize] as% u32);
+        return if hi == 0 && lo < FAR as% u64 then at_const(lo as% i64) else NO_END;
+    }
+
+    fn bits(&self, v: u32) -> u32 {
+        let c = vtypes.classify(self.m, self.b.vty(v));
+        return if c.k == vtypes.K_INT && !c.signed then c.bits else 0;
+    }
+
+    fn alike(&self, x: Len, y: Len) -> bool {
+        let (kx, ky) = (self.number(x.o), self.number(y.o));
+        return x.of == y.of && (same(x.o, y.o) || (kx.ok && ky.ok && kx.c == ky.c));
+    }
+
+    fn args(&self, i: u32) -> (Opnd, Opnd) {
+        let lo = self.b.i_lo[i as usize] as usize;
+        return (self.opnd(lo), if self.b.i_n[i as usize] == 2 then self.opnd(lo + 1) else NO_OPND);
+    }
+
+    fn strip(&self, o: Opnd) -> (Opnd, i64) {
+        let mut x = o;
+        let mut c: i64 = 0;
+        for _ in 0..DEPTH {
+            let d = self.def(x);
+            if d == NONE || self.b.i_n[d as usize] != 2 { break; }
+            let op = self.b.i_op[d as usize];
+            let (p, q) = self.args(d);
+            let (kp, kq) = (self.number(p), self.number(q));
+            if op == term.IR_T_KW_ADD && kq.ok && c < FAR {
+                x = p;
+                c = c + kq.c;
+            } else if op == term.IR_T_KW_ADD && kp.ok && c < FAR {
+                x = q;
+                c = c + kp.c;
+            } else if op == term.IR_T_KW_SUB && kq.ok && c > 0 - FAR {
+                x = p;
+                c = c - kq.c;
+            } else {
+                break;
+            }
+        }
+        return (x, c);
+    }
+
+    fn by_type(&self, v: u32) -> End {
+        let n = self.bits(v);
+        return if n == 0 || n > 16 then NO_END else at_const((1i64 << n as i64) - 1);
+    }
+
+    fn told(&self, p: u32, yes: bool, o: Opnd) -> (bool, Opnd, i64) {
+        let no = (false, NO_OPND, 0i64);
+        let d = self.def(self.opnd(self.b.top[p as usize] as usize));
+        if d == NONE || self.b.i_n[d as usize] != 2 { return no; }
+        let op = self.b.i_op[d as usize];
+        let (x, y) = self.args(d);
+        let (sx, cx) = self.strip(x);
+        let left = same(sx, o);
+        let (sy, cy) = if left then (y, 0i64) else self.strip(y);
+        if !left && !same(sy, o) { return no; }
+        let lt = op == term.IR_T_KW_LT;
+        let ge = op == term.IR_T_KW_GE;
+        let le = op == term.IR_T_KW_LE;
+        let gt = op == term.IR_T_KW_GT;
+        if left {
+            if (lt && yes) || (ge && !yes) { return (true, y, 0 - 1 - cx); }
+            if (le && yes) || (gt && !yes) { return (true, y, 0 - cx); }
+            return no;
+        }
+        if (gt && yes) || (le && !yes) { return (true, x, 0 - 1 - cy); }
+        if (ge && yes) || (lt && !yes) { return (true, x, 0 - cy); }
+        return no;
+    }
+
+    fn climb(&self, o: Opnd, at: u32) -> Seen {
+        let fl = self.fl;
+        let last = if self.l == NONE then NONE else fl.head[self.l as usize];
+        let mut first = NOT_SEEN;
+        let mut y = at;
+        for _ in 0..CLIMB {
+            let ps = fl.preds(y);
+            if ps.len() == 1 {
+                let t = ps[0];
+                let p = fl.src[t as usize];
+                let g = self.b.g_lo[p as usize];
+                if self.b.tk[p as usize] == model.TM_CBR && self.b.t_blk[g as usize] != self.b.t_blk[g as usize + 1] {
+                    let (ok, x, c) = self.told(p, t == g, o);
+                    if ok {
+                        let s = Seen.{ ok: true, x: x, c: c, at: p };
+                        if self.ends(x) { return s; }
+                        if !first.ok { first = s; }
+                    }
+                }
+            }
+            if y == last { break; }
+            let up = fl.idom(y);
+            if up == NONE || up == y { break; }
+            y = up;
+        }
+        return first;
+    }
+
+    fn ends(&self, x: Opnd) -> bool {
+        return self.number(x).ok || (self.l != NONE && x.k == model.O_VALUE && self.outer(x.id));
+    }
+
+    fn top(&self, o: Opnd, at: u32) -> End {
+        let mut x = o;
+        let mut c: i64 = 0;
+        let mut y = at;
+        for _ in 0..STEPS {
+            if x.k == model.O_CONST { return plus(self.number(x), c); }
+            if x.k != model.O_VALUE || c <= 0 - FAR || c >= FAR { return NO_END; }
+            if self.l != NONE && self.outer(x.id) { return End.{ ok: true, v: x.id, c: c }; }
+            if self.bits(x.id) == 0 { return NO_END; }
+            if (x.id as usize) < self.caps.len() && self.caps[x.id as usize] < FAR { return plus(at_const(self.caps[x.id as usize]), c); }
+            let (z, k) = self.strip(x);
+            if !same(z, x) {
+                x = z;
+                c = c + k;
+                continue;
+            }
+            let d = self.def(x);
+            if d != NONE && self.b.i_n[d as usize] == 1 && listed_cast(self.b.i_op[d as usize]) {
+                let from_v = self.args(d).0;
+                if from_v.k != model.O_VALUE || self.bits(from_v.id) == 0 || self.bits(from_v.id) > self.bits(x.id) { return NO_END; }
+                x = from_v;
+                continue;
+            }
+            let s = self.climb(x, y);
+            if !s.ok { return plus(self.by_type(x.id), c); }
+            x = s.x;
+            c = c + s.c;
+            y = s.at;
+        }
+        return NO_END;
+    }
+
+    fn cap(&self, i: u32, at: u32) -> i64 {
+        let op = self.b.i_op[i as usize];
+        let v = self.b.i_res[i as usize];
+        if self.b.i_n[i as usize] != 2 || v == NONE || self.bits(v) == 0 { return FAR; }
+        let (x, y) = self.args(i);
+        let (kx, ky) = (self.number(x), self.number(y));
+        if op == term.IR_T_KW_AND { return if ky.ok then ky.c else if kx.ok then kx.c else FAR; }
+        if op == term.IR_T_KW_REM { return if ky.ok && ky.c > 0 then ky.c - 1 else FAR; }
+        let sum = op == term.IR_T_KW_ADD && !kx.ok && !ky.ok;
+        let shr = op == term.IR_T_KW_SHR && ky.ok && ky.c < 64;
+        if !sum && !shr && op != term.IR_T_KW_MUL { return FAR; }
+        let e = self.top(x, at);
+        let known = e.ok && e.v == NONE && e.c >= 0;
+        if shr {
+            let left = self.bits(v) as i64 - ky.c;
+            return if known then e.c >> ky.c else if left > 0 && left < 40 then (1i64 << left) - 1 else FAR;
+        }
+        if !known { return FAR; }
+        let f = self.top(y, at);
+        if !f.ok || f.v != NONE || f.c < 0 { return FAR; }
+        if sum { return e.c + f.c; }
+        return if e.c < PART && f.c < PART then e.c * f.c else FAR;
+    }
+
+    fn len_of(&self, o: Opnd) -> (bool, Len) {
+        let mut x = o;
+        for _ in 0..DEPTH {
+            if self.is_outer(x) { return (true, Len.{ of: false, o: x }); }
+            let d = self.def(x);
+            if d == NONE || self.b.i_op[d as usize] != term.IR_T_SLICE_DOT_LEN { break; }
+            let (s, _) = self.args(d);
+            if self.is_outer(s) { return (true, Len.{ of: true, o: s }); }
+            let e = self.def(s);
+            if e == NONE || self.b.i_op[e as usize] != term.IR_T_SLICE_DOT_MAKE { break; }
+            x = self.opnd(self.b.i_lo[e as usize] as usize + 1);
+        }
+        return (false, Len.{ of: false, o: NO_OPND });
+    }
+
+    fn is_len(&self, v: u32, n: Len) -> bool {
+        let o = Opnd.{ k: model.O_VALUE, id: v };
+        if !n.of { return v != NONE && same(o, n.o); }
+        let d = self.def(o);
+        return d != NONE && self.b.i_op[d as usize] == term.IR_T_SLICE_DOT_LEN && same(self.args(d).0, n.o);
+    }
+
+    fn judge(&self, i: u32, x: u32) -> Test {
+        let (at, len) = self.args(i);
+        let (ok, n) = self.len_of(len);
+        if !ok || self.fixed(at) || (n.o.k == model.O_CONST && !self.number(n.o).ok) { return NO_TEST; }
+        let e = self.top(at, x);
+        if !e.ok { return NO_TEST; }
+        let k = self.number(n.o);
+        let numbers = e.v == NONE && !n.of && k.ok;
+        if numbers && e.c >= k.c { return NO_TEST; }
+        let sure = numbers || (e.c < 0 && e.v != NONE && self.is_len(e.v, n));
+        return Test.{ kind: if sure then T_SURE else T_LESS, top: e, n: n };
+    }
+
+    fn calls(&self, cx: &phase.Cx, bs: &[u32]) -> bool {
+        for k in 0..bs.len() {
+            let lo = self.b.l_lo[bs[k] as usize] as usize;
+            for j in lo..lo + self.b.l_n[bs[k] as usize] as usize {
+                let i = self.b.il[j] as usize;
+                if self.b.i_live[i] && self.b.i_op[i] == term.IR_T_KW_CALL && !cx.sites.is_site(self.b, i) { return true; }
+            }
+        }
+        return false;
+    }
+}
+
+fn put(k: &Look, ts: &mut vec.Vec<Test>, t: Test) {
+    for j in 0..ts.len() {
+        let u = ts[j];
+        if u.kind == t.kind && u.top.v == t.top.v && k.alike(u.n, t.n) {
+            ts[j].top.c = most(u.top.c, t.top.c);
+            return;
+        }
+    }
+    ts.push(t);
+}
+
+fn gain(k: &Look, cx: &phase.Cx, w: &mut u64, ts: &mut vec.Vec<Test>) -> u64 {
+    ts.clear();
+    let bs = k.fl.blocks(k.l);
+    if k.b.count(bs) > MOST_ROWS || k.calls(cx, bs) { return 0; }
+    let mut got: u64 = 0;
+    for j in 0..bs.len() {
+        let x = bs[j];
+        let deep = k.fl.depth[k.fl.of[x as usize] as usize];
+        let lo = k.b.l_lo[x as usize] as usize;
+        for y in lo..lo + k.b.l_n[x as usize] as usize {
+            let i = k.b.il[y];
+            *w = *w + 1;
+            if !k.b.i_live[i as usize] || k.b.i_op[i as usize] != term.IR_T_CHECK_DOT_BOUNDS { continue; }
+            let t = k.judge(i, x);
+            if t.kind != T_LESS { continue; }
+            put(k, ts, t);
+            if ts.len() > MOST_TESTS { return 0; }
+            got = got + (1u64 << (3 * (if deep < NEST then deep else NEST)) as u64);
+        }
+    }
+    return got;
+}
+
+struct Maker {
+    list: vec.Vec<u32>,
+    lens: vec.Vec<(u32, u32)>,
+    size: u32,
+    yes: u32,
+    at: u32,
+}
+
+impl Maker {
+    fn row(&mut self, b: &mut clean.Body, op: u16, ty: u32, x: Opnd, y: Opnd) -> Opnd {
+        let args = [(x.k, x.id), (y.k, y.id)];
+        let (i, v) = b.add_ins(op, NONE, ty, &args[0..(if y.k == NO_OPND.k then 1usize else 2usize)], NONE);
+        self.list.push(i);
+        return Opnd.{ k: model.O_VALUE, id: v };
+    }
+
+    fn number(&self, b: &mut clean.Body, cx: &phase.Cx, c: u64) -> Opnd {
+        return Opnd.{ k: model.O_CONST, id: b.new_int(cx.m, cx.ix, 0, c) };
+    }
+
+    fn sized(&mut self, b: &mut clean.Body, v: u32) -> Opnd {
+        let o = Opnd.{ k: model.O_VALUE, id: v };
+        return if b.vty(v) == self.size then o else self.row(b, term.IR_T_KW_CAST, self.size, o, NO_OPND);
+    }
+
+    fn len(&mut self, b: &mut clean.Body, n: Len) -> Opnd {
+        if !n.of { return n.o; }
+        for j in 0..self.lens.len() {
+            if self.lens[j].0 == n.o.id { return Opnd.{ k: model.O_VALUE, id: self.lens[j].1 }; }
+        }
+        let v = self.row(b, term.IR_T_SLICE_DOT_LEN, self.size, n.o, NO_OPND);
+        self.lens.push((n.o.id, v.id));
+        return v;
+    }
+
+    fn turn(&mut self, b: &mut clean.Body, op: u16, x: Opnd, y: Opnd, slow: u32) {
+        let v = self.row(b, op, self.yes, x, y);
+        let on = b.push_row(v.k, v.id);
+        let next = b.add_block();
+        let _ = b.set_cbr(self.at, on, next, slow);
+        b.set_code(self.at, self.list.as_slice());
+        self.list.clear();
+        self.at = next;
+    }
+
+    fn less(&mut self, b: &mut clean.Body, cx: &phase.Cx, e: End, n: Opnd, slow: u32) {
+        if e.v == NONE {
+            let c = self.number(b, cx, most(e.c, 0) as% u64);
+            self.turn(b, term.IR_T_KW_LT, c, n, slow);
+            return;
+        }
+        let x = self.sized(b, e.v);
+        if e.c < 0 {
+            self.turn(b, term.IR_T_KW_LE, x, n, slow);
+            return;
+        }
+        let mut y = n;
+        if e.c > 0 {
+            let c = self.number(b, cx, e.c as% u64);
+            y = self.row(b, term.IR_T_SUB_DOT_SAT, self.size, n, c);
+        }
+        self.turn(b, term.IR_T_KW_LT, x, y, slow);
+    }
+
+    fn build(&mut self, b: &mut clean.Body, cx: &phase.Cx, t: Test, slow: u32) {
+        let n = self.len(b, t.n);
+        self.less(b, cx, t.top, n, slow);
+    }
+}
+
+fn into(b: &mut clean.Body, x: u32, to: u32, way: u32) {
+    let t = b.set_br(x, to);
+    let lo = b.t_lo[way as usize];
+    for j in lo..lo + b.t_n[way as usize] {
+        let k = b.ok[j as usize];
+        let i = b.oi[j as usize];
+        b.add_arg(t, k, i);
+    }
+}
+
+fn split(b: &mut clean.Body, cx: &phase.Cx, fl: &flow.Flow, us: &mut shape.Uses, map: &mut grow.CopyMap, l: u32, ts: &[Test], size: u32, yes: u32) {
+    let h = fl.head[l as usize];
+    let p = fl.pre[l as usize];
+    let way = shape.way_in(&*b, fl, l);
+    b.copy_blocks(fl.blocks(l), map);
+    shape.twin_exits(&*b, fl, &*map, us, l);
+    let slow = b.add_block();
+    into(b, slow, map.block(h), way);
+    let mut k = Maker.{ list: vec.Vec::<u32>.new(), lens: vec.Vec::<(u32, u32)>.new(), size: size, yes: yes, at: p };
+    let lo = b.l_lo[p as usize] as usize;
+    k.list.extend_from_slice(&b.il.as_slice()[lo..lo + b.l_n[p as usize] as usize]);
+    for j in 0..ts.len() {
+        k.build(b, cx, ts[j], slow);
+    }
+    into(b, k.at, h, way);
+}
+
+fn limits(b: &clean.Body, m: &model.Module, fl: &flow.Flow, us: &shape.Uses, mv: &shape.Moves) -> vec.Vec<i64> {
+    let mut out = col.filled(b.rk.len(), FAR);
+    let rpo = fl.rpo();
+    for k in 0..rpo.len() {
+        let x = rpo[k];
+        if fl.of[x as usize] == NONE { continue; }
+        let lo = b.l_lo[x as usize] as usize;
+        for j in lo..lo + b.l_n[x as usize] as usize {
+            let i = b.il[j];
+            if !b.i_live[i as usize] { continue; }
+            let c = Look.{ b: b, m: m, fl: fl, us: us, mv: mv, caps: out.as_slice(), l: NONE }.cap(i, x);
+            if c >= 0 && c < FAR { out[b.i_res[i as usize] as usize] = c; }
+        }
+    }
+    return out;
+}
+
+fn has_check(b: &clean.Body, fl: &flow.Flow) -> (bool, u32) {
+    let rpo = fl.rpo();
+    for k in 0..rpo.len() {
+        let x = rpo[k] as usize;
+        if fl.of[x] == NONE { continue; }
+        let lo = b.l_lo[x] as usize;
+        for j in lo..lo + b.l_n[x] as usize {
+            let i = b.il[j] as usize;
+            if !b.i_live[i] || b.i_op[i] != term.IR_T_CHECK_DOT_BOUNDS { continue; }
+            let at = b.i_lo[i] as usize;
+            for y in at..at + 2 {
+                if b.ok[y] == model.O_VALUE { return (true, b.vty(b.oi[y])); }
+            }
+        }
+    }
+    return (false, NONE);
+}
+
+fn bool_type(m: &model.Module) -> u32 {
+    for t in 0..m.types.len() {
+        if m.types.tag_of(t as% u32) == types.TK_BOOL { return t as% u32; }
+    }
+    return NONE;
+}
+
+struct Pick {
+    l: u32,
+    tests: vec.Vec<Test>,
+    rows: vec.Vec<u32>,
+}
+
+impl Pick {
+    fn hold(&mut self, b: &mut clean.Body, fl: &flow.Flow, us: &mut shape.Uses) {
+        let p = fl.pre[self.l as usize];
+        for j in 0..self.tests.len() {
+            let t = self.tests[j];
+            let top = if t.top.v == NONE then NO_OPND else Opnd.{ k: model.O_VALUE, id: t.top.v };
+            for o in [top, t.n.o] {
+                let at = if o.k == model.O_VALUE then b.push_row(o.k, o.id) else NONE;
+                if at != NONE { us.note(&*b, fl, at, p, fl.of[p as usize]); }
+                self.rows.push(at);
+            }
+        }
+    }
+
+    fn read(&mut self, b: &clean.Body) {
+        for j in 0..self.tests.len() {
+            let r = self.rows[2 * j];
+            if r != NONE { self.tests[j].top.v = b.oi[r as usize]; }
+            let n = self.rows[2 * j + 1];
+            if n != NONE { self.tests[j].n.o.id = b.oi[n as usize]; }
+        }
+    }
+}
+
+pub fn run(b: &mut clean.Body, cx: &phase.Cx, w: &mut phase.Work) -> bool {
+    let fl = &w.flow;
+    let (found, size) = has_check(&*b, fl);
+    let yes = if found then bool_type(cx.m) else NONE;
+    if yes == NONE { return false; }
+    w.uses.homes(&*b, fl);
+    w.moves.begin(&*b, fl);
+    let caps = limits(&*b, cx.m, fl, &w.uses, &w.moves);
+    let n = fl.loops();
+    let mut own = vec.Vec::<u64>.new();
+    let mut sets = vec.Vec::<vec.Vec<Test>>.new();
+    for l in 0..n {
+        let mut ts = vec.Vec::<Test>.new();
+        let look = Look.{ b: &*b, m: cx.m, fl: fl, us: &w.uses, mv: &w.moves, caps: caps.as_slice(), l: l };
+        own.push(if fl.pre[l as usize] == NONE then 0 else gain(&look, cx, &mut w.steps, &mut ts));
+        sets.push(ts);
+    }
+    let mut best = vec.Vec.from_slice(own.as_slice());
+    let mut under = col.filled(n as usize, 0u64);
+    let mut k = n as usize;
+    while k > 0 {
+        k = k - 1;
+        if under[k] > best[k] { best[k] = under[k]; }
+        let up = fl.parent[k];
+        if up != NONE { under[up as usize] = under[up as usize] + best[k]; }
+    }
+    let mut picks = vec.Vec::<Pick>.new();
+    let mut done = col.filled(n as usize, false);
+    col.refill(&mut w.uses.want, n as usize, false);
+    for j in 0..n as usize {
+        let up = fl.parent[j];
+        if up != NONE && done[up as usize] {
+            done[j] = true;
+            continue;
+        }
+        if own[j] == 0 || own[j] < under[j] { continue; }
+        let more = b.count(fl.blocks(j as% u32));
+        if more > w.grow_left { continue; }
+        w.grow_left = w.grow_left - more;
+        done[j] = true;
+        w.uses.want[j] = true;
+        picks.push(Pick.{ l: j as% u32, tests: vec.Vec.from_slice(sets[j].as_slice()), rows: vec.Vec::<u32>.new() });
+    }
+    if picks.len() == 0 { return false; }
+    w.uses.outside(&*b, fl);
+    for j in 0..picks.len() {
+        picks[j].hold(b, fl, &mut w.uses);
+    }
+    let mut changed = false;
+    for j in 0..picks.len() {
+        let l = picks[j].l;
+        if !w.uses.close(b, fl, l) { continue; }
+        picks[j].read(&*b);
+        split(b, cx, fl, &mut w.uses, &mut w.map, l, picks[j].tests.as_slice(), size, yes);
+        changed = true;
+    }
+    return changed;
+}

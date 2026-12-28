@@ -678,9 +678,11 @@ Outputs and statuses of the code-generating commands:
     (rule P3), on a `release checked` FILE, canonicalized before the first round, and prints the
     module at level `opt` on stdout in the file's form (preserving the stack section). `--dump=inline`
     prints decision tables (`--passes=base`: usage error); `--dump-phase=PHASE` prints after that phase:
-    `inline`, a stop inside the last clean-up (`tidy load slot mem scalar unroll unswitch loops load2
-    slot2 mem2 scalar2 site`, opt-passes.md H7), `clean`, `base`, or `late` (all but `base` and `late` require
-    `--passes=full`; `late` prints the module behind the late step, which the bounds audit does not read);
+    `inline`, a stop inside the last clean-up (`tidy load slot mem scalar unroll unswitch hoist loops
+    load2 slot2 mem2 scalar2 site`, opt-passes.md H7), `clean`, `inlineR` or `cleanR` for round `R` (a round that is not run:
+    usage error), `base`, `proved`, or `late` (all but `base`, `proved`, and `late` require `--passes=full`; `proved`
+    prints the module with the proofs of the audit applied, `late` the one behind the whole late step; the bounds audit
+    reads neither);
     `--off LIST` reads the file LIST and switches the phases of the merged body off for its fns: one `@ID` per
     line in the order of the module, as `--dump=off` writes it (another line: exit 2; `--passes=base`: usage
     error); `--verify-phases` verifies every phase of every

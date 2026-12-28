@@ -267,6 +267,13 @@ fn ccall_argc(name: &[u8]) -> Option<u8> {
     return Option.None;
 }
 
+fn needs_store(m: &model.Module, clobber: u32, read: u32) -> bool {
+    if clobber == NONE || clobber > read { return false; }
+    if clobber < read { return true; }
+    let op = m.ins_op.as_slice()[clobber as usize];
+    return op != tk.IR_T_KW_CALL && op != tk.IR_T_CALL_DOT_IND;
+}
+
 // The instruction at `row` clobbers the caller-saved registers: a call, an intrinsic, or a float
 // `rem` (a call of `fmod`).
 fn clobbering(m: &model.Module, bd: &blocks.Body, tys: &[abi.Ty], vlo: usize, row: usize) -> bool {
@@ -361,6 +368,8 @@ pub struct Analysis {
     reads_first: vec.Vec<bool>,
     flush_after: vec.Vec<u32>,
     want: vec.Vec<bool>,
+    entry_reg: vec.Vec<u8>,
+    pub low: vec.Vec<bool>,
 }
 
 impl Analysis {
@@ -435,7 +444,44 @@ impl Analysis {
             reads_first: vec.Vec::<bool>.new(),
             flush_after: vec.Vec::<u32>.new(),
             want: vec.Vec::<bool>.new(),
+            entry_reg: vec.Vec::<u8>.new(),
+            low: vec.Vec::<bool>.new(),
         };
+    }
+
+    pub fn entry_reg_of(&self, v: usize) -> u8 {
+        if self.full || v >= self.entry_reg.len() || self.reg_of(v) != NO_REG { return NO_REG; }
+        if self.start.as_slice()[v] == self.end.as_slice()[v] && self.last_at.as_slice()[v] == NONE { return NO_REG; }
+        return self.entry_reg.as_slice()[v];
+    }
+
+    pub fn stored_at_entry(&self, v: usize) -> bool {
+        if self.full || v >= self.entry_reg.len() || self.entry_reg.as_slice()[v] == NO_REG { return true; }
+        return self.start.as_slice()[v] != self.end.as_slice()[v];
+    }
+
+    fn entry_regs(&mut self, m: &model.Module, bd: &blocks.Body, tys: &[abi.Ty]) {
+        self.entry_reg.clear();
+        if !self.release || bd.nb == 0 || self.pred_start.as_slice()[1] != self.pred_start.as_slice()[0] { return; }
+        let (p0, np) = bd.params(m, 0);
+        let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
+        let mut ids = vec.Vec::<u32>.with_capacity(np as usize);
+        for k in 0..np {
+            ids.push(m.val_ty.as_slice()[vlo + ((p0 + k) as usize)]);
+        }
+        let mut args = vec.Vec::<abi.Arg>.new();
+        let _ = abi.classify_param_ids(tys, ids.as_slice(), false, &mut args);
+        resize_fill(&mut self.entry_reg, bd.nv, NO_REG);
+        for k in 0..np {
+            let v = (p0 + k) as usize;
+            if v >= bd.nv { continue; }
+            self.entry_reg.as_mut_slice()[v] = match (args.as_slice()[k as usize].loc, self.kind.as_slice()[v]) {
+                (abi.Loc.X(n), Vk.Gpr(_)) => n,
+                (abi.Loc.V(n), Vk.Fpr(_)) => n,
+                (abi.Loc.V(n), Vk.Mem(abi.Ty.Vec(_))) => n,
+                _ => NO_REG,
+            };
+        }
     }
 
     pub fn is_last_use(&self, opnd_idx: usize) -> bool {
@@ -467,6 +513,19 @@ impl Analysis {
         let r = row as usize;
         if r < self.ins_lo || r - self.ins_lo >= self.flush_after.len() { return true; }
         return self.flush_after.as_slice()[r - self.ins_lo] != NONE;
+    }
+
+    pub fn unclobbered_to(&self, row: u32, read: u32) -> bool {
+        let r = row as usize;
+        if read == NONE || r < self.ins_lo || r - self.ins_lo >= self.flush_after.len() { return false; }
+        let c = self.flush_after.as_slice()[r - self.ins_lo];
+        return c == NONE || c > read;
+    }
+
+    pub fn lives_to(&self, v: u32, row: u32) -> bool {
+        let i = v as usize;
+        if i >= self.end.len() || i >= self.last_at.len() || self.start.as_slice()[i] != self.end.as_slice()[i] { return false; }
+        return self.unclobbered_to(row, self.last_at.as_slice()[i]);
     }
 
     fn ancestor(&self, a: usize, b: usize) -> bool {
@@ -1020,8 +1079,9 @@ impl Analysis {
             if v < nv { self.want.as_mut_slice()[v] = self.kind.as_slice()[v].needs_home() && !self.in_place.as_slice()[v]; }
         }
         resize_fill(&mut self.homed, nv, false);
+        self.entry_regs(m, bd, tys);
         for v in 0..nv {
-            if !self.want.as_slice()[v] && self.wants_home(m, bd, release, v) { self.want.as_mut_slice()[v] = true; }
+            if !self.want.as_slice()[v] && self.wants_home(m, bd, tys, release, v) { self.want.as_mut_slice()[v] = true; }
             let located = self.want.as_slice()[v] || self.in_place.as_slice()[v] || self.kind.as_slice()[v].is_slot();
             self.homed.as_mut_slice()[v] = located;
         }
@@ -1301,7 +1361,7 @@ impl Analysis {
         }
     }
 
-    fn wants_home(&self, m: &model.Module, bd: &blocks.Body, release: bool, v: usize) -> bool {
+    fn wants_home(&self, m: &model.Module, bd: &blocks.Body, tys: &[abi.Ty], release: bool, v: usize) -> bool {
         let k = self.kind.as_slice()[v];
         if !k.needs_home() || self.in_place.as_slice()[v] { return false; }
         if self.full { return true; }
@@ -1319,16 +1379,21 @@ impl Analysis {
             let db = self.def_blk.as_slice()[v] as usize;
             if self.is_dead_trampoline(m, bd.f, db) { return false; }
         }
-        if self.def_param_idx.as_slice()[v] != NONE || self.start.as_slice()[v] != self.end.as_slice()[v] { return true; }
-        let d = self.def_inst.as_slice()[v];
+        if self.start.as_slice()[v] != self.end.as_slice()[v] { return true; }
         let u = self.last_at.as_slice()[v];
+        if self.def_param_idx.as_slice()[v] != NONE {
+            if self.stored_at_entry(v) { return true; }
+            let (il, ih) = bd.insts(m, 0);
+            if u == NONE || il == ih { return false; }
+            let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
+            let c = if clobbering(m, bd, tys, vlo, il) then il as% u32 else self.flush_after.as_slice()[il - bd.ilo];
+            return needs_store(m, c, u);
+        }
+        let d = self.def_inst.as_slice()[v];
         if d == NONE || u == NONE || (d as usize) < bd.ilo { return false; }
         let di = (d as usize) - bd.ilo;
         let f = if di < self.flush_after.len() then self.flush_after.as_slice()[di] else NONE;
-        if f == NONE || f > u { return false; }
-        if f < u { return true; }
-        let op = m.ins_op.as_slice()[f as usize];
-        return op != tk.IR_T_KW_CALL && op != tk.IR_T_CALL_DOT_IND;
+        return needs_store(m, f, u);
     }
 
     pub fn single_pred(&self, blk: usize) -> bool {

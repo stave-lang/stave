@@ -56,8 +56,8 @@ code owes:
 | `IrKit` | a checker for one function before and after a pass: search, certificate, verifier, and the theorem about the verifier; exe `irkit` |
 | `IrWf` | a test that an IR module is well formed: typed, each name defined before it is read, layouts that can be; exe `irwf`. `Pair` joins it with a checker for two texts, and `Tool` is the program around it that the checkers share |
 | `IrElide`, `IrCalls`, `IrArms`, `IrBase` | the checkers of four steps, one library each: removed checks, expanded calls, clean-up, slices and repeated work; exes `irelide`, `ircalls`, `irarms`, `irbase` |
-| `IrMem` | the checkers of loads that are used again (`Opt.Load`) and of slots that go away (`Opt.Slot`), and what the checkers of the optimizer's own steps share: places in memory, values known at a meeting of two bodies, `RefinesIn` for a step that takes a slot away. `IrMem.Goals` states what each of these steps has to show, `load_goal` and `slot_goal` show it for the two |
-| `IrScalar`, `IrLoops`, `IrLate` | the checkers of three more steps, one library each: tests that are joined or known on a path, loops that are run one round ahead or joined, late checks that are gone and sums that wrap; `scalar_goal`, `loops_goal`, `Late.closed`; exes `irscalar`, `irloops`, `irlate` |
+| `IrMem` | the checkers of loads that are used again (`Opt.Load`) and of slots that go away (`Opt.Slot`), and what the checkers of the optimizer's own steps share: places in memory, values known at a meeting of two bodies, `RefinesIn` for a step that takes a slot away. `IrMem.Goals` states what each of these steps has to show, `load_goal` and `slot_goal` show it for the two. `Opt.Word` is the checker of the call-site step |
+| `IrScalar`, `IrLoops`, `IrLate` | the checkers of three more steps, one library each: tests that are joined or known on a path, loops that are run one round ahead, copied, or joined, late checks that are gone and sums that wrap; `scalar_goal`, `loops_goal`, `Late.closed`; exes `irscalar`, `irloops`, `irlate` |
 | `IrDrop` | a checker for the step that leaves unreachable functions out of a release program, which has no text of its own: it reads the last text and the rows of the map; exe `irdrop` |
 | `IrCode` | functions of `wcheck.stv`, taken from the IR the compiler makes of them, and that they compute what `Checked` says, plus compositional IR execution rules (`IrCode.Rules`) and fuel-indexed evaluator (`Ir.Eval`); exes `ircode`, `irlean` |
 | `IrGate` | runs the checkers one after the other over all texts of one program, and the theorem about that run; exe `irproof` |
@@ -417,8 +417,8 @@ The model takes each name of a pattern as a declaration of its own.
 ### A checked program (`IrGate`)
 
 The compiler prints a program as text after each step, from the lowered text to the one after the last phase of the
-optimizer. `irproof all` reads the 19 texts of one program and gives each function of each of the 18 steps to the checker of
-that step; `irproof steps` prints the steps in order, each with the text it ends in. `Gate.sound` is about `Gate.full`,
+optimizer. `irproof all` reads the 23 texts of one program and gives each function of each of the 22 steps to the checker of
+that step (the first round has two, `calls1` and `clean1`, and the second round all the others); `irproof steps` prints the steps in order, each with the text it ends in. `Gate.sound` is about `Gate.full`,
 whose report is `Gate.run`. The program itself runs `Gate.summit`, which judges the same rounds faster: a later round looks only
 at the functions that changed since the one before (`Kin`, `Near`). The theorems about its result, so about what
 `irproof` prints, are `told_whole`, `told_loaded` (a loaded program), `told_booted` (a start and then `main`) and `told_session` (calls one after
@@ -447,7 +447,7 @@ another). For both:
 - `Small.apart_sound` is the theorem of a small stage with an assumption, and `Small.put_back` a case in which the
   assumption holds of the text with the old body and not of the text as it was given.
 
-There are six assumptions. None is proved for a program of the corpus.
+There are seven assumptions. None is proved for a program of the corpus.
 
 | Name | What it says | Which functions | What tests it |
 |---|---|---|---|
@@ -457,6 +457,7 @@ There are six assumptions. None is proved for a program of the corpus.
 | `Present` | a parameter `&T` or `&mut T` points to a live region of its size as long as its function runs; only for parameters that `guarded` accepts | the load step reads through such a parameter earlier than the text before did | `irrun --housed` on the texts `ir`, `tidy`, `load`, `loops`, `load2` and `opt` of the programs of `gate/runs.txt` |
 | `Unseen` | nothing but its own name reaches a slot whose address never leaves the function (`privates`), and the outside leaves its bytes alone; for each step, all such slots of the frames below and those of the own frame that the instruction does not name | the load step keeps a value of such a slot over a call or a store, or the slot step takes a slot away | the same |
 | `Spared` | what the outside answers in a memory with extra empty regions of whole pages, it can answer without them | the slot step takes a slot away | the same run asks of each answer that every range it reads, writes or takes away lies in live regions that are no private slots (for `munmap` in whole pages of them). It sees the one answer that was given; that the answer would be the same without the regions is not tested |
+| `Word` | the word of the call-site store lies where the store of the text puts it, in a live region. An instruction that `strong` does not name neither reads nor writes it, and what the outside answers does not depend on it and leaves it alone in both texts. An indirect call enters only a function whose address the text takes | the step `site` took a call-site store away, moved it, or put a constant in place of a read of it | nothing yet: `irrun` does not watch it |
 
 `Held` and `Aimed` speak about runs from a start of the program. For a start in any memory `Held` is false even
 for right programs: `Trial.unwritten_breaks` shows it for a small made-up program that reads a static twice, with a memory in
@@ -470,6 +471,15 @@ region for each slot that is gone. The second verdict is the line `rooms`: `whol
 never makes a program `whole`. `told_roomed_loaded` is its theorem. It speaks of a start whose memory has the spare regions, and of runs whose
 calls nest no deeper than those regions allow; for a deeper run (`Deep`; `Deep.shallow` says when there is none) it says nothing. There is no
 such theorem for a start followed by `main`, or for calls one after another.
+
+The step `site` changes what the call-site word holds at a call that does not read it, so its last text does not refine the one before
+it. When the plain stage refuses such a pair, `Opt.Word.worded` looks for a plan for the whole program and `Plan.check` judges it: the word is equal
+in both texts wherever a function reads it. The texts before and after that step are then judged on their own. `told_worded` is the theorem:
+every run of the last text follows a run of the first one, with the same calls to the outside, results and traps, and with memories that differ at most
+in that word (`FollowsOff`). A stack overflow may come where the first text has a call that is not yet made. `told_worded_roomed` is the same behind steps that
+take slots away. A function the plan does not cover keeps its old body; the steps after `site` judge it from there, or it is refused. The plan
+knows a constant that the word holds in either text and keeps it over a call of a function that writes the word in neither text, so it follows a store that is gone because the
+output has the value already. It has no rule for a read that was expanded into the function and became a constant.
 
 The search for a proof is not trusted and has a budget, counted in work and not in seconds so that a verdict does not depend on the machine: it
 tries fewer orders for a large function and stops after a number of steps that grows with the function. The refusal says

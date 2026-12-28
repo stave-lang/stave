@@ -1,4 +1,4 @@
-import IrKit.Form
+import IrKit.Parts
 set_option autoImplicit false
 
 namespace Ir
@@ -104,10 +104,14 @@ theorem slotOut_good {a : Inst} (hc : x.out.code = some (.inl a)) (sa : a.op = .
   · cases hs
 
 def soloTop (J : Judge) (x : Cfg) (a : Inst) : Option Cfg :=
-  (solo J.rules J.sures J.depth J.A.tab x.tab x.top a).map x.withTop
+  match partTop J.A.tab x a with
+  | some y => some y
+  | none => (solo J.rules J.sures J.depth J.A.tab x.tab x.top a).map x.withTop
 
 def soloOut (J : Judge) (x : Cfg) (a : Inst) : Option Cfg :=
-  (solo J.rules J.sures J.depth J.A.tab x.tab x.out a).map x.withOut
+  match partOut J.A.tab x a with
+  | some y => some y
+  | none => (solo J.rules J.sures J.depth J.A.tab x.tab x.out a).map x.withOut
 
 theorem pure_of_solo {rs : List Rule} {ss : List Sure} {d : Nat} {T : Tables} {tab : Tab} {h : Half} {a : Inst} {r : Tab × Half}
     (hs : solo rs ss d T tab h a = some r) : a.op.pure = true := by
@@ -121,6 +125,16 @@ theorem soloTop_good (H : Fits J K) {a : Inst} (hc : x.top.code = some (.inl a))
   intro φ f fs g n m sh
   refine Goal.on fun s t on => ?_
   unfold soloTop at hs
+  split at hs
+  · rename_i y hy
+    cases hs
+    rw [← H.a] at hy
+    obtain ⟨hp, v, h3, h4⟩ := partTop_spec sh H.sane.tab (on.fineIn H.sane) (on.fineOut H.sane) hy
+    refine Goal.pureIn (sh.top.code.trans hc) hp (fun q e => by rw [show inputs K.W.toFixed K.A f a = _ from rfl, h3] at e; cases e)
+      fun u hu => ?_
+    rw [show inputs K.W.toFixed K.A f a = _ from rfl, h3] at hu
+    cases hu
+    exact next φ _ fs g n m h4
   simp only [Option.map_eq_some_iff] at hs
   obtain ⟨⟨tab', h'⟩, h1, h2⟩ := hs
   rw [← H.a] at h1
@@ -136,6 +150,15 @@ theorem soloOut_good (H : Fits J K) {a : Inst} (hc : x.out.code = some (.inl a))
   intro φ f fs g n m sh
   refine Goal.on fun s t on => ?_
   unfold soloOut at hs
+  split at hs
+  · rename_i y hy
+    cases hs
+    rw [← H.a] at hy
+    obtain ⟨hp, v, h3, h4⟩ := partOut_spec sh H.sane.tab (on.fineIn H.sane) (on.fineOut H.sane) hy
+    refine Goal.pureOut (v := v) (sh.out.code.trans hc) hp ?_ (next φ f fs _ n m h4)
+    have e : inputs K.W.toFixed K.B g a = a.args.map (opnd K.W.toFixed K.A.tab g.env) := by simp only [inputs, H.sane.tab]
+    rw [← H.sane.tab, e]
+    exact h3
   simp only [Option.map_eq_some_iff] at hs
   obtain ⟨⟨tab', h'⟩, h1, h2⟩ := hs
   rw [← H.a] at h1

@@ -1,24 +1,7 @@
 // The release plan: register allocation over a body, shared by the back ends.
 //
-// A value used outside its defining block, or a param of a block other than the entry (the
-// branches into the block write it), gets one register for its whole life or none (it then lives
-// in its frame home, as in a debug build). Other values used only in their defining block are
-// left to the back end's block-local register cache.
-//
-// 1. Liveness: per candidate value, the blocks where it is live-in, found by walking predecessors
-//    from each use up to the defining block. Its blocks are those and the defining block.
-// 2. Assignment by priority, at block granularity: the values in falling weight (uses and the
-//    definition, each counted with its block's estimated frequency, `blocks.frequencies`; then by
-//    the defining block's position in the order, then by value) each take a register of their
-//    kind that no value taken before holds in one of their blocks (which one: below), else none
-//    (the value stays in memory). Two values share a register only if they have no block in
-//    common, so inside one block a register assigned here has one owner, and a back end may write
-//    a value's register anywhere in the defining block before the definition, and anywhere in a
-//    block after the value's last read there when no value holding the register is live into a
-//    successor of the block (`Assignment.live_in`). A value that is not live in
-//    a block holds nothing there: the outer value of a loop that an inner loop carries under
-//    another name, or a value read again only on an error path emitted at the end, leaves its
-//    register to others in between. No value gives up a register it took.
+// Liveness: per candidate value, the blocks where it is live-in, found by walking predecessors
+// from each use up to the defining block. Its blocks are those and the defining block.
 //
 // Registers come in two kinds per class: saved (preserved by calls) and scratch (clobbered by
 // calls); indices below the class's saved count are saved. A value crosses a clobbering
@@ -52,8 +35,10 @@
 // blocks is left without registers.
 import blocks;
 import facts;
+import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import prims.col;
+import prims.ragged;
 import prims.sort;
 import std.cmp;
 import std.vec;
@@ -67,7 +52,11 @@ pub const CLASS_FLOAT: u8 = 2;
 pub const CLASS_VEC: u8 = 3;
 
 const WALK_LIMIT: u64 = 50_000_000;
-const NONE: u32 = blocks.NONE;
+pub const NONE: u32 = blocks.NONE;
+const PART_STEPS: u64 = 16;
+const ON: u32 = 0xffff_fffe;
+const NEVER: u64 = 0xffff_ffff_ffff_ffff;
+const LEND_FROM: u64 = 2 * blocks.FREQ_ONE;
 
 // How many registers of each kind the back end dedicates; at most 32 per class.
 pub struct Pools {
@@ -88,8 +77,7 @@ impl Copy for Pools {}
 // register, as its first and last index (0 for a value without one); bit i of `int_used` /
 // `float_used`: register i of the int / float pool is some value's (a float's or a vector's
 // alike). Per clobbering instruction (its index in the body, ascending) each value of a scratch
-// register live across it, `saves_v[k]` at `saves_at[k]`, ascending values per instruction: the
-// back end stores the value to its home before the instruction and loads it back after. Per
+// register live across it, `saves_v[k]` at `saves_at[k]`, ascending values per instruction. Per
 // block (empty when no value has a register) the registers of the values live-in at it: bit r
 // for register r of the int pool, bit 32 + r for the float pool.
 pub struct Assignment {
@@ -101,6 +89,12 @@ pub struct Assignment {
     pub saves_at: vec.Vec<u32>,
     pub saves_v: vec.Vec<u32>,
     pub live_in: vec.Vec<u64>,
+    pub part_lo: vec.Vec<u32>,
+    pub part_v: vec.Vec<u32>,
+    pub part_r: vec.Vec<u8>,
+    pub pass_at: vec.Vec<u32>,
+    pub pass_v: vec.Vec<u32>,
+    pub lend: u8,
 }
 
 impl Assignment {
@@ -129,7 +123,16 @@ pub fn assign_reads(m: &model.Module, f: usize, order: &[u32], class: &[u8], clo
     let g = blocks.edges(m, f);
     let fa = facts.of(m, f, g.reach.as_slice());
     let freq = weights(m, f, &g, &g.loops());
-    return assign_in(m, f, &g, &fa, freq.as_slice(), order, class, clobbers, reads_first, pools, &mut Work.new());
+    let whole = blocks.Loops.{ hdr: vec.Vec::<u32>.new(), blocks: ragged.Ragged::<u32>.new() };
+    return assign_in(m, f, &g, &whole, &fa, freq.as_slice(), order, class, clobbers, reads_first, &class[0..0], pools, NONE, &mut Work.new());
+}
+
+pub fn assign_parts(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers: &[bool], reads_first: &[bool], near: &[u8], pools: Pools, spare: u32) -> Assignment {
+    let g = blocks.edges(m, f);
+    let fa = facts.of(m, f, g.reach.as_slice());
+    let loops = g.loops();
+    let freq = weights(m, f, &g, &loops);
+    return assign_in(m, f, &g, &loops, &fa, freq.as_slice(), order, class, clobbers, reads_first, near, pools, spare, &mut Work.new());
 }
 
 fn first_reg(free: u64, base: u32, lo: u32, hi: u32) -> u32 {
@@ -267,18 +270,55 @@ impl Reads {
     }
 }
 
+impl Reads {
+    fn room(&self, m: &model.Module, fa: &facts.Facts, c: &Clobbers, ilo: usize, order: &[u32], class: &[u8], limit: u32) -> vec.Vec<u32> {
+        let mut out = col.filled(order.len(), limit);
+        if limit > 32 { return out; }
+        let ni = c.next.len();
+        let mut up = col.filled(ni + 1, 0u32);
+        let mut down = col.filled(ni + 1, 0u32);
+        for v in 0..class.len() {
+            let row = fa.def_row[v];
+            if class[v] != CLASS_INT || row == NONE || fa.outside[v] || self.def_last[v] == NONE { continue; }
+            let op = m.ins_op[row as usize];
+            if fa.reads[v] == 1 && (op == tk.IR_T_ADDR_DOT_ELEM || op == tk.IR_T_ADDR_DOT_FIELD) { continue; }
+            let at = row as usize - ilo;
+            up[at] = up[at] + 1;
+            let to = cmp.min(self.def_last[v] as usize, ni);
+            down[to] = down[to] + 1;
+        }
+        for k in 0..order.len() {
+            let b = order[k] as usize;
+            let mut n: u32 = 0;
+            let mut top: u32 = 0;
+            for i in c.lo[b] as usize..c.hi[b] as usize {
+                n = n -| down[i];
+                n = n + up[i];
+                if n > top { top = n; }
+            }
+            out[k] = limit -| (top + 1);
+        }
+        return out;
+    }
+}
+
 struct Intervals {
     value: vec.Vec<u32>,
     def: vec.Vec<u32>,
     start: vec.Vec<u32>,
     at: vec.Vec<u32>,
+    till: vec.Vec<u32>,
     light: vec.Vec<u64>,
+    rent: vec.Vec<u64>,
     clob: vec.Vec<bool>,
     // clobbered, and may take a scratch register with saves around the crossings
     save: vec.Vec<bool>,
     // the crossings of such values: clobbering instruction, value
     cross_at: vec.Vec<u32>,
     cross_v: vec.Vec<u32>,
+    any_lo: vec.Vec<u32>,
+    any_at: vec.Vec<u32>,
+    any_b: vec.Vec<u32>,
 }
 
 impl Intervals {
@@ -288,24 +328,34 @@ impl Intervals {
             def: vec.Vec::<u32>.new(),
             start: vec.Vec::<u32>.new(),
             at: vec.Vec::<u32>.new(),
+            till: vec.Vec::<u32>.new(),
             light: vec.Vec::<u64>.new(),
+            rent: vec.Vec::<u64>.new(),
             clob: vec.Vec::<bool>.new(),
             save: vec.Vec::<bool>.new(),
             cross_at: vec.Vec::<u32>.new(),
             cross_v: vec.Vec::<u32>.new(),
+            any_lo: vec.Vec::<u32>.new(),
+            any_at: vec.Vec::<u32>.new(),
+            any_b: vec.Vec::<u32>.new(),
         };
     }
 
-    fn fill(&mut self, g: &blocks.Edges, fa: &facts.Facts, c: &Clobbers, rd: &Reads, ilo: usize, pos: &[u32], freq: &[u64], class: &[u8], w: &mut Walk) -> bool {
+    fn fill(&mut self, g: &blocks.Edges, fa: &facts.Facts, c: &Clobbers, rd: &Reads, ilo: usize, pos: &[u32], freq: &[u64], class: &[u8], parts: bool, by_rent: bool, w: &mut Walk) -> bool {
         self.value.clear();
         self.def.clear();
         self.start.clear();
         self.at.clear();
+        self.till.clear();
         self.light.clear();
+        self.rent.clear();
         self.clob.clear();
         self.save.clear();
         self.cross_at.clear();
         self.cross_v.clear();
+        self.any_lo.clear();
+        self.any_at.clear();
+        self.any_b.clear();
         let nb = pos.len();
         let head = rd.blocks.head.as_slice();
         let links = rd.blocks.links.as_slice();
@@ -330,8 +380,10 @@ impl Intervals {
             if head[v] == NONE && !param { continue; }
             let vv = v as% u32;
             let mut e = head[v];
+            let mut rent = if param && rd.def_last[v] != NONE then 2 *| freq[d as usize] else freq[d as usize];
             while e != NONE {
                 let (up, x) = links[e as usize];
+                rent = rent +| freq[x as usize];
                 ustamp[x as usize] = vv;
                 uat[x as usize] = rd.last[e as usize];
                 stack.push(x);
@@ -359,13 +411,30 @@ impl Intervals {
             if walked > WALK_LIMIT { return false; }
             let begin = if fa.def_row[v] == NONE then c.lo[d as usize] else (fa.def_row[v] as usize - ilo) as% u32 + 1;
             let mut cost = c.across(g, d as usize, begin, rd.def_last[v], stamp, vv, freq[d as usize], sink);
+            let any = self.any_at.len();
+            self.any_lo.push(any as% u32);
+            if parts {
+                while self.any_b.len() < any + sink.len() { self.any_b.push(d); }
+            }
+            if by_rent {
+                let read = rd.def_last[v];
+                self.till.push(if goes_on(g, d as usize, stamp, vv) then ON else if read == NONE then begin else read);
+                for k in first + 1..first + 1 + live {
+                    let x = self.at[k] as usize;
+                    self.till.push(if goes_on(g, x, stamp, vv) then ON else if ustamp[x] == vv then uat[x] else 0);
+                }
+            }
             let xs = &mut self.at[first + 1..first + 1 + live];
             for k in 0..xs.len() {
                 let x = xs[k] as usize;
                 let read = if ustamp[x] == vv then uat[x] else NONE;
                 cost = cost +| c.across(g, x, c.lo[x], read, stamp, vv, freq[x], sink);
                 xs[k] = pos[x];
+                if parts {
+                    while self.any_b.len() < any + sink.len() { self.any_b.push(x as% u32); }
+                }
             }
+            if parts { self.any_at.extend_from_slice(sink.as_slice()); }
             let clob = cost > 0 || rd.early[v];
             let savable = !rd.operand[v] && cost <= rd.weight[v] / 2;
             if clob && savable {
@@ -377,16 +446,175 @@ impl Intervals {
             sink.clear();
             self.value.push(vv);
             self.def.push(pos[d as usize]);
-            self.light.push(~rd.weight[v]);
+            self.light.push(~(if by_rent then rent else rd.weight[v]));
+            self.rent.push(rent);
             self.clob.push(clob);
             self.save.push(clob && savable);
         }
         self.start.push(self.at.len() as% u32);
+        self.any_lo.push(self.any_at.len() as% u32);
         return true;
+    }
+
+    fn since(&self, fa: &facts.Facts, ilo: usize, i: usize, j: usize) -> u32 {
+        let row = fa.def_row[self.value[i] as usize];
+        return if j != 0 || row == NONE then 0 else (row as usize - ilo) as% u32 + 1;
     }
 
     fn positions(&self, i: usize) -> &[u32] from self {
         return &self.at.as_slice()[self.start[i] as usize..self.start[i + 1] as usize];
+    }
+}
+
+fn goes_on(g: &blocks.Edges, b: usize, stamp: &[u32], v: u32) -> bool {
+    let ss = g.succs(b);
+    for k in 0..ss.len() {
+        if stamp[ss[k] as usize] == v { return true; }
+    }
+    return false;
+}
+
+struct Spot {
+    since: u32,
+    till: u32,
+    up: u32,
+}
+
+impl Copy for Spot {}
+
+fn reused(op: u16) -> u32 {
+    if op == tk.IR_T_KW_ADD || op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_KW_MUL || op == tk.IR_T_MUL_DOT_WRAP { return 2; }
+    if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR { return 2; }
+    if op == tk.IR_T_KW_SUB || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_KW_SHL || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHR_DOT_WRAP { return 1; }
+    if op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_KW_NEG || op == tk.IR_T_KW_NOT { return 1; }
+    return 0;
+}
+
+struct Groups {
+    head: vec.Vec<u32>,
+    next: vec.Vec<u32>,
+    end: vec.Vec<u32>,
+    size: vec.Vec<u32>,
+    any: bool,
+}
+
+impl Groups {
+    fn new(n: usize) -> Groups {
+        let mut head = vec.Vec::<u32>.with_capacity(n);
+        let mut end = vec.Vec::<u32>.with_capacity(n);
+        for i in 0..n {
+            head.push(i as% u32);
+            end.push(i as% u32);
+        }
+        return Groups.{ head: head, next: col.filled(n, NONE), end: end, size: col.filled(n, 1u32), any: false };
+    }
+
+    fn rent(&self, iv: &Intervals, i: u32) -> u64 {
+        let mut sum: u64 = 0;
+        let mut e = i;
+        while e != NONE {
+            sum = sum +| iv.rent[e as usize];
+            e = self.next[e as usize];
+        }
+        return sum;
+    }
+
+    fn join(&mut self, m: &model.Module, bd: &blocks.Body, iv: &Intervals, fa: &facts.Facts, reach: &[bool], class: &[u8], freq: &[u64], np: usize) {
+        let mut idx = col.filled(bd.nv, NONE);
+        for i in 0..iv.value.len() { idx[iv.value[i] as usize] = i as% u32; }
+        let mut pairs = vec.Vec::<(u32, u32)>.new();
+        let mut keys = vec.Vec::<u64>.new();
+        for b in 0..bd.nb {
+            if !reach[b] { continue; }
+            let (tl, th) = bd.targets(m, b);
+            for t in tl..th {
+                let tb = m.tgt_blk[t] as usize;
+                if tb >= bd.nb { continue; }
+                let (p0, pn) = bd.params(m, tb);
+                let ol = m.tgt_opnd_lo[t] as usize;
+                for k in 0..cmp.min(m.tgt_opnd_n[t], pn) {
+                    let a = blocks.value_of(m, ol + k as usize) as usize;
+                    let p = (p0 + k) as usize;
+                    if a >= bd.nv || p >= bd.nv || a == p || class[a] != class[p] || idx[a] == NONE || idx[p] == NONE { continue; }
+                    pairs.push((idx[p], idx[a]));
+                    keys.push(~freq[b]);
+                }
+            }
+            let (il, ih) = bd.insts(m, b);
+            for i in il..ih {
+                let y = m.ins_res[i] as usize;
+                if y >= bd.nv || idx[y] == NONE { continue; }
+                for k in 0..cmp.min(reused(m.ins_op[i]), m.ins_opnd_n[i]) {
+                    let x = blocks.value_of(m, (m.ins_opnd_lo[i] + k) as usize) as usize;
+                    if x >= bd.nv || x == y || class[x] != class[y] || idx[x] == NONE { continue; }
+                    pairs.push((idx[y], idx[x]));
+                    keys.push(~freq[b]);
+                }
+            }
+        }
+        if pairs.len() == 0 { return; }
+        let by = sort.sort_perm(keys.as_slice());
+        let mut fuel = PART_STEPS * (iv.at.len() + np) as u64;
+        let mut stamp = col.filled(np, NONE);
+        let mut top = col.filled(np, NONE);
+        let mut spots = vec.Vec::<Spot>.new();
+        for k in 0..by.len() {
+            let (pi, ai) = pairs[by[k] as usize];
+            let mut x = self.head[pi as usize];
+            let mut y = self.head[ai as usize];
+            if x == y { continue; }
+            if self.size[x as usize] < self.size[y as usize] {
+                let t = x;
+                x = y;
+                y = t;
+            }
+            spots.clear();
+            let mut e = x;
+            while e != NONE {
+                let lo = iv.start[e as usize] as usize;
+                let hi = iv.start[e as usize + 1] as usize;
+                fuel = fuel -| (hi - lo) as u64;
+                for j in lo..hi {
+                    let p = iv.at[j] as usize;
+                    let up = if stamp[p] == k as% u32 then top[p] else NONE;
+                    stamp[p] = k as% u32;
+                    top[p] = spots.len() as% u32;
+                    spots.push(Spot.{ since: iv.since(fa, bd.ilo, e as usize, j - lo), till: iv.till[j], up: up });
+                }
+                e = self.next[e as usize];
+            }
+            let mut clash = false;
+            e = y;
+            while e != NONE && !clash {
+                let lo = iv.start[e as usize] as usize;
+                let hi = iv.start[e as usize + 1] as usize;
+                fuel = fuel -| (hi - lo) as u64;
+                for j in lo..hi {
+                    let p = iv.at[j] as usize;
+                    if stamp[p] != k as% u32 { continue; }
+                    let since = iv.since(fa, bd.ilo, e as usize, j - lo);
+                    let mut c = top[p];
+                    while c != NONE {
+                        let o = spots[c as usize];
+                        if (if o.since <= since then o.till >= since else iv.till[j] >= o.since) || o.since == since { clash = true; }
+                        c = o.up;
+                    }
+                    if clash { break; }
+                }
+                e = self.next[e as usize];
+            }
+            if fuel == 0 { return; }
+            if clash { continue; }
+            e = y;
+            while e != NONE {
+                self.head[e as usize] = x;
+                e = self.next[e as usize];
+            }
+            self.next[self.end[x as usize] as usize] = y;
+            self.end[x as usize] = self.end[y as usize];
+            self.size[x as usize] = self.size[x as usize] + self.size[y as usize];
+            self.any = true;
+        }
     }
 }
 
@@ -411,6 +639,426 @@ fn ties(m: &model.Module, bd: &blocks.Body, reach: &[bool], class: &[u8], out: &
             }
         }
     }
+}
+
+struct Nest {
+    inner: vec.Vec<u32>,
+    outer: vec.Vec<u32>,
+    depth: vec.Vec<u32>,
+}
+
+impl Nest {
+    fn of(g: &blocks.Edges, loops: &blocks.Loops, nb: usize) -> Nest {
+        let nl = loops.hdr.len();
+        let mut n = Nest.{ inner: col.filled(nb, NONE), outer: col.filled(nl, NONE), depth: col.filled(nl, 0u32) };
+        if nl == 0 { return n; }
+        let deep = g.loop_depths(loops);
+        let mut keys = vec.Vec::<u32>.with_capacity(nl);
+        for l in 0..nl { keys.push(deep[loops.hdr[l] as usize] as u32); }
+        let by = sort.sort_perm(keys.as_slice());
+        for j in 0..nl {
+            let l = by[j] as usize;
+            let up = n.inner[loops.hdr[l] as usize];
+            n.outer[l] = up;
+            n.depth[l] = if up == NONE then 1 else n.depth[up as usize] + 1;
+            if loops.hdr[l] == 0 { continue; }
+            let row = loops.blocks.row(l);
+            for e in 0..row.len() { n.inner[row[e] as usize] = l as% u32; }
+        }
+        return n;
+    }
+
+    fn within(&self, b: u32, l: u32) -> bool {
+        let mut x = self.inner[b as usize];
+        while x != NONE && self.depth[x as usize] > self.depth[l as usize] { x = self.outer[x as usize]; }
+        return x == l;
+    }
+}
+
+struct Seg {
+    lo: u32,
+    hi: u32,
+    iv: u32,
+    reg: u8,
+    def: bool,
+}
+
+impl Copy for Seg {}
+
+struct Parts {
+    fuel: u64,
+    order: vec.Vec<u32>,
+    left: vec.Vec<u32>,
+    room: vec.Vec<u32>,
+    segs: vec.Vec<Seg>,
+    at: vec.Vec<u32>,
+}
+
+impl Parts {
+    fn new() -> Parts {
+        return Parts.{ fuel: 0, order: vec.Vec::<u32>.new(), left: vec.Vec::<u32>.new(), room: vec.Vec::<u32>.new(), segs: vec.Vec::<Seg>.new(), at: vec.Vec::<u32>.new() };
+    }
+
+    fn fill(&mut self, iv: &Intervals, rd: &Reads, fa: &facts.Facts, nest: &Nest, hdr: &[u32], tie: &Chains, order: &[u32], freq: &[u64], class: &[u8], pools: Pools, reg: &[u8], held: &mut [u64]) {
+        let nl = hdr.len();
+        let mut used: u64 = 0;
+        for k in 0..held.len() { used = used | held[k]; }
+        let mut seen = col.filled(nl, NONE);
+        let mut took = col.filled(nl, NONE);
+        let mut gain = col.filled(nl, 0u64);
+        let mut cross = col.filled(nl, 0u64);
+        let mut busy = col.filled(nl, 0u64);
+        let mut over = col.filled(nl, 0u64);
+        let mut last = col.filled(reg.len(), NO_REG);
+        let mut hit = vec.Vec::<u32>.new();
+        let mut deep = vec.Vec::<u32>.new();
+        for q in 0..self.left.len() {
+            let me = self.left[q];
+            let i = me as usize;
+            let v = iv.value[i];
+            let vv = v as usize;
+            let at = iv.positions(i);
+            if !self.burn(at.len()) { return; }
+            hit.clear();
+            let mut steps: u64 = 0;
+            for j in 0..at.len() {
+                let x = order[at[j] as usize] as usize;
+                let full = if class[vv] == CLASS_INT then crowd(held[at[j] as usize], self.room[at[j] as usize], freq[x]) else 0u64;
+                let mut l = nest.inner[x];
+                while l != NONE {
+                    let lu = l as usize;
+                    if seen[lu] != me {
+                        seen[lu] = me;
+                        gain[lu] = 0;
+                        cross[lu] = 0;
+                        busy[lu] = 0;
+                        over[lu] = 0;
+                        hit.push(l);
+                    }
+                    steps = steps + 1;
+                    busy[lu] = busy[lu] | held[at[j] as usize];
+                    over[lu] = over[lu] +| full;
+                    l = nest.outer[lu];
+                }
+            }
+            self.fuel = self.fuel -| steps;
+            if hit.len() == 0 { continue; }
+            let mut e = rd.blocks.head[vv];
+            while e != NONE {
+                let (up, x) = rd.blocks.links[e as usize];
+                let mut l = nest.inner[x as usize];
+                while l != NONE {
+                    gain[l as usize] = gain[l as usize] +| freq[x as usize];
+                    l = nest.outer[l as usize];
+                }
+                e = up;
+            }
+            for c in iv.any_lo[i] as usize..iv.any_lo[i + 1] as usize {
+                let x = iv.any_b[c] as usize;
+                let mut l = nest.inner[x];
+                while l != NONE {
+                    cross[l as usize] = cross[l as usize] +| freq[x];
+                    l = nest.outer[l as usize];
+                }
+            }
+            deep.clear();
+            for a in 0..hit.len() { deep.push(nest.depth[hit[a] as usize]); }
+            let by = sort.sort_perm(deep.as_slice());
+            let cls = class[vv];
+            let base: u32 = if cls != CLASS_INT then 32 else 0;
+            let mut tied: u64 = 0;
+            let mut t = tie.head[vv];
+            while t != NONE {
+                let (up, with) = tie.links[t as usize];
+                let u = with as usize;
+                let r = if reg[u] != NO_REG then reg[u] else last[u];
+                if r != NO_REG && (class[u] == CLASS_INT) == (cls == CLASS_INT) { tied = tied | (1u64 << (base + r as u32) as u64); }
+                t = up;
+            }
+            let db = fa.def_block[vv];
+            for h in 0..hit.len() {
+                let l = hit[by[h] as usize] as usize;
+                let mut o = nest.outer[l];
+                while o != NONE && took[o as usize] != me { o = nest.outer[o as usize]; }
+                if o != NONE { continue; }
+                let inside = nest.within(db, l as% u32);
+                let cost = if !inside then freq[hdr[l] as usize] / blocks.TRIPS else if fa.def_row[vv] == NONE then freq[db as usize] else 0u64;
+                let r = choose(~busy[l], tied, base, used, cls, pools, cross[l] > 0 || rd.early[vv], !rd.operand[vv], cross[l], gain[l] -| cost -| over[l]);
+                if r == NONE || !self.burn(at.len()) { continue; }
+                let bit = 1u64 << (base + r) as u64;
+                used = used | bit;
+                took[l] = me;
+                last[vv] = r as% u8;
+                let first = self.at.len();
+                for j in 0..at.len() {
+                    if !nest.within(order[at[j] as usize], l as% u32) { continue; }
+                    held[at[j] as usize] = held[at[j] as usize] | bit;
+                    self.at.push(at[j]);
+                }
+                self.segs.push(Seg.{ lo: first as% u32, hi: self.at.len() as% u32, iv: me, reg: r as% u8, def: inside });
+            }
+        }
+    }
+
+    fn trade(&mut self, iv: &Intervals, rd: &Reads, fa: &facts.Facts, nest: &Nest, loops: &blocks.Loops, pos: &[u32], freq: &[u64], class: &[u8], pools: Pools, saving: &[bool], gs: &Groups, reg: &mut [u8], held: &mut [u64]) {
+        let ints = pools.int_saved as usize + pools.int_scratch as usize;
+        let w = ints + pools.float_saved as usize + pools.float_scratch as usize;
+        let n = iv.value.len();
+        let nl = loops.hdr.len();
+        let mut idx = col.filled(class.len(), NONE);
+        let mut split = col.filled(class.len(), false);
+        let mut own = col.filled(held.len() * w, NONE);
+        for i in 0..n {
+            let v = iv.value[i] as usize;
+            idx[v] = i as% u32;
+            if reg[v] == NO_REG { continue; }
+            let k = (if class[v] == CLASS_INT then 0usize else ints) + reg[v] as usize;
+            let at = iv.positions(i);
+            for j in 1..at.len() {
+                let c = at[j] as usize * w + k;
+                if own[c] == NONE { own[c] = i as% u32; }
+            }
+            own[at[0] as usize * w + k] = i as% u32;
+        }
+        for s in 0..self.segs.len() {
+            let g = self.segs[s];
+            let v = iv.value[g.iv as usize] as usize;
+            split[v] = true;
+            let k = (if class[v] == CLASS_INT then 0usize else ints) + g.reg as usize;
+            for j in g.lo as usize..g.hi as usize { own[self.at[j] as usize * w + k] = (n + s) as% u32; }
+        }
+        let mut keys = vec.Vec::<u32>.with_capacity(nl);
+        for l in 0..nl { keys.push(NONE - nest.depth[l]); }
+        let by = sort.sort_perm(keys.as_slice());
+        let mut mark = col.filled(class.len(), NONE);
+        let mut last = col.filled(class.len(), NONE);
+        let mut load = col.filled(class.len(), 0u64);
+        let mut price = col.filled(w, 0u64);
+        let mut met = vec.Vec::<u32>.new();
+        let mut list = vec.Vec::<u32>.new();
+        let mut worth = vec.Vec::<u64>.new();
+        for t in 0..nl {
+            let l = by[t] as usize;
+            let h = loops.hdr[l] as usize;
+            if h == 0 { continue; }
+            let row = loops.blocks.row(l);
+            if !self.burn(row.len()) { return; }
+            let once = freq[h] / blocks.TRIPS;
+            list.clear();
+            worth.clear();
+            for e in 0..row.len() {
+                let b = row[e];
+                let (lo, hi) = fa.block_uses(b as usize);
+                for j in lo..hi {
+                    let v = fa.use_v[j] as usize;
+                    if idx[v] == NONE { continue; }
+                    if mark[v] != l as% u32 {
+                        mark[v] = l as% u32;
+                        last[v] = NONE;
+                        load[v] = 0;
+                        list.push(v as% u32);
+                    }
+                    if last[v] == b { continue; }
+                    last[v] = b;
+                    load[v] = load[v] +| freq[b as usize];
+                }
+            }
+            let mut keep: usize = 0;
+            for a in 0..list.len() {
+                let v = list[a] as usize;
+                if load[v] <= once *| 3 || nest.within(fa.def_block[v], l as% u32) { continue; }
+                let mut has = false;
+                for k in 0..w {
+                    let o = own[pos[h] as usize * w + k];
+                    if o != NONE && self.value(iv, o) == v as% u32 { has = true; }
+                }
+                if has { continue; }
+                list[keep] = v as% u32;
+                keep = keep + 1;
+                worth.push(~load[v]);
+            }
+            list.truncate(keep);
+            if keep == 0 { continue; }
+            for k in 0..w {
+                met.clear();
+                let mut sum: u64 = 0;
+                for e in 0..row.len() {
+                    let p = pos[row[e] as usize] as usize;
+                    let o = own[p * w + k];
+                    if o == NONE && k < ints { sum = sum +| crowd(held[p], self.room[p], freq[row[e] as usize]); }
+                    if o == NONE || (met.len() > 0 && met[met.len() - 1] == o) { continue; }
+                    let mut old = false;
+                    for z in 0..met.len() {
+                        if met[z] == o { old = true; }
+                    }
+                    if old { continue; }
+                    met.push(o);
+                    let u = self.value(iv, o) as usize;
+                    if met.len() > 4 || saving[u] || nest.within(fa.def_block[u], l as% u32) {
+                        sum = 0xffff_ffff_ffff_ffff;
+                        break;
+                    }
+                    sum = sum +| once +| (if mark[u] == l as% u32 then load[u] else 0) +| (if split[u] then 0 else freq[fa.def_block[u] as usize]);
+                }
+                price[k] = sum;
+            }
+            let order = sort.sort_perm(worth.as_slice());
+            for a in 0..order.len() {
+                let v = list[order[a] as usize] as usize;
+                let i = idx[v] as usize;
+                let int = class[v] == CLASS_INT;
+                let mut cross: u64 = 0;
+                for c in iv.any_lo[i] as usize..iv.any_lo[i + 1] as usize {
+                    if nest.within(iv.any_b[c], l as% u32) { cross = cross +| freq[iv.any_b[c] as usize]; }
+                }
+                let kept = if int then pools.int_saved as usize else if class[v] == CLASS_VEC then cmp.min(pools.float_saved, pools.vec_saved) as usize else pools.float_saved as usize;
+                let from0 = if int then 0usize else ints;
+                let to = if int then ints else w;
+                let mut best: usize = w;
+                let mut cost: u64 = load[v] -| once;
+                for k in from0..to {
+                    let mut c = price[k];
+                    if k - from0 >= kept && (cross > 0 || rd.early[v]) {
+                        if rd.operand[v] { continue; }
+                        c = c +| cross;
+                    }
+                    if c < cost {
+                        cost = c;
+                        best = k;
+                    }
+                }
+                if best == w || !self.burn(iv.positions(i).len()) { continue; }
+                price[best] = 0xffff_ffff_ffff_ffff;
+                let bit = 1u64 << (if int then best else best - ints + 32) as u64;
+                met.clear();
+                for e in 0..row.len() {
+                    let p = pos[row[e] as usize] as usize;
+                    let o = own[p * w + best];
+                    if o == NONE { continue; }
+                    own[p * w + best] = NONE;
+                    held[p] = held[p] & ~bit;
+                    let mut old = false;
+                    for z in 0..met.len() {
+                        if met[z] == o { old = true; }
+                    }
+                    if !old { met.push(o); }
+                }
+                for z in 0..met.len() {
+                    let u = self.value(iv, met[z]) as usize;
+                    split[u] = true;
+                    self.shrink(iv, gs, met[z] as usize, reg, &mut own, w, best);
+                }
+                split[v] = true;
+                let id = (n + self.segs.len()) as% u32;
+                let first = self.at.len();
+                let at = iv.positions(i);
+                for j in 0..at.len() {
+                    let p = at[j] as usize;
+                    if !nest.within(self.block_at(p), l as% u32) { continue; }
+                    let mut has = false;
+                    for k in from0..to {
+                        let o = own[p * w + k];
+                        if o != NONE && self.value(iv, o) == v as% u32 { has = true; }
+                    }
+                    if has { continue; }
+                    own[p * w + best] = id;
+                    held[p] = held[p] | bit;
+                    self.at.push(at[j]);
+                }
+                self.segs.push(Seg.{ lo: first as% u32, hi: self.at.len() as% u32, iv: i as% u32, reg: (best - from0) as% u8, def: false });
+            }
+        }
+    }
+
+    fn burn(&mut self, n: usize) -> bool {
+        if self.fuel < n as u64 { return false; }
+        self.fuel = self.fuel - n as u64;
+        return true;
+    }
+
+    fn block_at(&self, p: usize) -> u32 {
+        return self.order[p];
+    }
+
+    fn value(&self, iv: &Intervals, o: u32) -> u32 {
+        let n = iv.value.len();
+        return iv.value[if (o as usize) < n then o as usize else self.segs[o as usize - n].iv as usize];
+    }
+
+    fn stays(&self, gs: &Groups, n: usize, u: u32, o: u32) -> bool {
+        if u == o { return true; }
+        if u == NONE || !gs.any { return false; }
+        let a = if (u as usize) < n then u else self.segs[u as usize - n].iv;
+        let b = if (o as usize) < n then o else self.segs[o as usize - n].iv;
+        return a != b && gs.head[a as usize] == gs.head[b as usize];
+    }
+
+    fn shrink(&mut self, iv: &Intervals, gs: &Groups, o: usize, reg: &mut [u8], own: &mut vec.Vec<u32>, w: usize, k: usize) {
+        let n = iv.value.len();
+        if o >= n {
+            let mut g = self.segs[o - n];
+            self.fuel = self.fuel -| (g.hi - g.lo) as u64;
+            let mut keep = g.lo as usize;
+            for j in g.lo as usize..g.hi as usize {
+                if !self.stays(gs, n, own[self.at[j] as usize * w + k], o as% u32) { continue; }
+                self.at[keep] = self.at[j];
+                keep = keep + 1;
+            }
+            g.hi = keep as% u32;
+            self.segs[o - n] = g;
+            return;
+        }
+        let v = iv.value[o] as usize;
+        let id = (n + self.segs.len()) as% u32;
+        let first = self.at.len();
+        let at = iv.positions(o);
+        self.fuel = self.fuel -| at.len() as u64;
+        for j in 0..at.len() {
+            let c = at[j] as usize * w + k;
+            if !self.stays(gs, n, own[c], o as% u32) { continue; }
+            if own[c] == o as% u32 { own[c] = id; }
+            self.at.push(at[j]);
+        }
+        self.segs.push(Seg.{ lo: first as% u32, hi: self.at.len() as% u32, iv: o as% u32, reg: reg[v], def: true });
+        reg[v] = NO_REG;
+    }
+}
+
+fn crowd(held: u64, room: u32, freq: u64) -> u64 {
+    return if (held & 0xffff_ffff).popcount() < (room as u64) then 0 else 2 *| freq;
+}
+
+fn wanted(held: &[u64], room: &[u32], order: &[u32], freq: &[u64], used: u32, saved: u32) -> u8 {
+    let idle = saved - (used & ((1u32 << saved) - 1)).popcount();
+    let mut gain = col.filled(idle as usize, 0u64);
+    for k in 0..order.len() {
+        let full = ((held[k] & 0xffff_ffff).popcount() as% u32) + idle;
+        let short = cmp.min(full -| room[k], idle);
+        for e in 0..short as usize { gain[e] = gain[e] +| freq[order[k] as usize]; }
+    }
+    let mut n: usize = 0;
+    while n < gain.len() && gain[n] > LEND_FROM { n = n + 1; }
+    return n as% u8;
+}
+
+fn choose(free: u64, tied: u64, base: u32, used: u64, cls: u8, pools: Pools, clobbered: bool, savable: bool, cross: u64, gain: u64) -> u32 {
+    let ints = cls == CLASS_INT;
+    let pushed = if ints then pools.int_saved as u32 else pools.float_saved as u32;
+    let total = pushed + (if ints then pools.int_scratch as u32 else pools.float_scratch as u32);
+    let saved = if cls == CLASS_VEC then cmp.min(pushed, pools.vec_saved as u32) else pushed;
+    let push = 2 * blocks.FREQ_ONE;
+    if gain == 0 { return NONE; }
+    if clobbered {
+        let mut r = first_reg(free & used, base, 0, saved);
+        if r == NONE && savable && gain > cross { r = first_reg(free, base, pushed, total); }
+        if r == NONE && gain > push { r = first_reg(free, base, 0, saved); }
+        return r;
+    }
+    let mut r = first_reg(free & tied, base, 0, total);
+    if r == NONE { r = first_reg(free, base, pushed, total); }
+    if r == NONE { r = first_reg(free & used, base, 0, pushed); }
+    if r == NONE && gain > push { r = first_reg(free, base, 0, pushed); }
+    return r;
 }
 
 struct Walk {
@@ -455,11 +1103,11 @@ pub fn weights(m: &model.Module, f: usize, g: &blocks.Edges, loops: &blocks.Loop
     return freq;
 }
 
-pub fn assign_in(m: &model.Module, f: usize, g: &blocks.Edges, fa: &facts.Facts, freq: &[u64], order: &[u32], class: &[u8], clobbers: &[bool], reads_first: &[bool], pools: Pools, w: &mut Work) -> Assignment {
+pub fn assign_in(m: &model.Module, f: usize, g: &blocks.Edges, loops: &blocks.Loops, fa: &facts.Facts, freq: &[u64], order: &[u32], class: &[u8], clobbers: &[bool], reads_first: &[bool], near: &[u8], pools: Pools, spare: u32, w: &mut Work) -> Assignment {
     let bd = blocks.body(m, f);
     let nb = bd.nb;
     let nv = bd.nv;
-    let mut out = Assignment.{ reg: col.filled(nv, NO_REG), first: col.filled(nv, 0u32), last: col.filled(nv, 0u32), int_used: 0, float_used: 0, saves_at: vec.Vec::<u32>.new(), saves_v: vec.Vec::<u32>.new(), live_in: vec.Vec::<u64>.new() };
+    let mut out = Assignment.{ reg: col.filled(nv, NO_REG), first: col.filled(nv, 0u32), last: col.filled(nv, 0u32), int_used: 0, float_used: 0, saves_at: vec.Vec::<u32>.new(), saves_v: vec.Vec::<u32>.new(), live_in: vec.Vec::<u64>.new(), part_lo: vec.Vec::<u32>.new(), part_v: vec.Vec::<u32>.new(), part_r: vec.Vec::<u8>.new(), pass_at: vec.Vec::<u32>.new(), pass_v: vec.Vec::<u32>.new(), lend: 0 };
     if !bd.contiguous(m) { return out; }
     let ints = pools.int_saved as u32 + pools.int_scratch as u32;
     let floats = pools.float_saved as u32 + pools.float_scratch as u32;
@@ -477,102 +1125,242 @@ pub fn assign_in(m: &model.Module, f: usize, g: &blocks.Edges, fa: &facts.Facts,
     let cls = &class[0..nv];
     w.clobbers.fill(m, &bd, clobbers);
     w.reads.fill(fa, &w.clobbers, bd.ilo, pos, freq, cls, clobbers, reads_first);
-    if !w.intervals.fill(g, fa, &w.clobbers, &w.reads, bd.ilo, pos, freq, cls, &mut w.walk) || w.intervals.value.len() == 0 { return out; }
+    if !w.intervals.fill(g, fa, &w.clobbers, &w.reads, bd.ilo, pos, freq, cls, loops.hdr.len() > 0, spare != NONE, &mut w.walk) || w.intervals.value.len() == 0 { return out; }
     ties(m, &bd, g.reach.as_slice(), cls, &mut w.ties);
-    out.place(&w.intervals, &w.ties, order, nb, cls, pools, &mut w.held, &mut w.mine, &mut w.saving);
+    let mut parts = Parts.new();
+    parts.room = w.reads.room(m, fa, &w.clobbers, bd.ilo, order, cls, if spare == NONE then 64 else ints + spare);
+    let mut gs = Groups.new(if spare == NONE then 0 else w.intervals.value.len());
+    if spare != NONE { gs.join(m, &bd, &w.intervals, fa, g.reach.as_slice(), cls, freq, order.len()); }
+    out.place(&w.intervals, &w.ties, near, order, freq, cls, pools, &mut w.held, &mut w.saving, &mut parts, &gs);
+    if loops.hdr.len() > 0 && parts.left.len() > 0 {
+        let nest = Nest.of(g, loops, nb);
+        parts.fuel = PART_STEPS * (w.intervals.at.len() + nb) as u64;
+        parts.fill(&w.intervals, &w.reads, fa, &nest, loops.hdr.as_slice(), &w.ties, order, freq, cls, pools, out.reg.as_slice(), w.held.as_mut_slice());
+        parts.order.extend_from_slice(order);
+        parts.trade(&w.intervals, &w.reads, fa, &nest, loops, pos, freq, cls, pools, w.saving.as_slice(), &gs, out.reg.as_mut_slice(), w.held.as_mut_slice());
+    }
+    out.runs(&w.intervals, &parts, fa, order, nb, cls, pools, &w.held, &mut w.mine, w.saving.as_slice(), bd.ilo, gs.any);
+    if spare != NONE { out.lend = wanted(w.held.as_slice(), parts.room.as_slice(), order, freq, out.int_used, pools.int_saved as u32); }
     return out;
 }
 
+view struct Seats {
+    tie: &Chains,
+    near: &[u8],
+    order: &[u32],
+    freq: &[u64],
+    class: &[u8],
+    pools: Pools,
+}
+
 impl Assignment {
-    fn place(&mut self, iv: &Intervals, tie: &Chains, order: &[u32], nb: usize, class: &[u8], pools: Pools, helds: &mut vec.Vec<u64>, mine: &mut vec.Vec<u32>, saving: &mut vec.Vec<bool>) {
-        let ints = pools.int_saved as u32 + pools.int_scratch as u32;
-        let floats = pools.float_saved as u32 + pools.float_scratch as u32;
+    fn place(&mut self, iv: &Intervals, tie: &Chains, near: &[u8], order: &[u32], freq: &[u64], class: &[u8], pools: Pools, helds: &mut vec.Vec<u64>, saving: &mut vec.Vec<bool>, parts: &mut Parts, gs: &Groups) {
         let by_lo = sort.sort_perm(iv.def.as_slice());
         let mut light = vec.Vec::<u64>.with_capacity(by_lo.len());
         for k in 0..by_lo.len() {
-            light.push(iv.light[by_lo[k] as usize]);
+            let i = by_lo[k];
+            if !gs.any || gs.next[i as usize] == NONE {
+                light.push(if gs.any && gs.head[i as usize] != i then NEVER else iv.light[i as usize]);
+                continue;
+            }
+            light.push(if gs.head[i as usize] == i then ~gs.rent(iv, i) else NEVER);
         }
         let by_w = sort.sort_perm(light.as_slice());
-        let reg = self.reg.as_mut_slice();
         col.refill(helds, order.len(), 0u64);
-        let held = helds.as_mut_slice();
         // per value: clobbered, in a scratch register
         col.refill(saving, class.len(), false);
+        let mut seen = col.filled(if gs.any then order.len() else 0, NONE);
+        let seats = Seats.{ tie: tie, near: near, order: order, freq: freq, class: class, pools: pools };
         for k in 0..by_w.len() {
-            let i = by_lo[by_w[k] as usize] as usize;
-            let vv = iv.value[i] as usize;
-            let at = iv.positions(i);
-            let cls = class[vv];
-            let clobbered = iv.clob[i];
-            // `saved`: the registers that keep a value of this class across a clobber; `pushed`: the
-            // ones the prologue saves when used.
-            let mut saved = pools.float_saved as u32;
-            let mut pushed = saved;
-            let mut total = floats;
-            let mut vsaved: u32 = 0;
-            let base: u32 = if cls != CLASS_INT then 32 else 0;
-            if cls == CLASS_INT {
-                saved = pools.int_saved as u32;
-                pushed = saved;
-                total = ints;
-            } else if cls == CLASS_VEC {
-                saved = cmp.min(saved, pools.vec_saved as u32);
-            } else {
-                vsaved = cmp.min(saved, pools.vec_saved as u32);
+            let i = by_lo[by_w[k] as usize];
+            if !gs.any || gs.size[i as usize] == 1 && gs.head[i as usize] == i {
+                if !self.seat(iv, gs, i, false, &seats, helds.as_mut_slice(), saving.as_mut_slice(), parts.room.as_slice(), seen.as_mut_slice()) { parts.left.push(i); }
+                continue;
             }
-            let mut busy: u64 = 0;
-            for j in 0..at.len() { busy = busy | held[at[j] as usize]; }
-            // the lowest register of a tied value that is free here and keeps this value: a saved one
-            // for a clobbered value
-            let mut tied: u64 = 0;
-            let mut e = tie.head[vv];
+            if gs.head[i as usize] != i || self.seat(iv, gs, i, true, &seats, helds.as_mut_slice(), saving.as_mut_slice(), parts.room.as_slice(), seen.as_mut_slice()) { continue; }
+            let mut e = i;
             while e != NONE {
-                let (up, with) = tie.links[e as usize];
-                let u = with as usize;
-                if reg[u] != NO_REG && (class[u] == CLASS_INT) == (cls == CLASS_INT) { tied = tied | (1u64 << (base + reg[u] as u32) as u64); }
-                e = up;
-            }
-            let mut r = first_reg(~busy & tied, base, 0, if clobbered then saved else total);
-            if r == NONE && clobbered {
-                r = first_reg(~busy, base, vsaved, saved);
-                if r == NONE { r = first_reg(~busy, base, 0, vsaved); }
-                if r == NONE && iv.save[i] {
-                    // the scratch registers proper: a float register below `float_saved` keeps a
-                    // float but not a vector, and has no save
-                    r = first_reg(~busy, base, pushed, total);
-                    if r != NONE { saving[vv] = true; }
-                }
-            } else if r == NONE {
-                r = first_reg(~busy, base, pushed, total);
-                if r == NONE { r = first_reg(~busy, base, 0, pushed); }
-            }
-            if r != NONE {
-                let bit = 1u64 << (base + r) as u64;
-                for j in 0..at.len() { held[at[j] as usize] = held[at[j] as usize] | bit; }
-                reg[vv] = r as% u8;
+                if !self.seat(iv, gs, e, false, &seats, helds.as_mut_slice(), saving.as_mut_slice(), parts.room.as_slice(), seen.as_mut_slice()) { parts.left.push(e); }
+                e = gs.next[e as usize];
             }
         }
+    }
+
+    fn seat(&mut self, iv: &Intervals, gs: &Groups, i: u32, all: bool, st: &Seats, held: &mut [u64], saving: &mut [bool], room: &[u32], seen: &mut [u32]) -> bool {
+        let class = st.class;
+        let pools = st.pools;
+        let floats = pools.float_saved as u32 + pools.float_scratch as u32;
+        let cls = class[iv.value[i as usize] as usize];
+        // `saved`: the registers that keep a value of this class across a clobber; `pushed`: the
+        // ones the prologue saves when used.
+        let mut saved = pools.float_saved as u32;
+        let mut pushed = saved;
+        let mut total = floats;
+        let mut vsaved: u32 = 0;
+        let base: u32 = if cls != CLASS_INT then 32 else 0;
+        if cls == CLASS_INT {
+            saved = pools.int_saved as u32;
+            pushed = saved;
+            total = saved + pools.int_scratch as u32;
+        } else if cls == CLASS_VEC {
+            saved = cmp.min(saved, pools.vec_saved as u32);
+        } else {
+            vsaved = cmp.min(saved, pools.vec_saved as u32);
+        }
+        let mut busy: u64 = 0;
+        let mut over: u64 = 0;
+        let mut rent: u64 = 0;
+        let mut tied: u64 = 0;
+        let mut near: u64 = 0;
+        let mut clobbered = false;
+        let mut savable = true;
+        let mut m = i;
+        while m != NONE {
+            let at = iv.positions(m as usize);
+            if iv.clob[m as usize] {
+                clobbered = true;
+                savable = savable && iv.save[m as usize];
+            }
+            rent = rent +| iv.rent[m as usize];
+            for j in 0..at.len() {
+                let p = at[j] as usize;
+                busy = busy | held[p];
+                if cls != CLASS_INT { continue; }
+                if all {
+                    if seen[p] == i { continue; }
+                    seen[p] = i;
+                }
+                over = over +| crowd(held[p], room[p], st.freq[st.order[p] as usize]);
+            }
+            let vm = iv.value[m as usize] as usize;
+            if vm < st.near.len() && st.near[vm] != NO_REG { near = near | (1u64 << (base + st.near[vm] as u32) as u64); }
+            // the lowest register of a tied value that is free here and keeps this value: a saved one
+            // for a clobbered value
+            let mut e = st.tie.head[iv.value[m as usize] as usize];
+            while e != NONE {
+                let (up, with) = st.tie.links[e as usize];
+                let u = with as usize;
+                if self.reg[u] != NO_REG && (class[u] == CLASS_INT) == (cls == CLASS_INT) { tied = tied | (1u64 << (base + self.reg[u] as u32) as u64); }
+                e = up;
+            }
+            m = if all then gs.next[m as usize] else NONE;
+        }
+        if over > rent { return false; }
+        let mut save = false;
+        let mut r = first_reg(~busy & tied, base, 0, if clobbered then saved else total);
+        if r == NONE && clobbered {
+            r = first_reg(~busy, base, vsaved, saved);
+            if r == NONE { r = first_reg(~busy, base, 0, vsaved); }
+            if r == NONE && savable {
+                // the scratch registers proper: a float register below `float_saved` keeps a
+                // float but not a vector, and has no save
+                r = first_reg(~busy, base, pushed, total);
+                save = r != NONE;
+            }
+        } else if r == NONE {
+            r = first_reg(~busy & near, base, pushed, total);
+            if r == NONE { r = first_reg(~busy, base, pushed, total); }
+            if r == NONE { r = first_reg(~busy, base, 0, pushed); }
+        }
+        if r == NONE { return false; }
+        let bit = 1u64 << (base + r) as u64;
+        m = i;
+        while m != NONE {
+            let at = iv.positions(m as usize);
+            for j in 0..at.len() { held[at[j] as usize] = held[at[j] as usize] | bit; }
+            let vv = iv.value[m as usize] as usize;
+            self.reg[vv] = r as% u8;
+            if save { saving[vv] = true; }
+            m = if all then gs.next[m as usize] else NONE;
+        }
+        return true;
+    }
+
+    fn own_run(&mut self, v: usize, r: u8, base: u32, me: u32, def: u32, at: &[u32], held: &[u64], twice: &[u64], mine: &mut [u32]) {
+        let bit = 1u64 << (base + r as u32) as u64;
+        for j in 0..at.len() { mine[at[j] as usize] = me; }
+        if twice.len() > 0 {
+            if twice[def as usize] & bit != 0 {
+                self.first[v] = 1;
+                self.last[v] = 0;
+                return;
+            }
+            for j in 0..at.len() {
+                if twice[at[j] as usize] & bit != 0 { mine[at[j] as usize] = NONE; }
+            }
+        }
+        let mut lo = def as usize;
+        while lo > 0 && (held[lo - 1] & bit == 0 || mine[lo - 1] == me) {
+            lo = lo - 1;
+        }
+        let mut hi = def as usize;
+        while hi + 1 < held.len() && (held[hi + 1] & bit == 0 || mine[hi + 1] == me) {
+            hi = hi + 1;
+        }
+        self.first[v] = lo as% u32;
+        self.last[v] = hi as% u32;
+    }
+
+    fn passes(&mut self, iv: &Intervals, parts: &Parts, fa: &facts.Facts, ilo: usize, np: usize, class: &[u8]) -> vec.Vec<u64> {
+        let n = iv.value.len();
+        let mut once = col.filled(np, 0u64);
+        let mut twice = col.filled(np, 0u64);
+        let mut keys = vec.Vec::<u64>.new();
+        let mut spots = vec.Vec::<(u32, u32)>.new();
+        for round in 0..2u32 {
+            for k in 0..n + parts.segs.len() {
+                let i = if k < n then k else parts.segs[k - n].iv as usize;
+                let v = iv.value[i];
+                let r = if k < n then self.reg[v as usize] else parts.segs[k - n].reg;
+                if r == NO_REG { continue; }
+                let slot = (if class[v as usize] == CLASS_INT then 0u64 else 32u64) + r as u64;
+                let bit = 1u64 << slot;
+                let at = iv.positions(i);
+                let on = if k < n then at else &parts.at.as_slice()[parts.segs[k - n].lo as usize..parts.segs[k - n].hi as usize];
+                let mut j: usize = 0;
+                for q in 0..on.len() {
+                    let p = on[q] as usize;
+                    if round == 0 {
+                        twice[p] = twice[p] | (once[p] & bit);
+                        once[p] = once[p] | bit;
+                        continue;
+                    }
+                    while at[j] != on[q] { j = j + 1; }
+                    if twice[p] & bit == 0 { continue; }
+                    let since = iv.since(fa, ilo, i, j);
+                    keys.push(((p as u64 * 64 + slot) << 32) | since as u64);
+                    spots.push((v, since));
+                }
+            }
+        }
+        let by = sort.sort_perm(keys.as_slice());
+        let mut row = vec.Vec::<u32>.new();
+        let mut old = vec.Vec::<u32>.new();
+        for k in 1..by.len() {
+            let a = by[k - 1] as usize;
+            let b = by[k] as usize;
+            if keys[a] >> 32 != keys[b] >> 32 { continue; }
+            row.push(spots[b].1 -| 1);
+            old.push(spots[a].0);
+        }
+        let to = sort.sort_perm(row.as_slice());
+        for k in 0..to.len() {
+            self.pass_at.push(row[to[k] as usize]);
+            self.pass_v.push(old[to[k] as usize]);
+        }
+        return twice;
+    }
+
+    fn runs(&mut self, iv: &Intervals, parts: &Parts, fa: &facts.Facts, order: &[u32], nb: usize, class: &[u8], pools: Pools, held: &vec.Vec<u64>, mine: &mut vec.Vec<u32>, saving: &[bool], ilo: usize, any: bool) {
+        let twice = if any then self.passes(iv, parts, fa, ilo, order.len(), class) else vec.Vec::<u64>.new();
         col.refill(mine, order.len(), NONE);
         for i in 0..iv.value.len() {
             let v = iv.value[i] as usize;
-            if reg[v] == NO_REG { continue; }
-            let me = i as% u32;
-            let at = iv.positions(i);
-            for j in 0..at.len() { mine[at[j] as usize] = me; }
-            // the run of positions around the definition's where no other interval holds r
+            if self.reg[v] == NO_REG { continue; }
             let base: u32 = if class[v] != CLASS_INT then 32 else 0;
-            let bit = 1u64 << (base + reg[v] as u32) as u64;
-            let own = mine.as_slice();
-            let mut lo = iv.def[i] as usize;
-            while lo > 0 && (held[lo - 1] & bit == 0 || own[lo - 1] == me) {
-                lo = lo - 1;
-            }
-            let mut hi = iv.def[i] as usize;
-            while hi + 1 < held.len() && (held[hi + 1] & bit == 0 || own[hi + 1] == me) {
-                hi = hi + 1;
-            }
-            self.first[v] = lo as% u32;
-            self.last[v] = hi as% u32;
+            let bit = 1u64 << (base + self.reg[v] as u32) as u64;
+            let at = iv.positions(i);
+            self.own_run(v, self.reg[v], base, i as% u32, iv.def[i], at, held.as_slice(), twice.as_slice(), mine.as_mut_slice());
             if base == 0 { self.int_used = self.int_used | (bit as% u32); } else { self.float_used = self.float_used | ((bit >> 32) as% u32); }
             // the interval's positions after the first are the blocks the value is live-in at
             if self.live_in.len() == 0 { self.live_in = col.filled(nb, 0u64); }
@@ -584,6 +1372,7 @@ impl Assignment {
         // the crossings of values that took a scratch register while clobbered, by instruction
         let mut keep_at = vec.Vec::<u32>.new();
         let mut keep_v = vec.Vec::<u32>.new();
+        self.pieces(iv, parts, fa, order, nb, class, pools, held.as_slice(), twice.as_slice(), mine.as_mut_slice(), &mut keep_at, &mut keep_v);
         for k in 0..iv.cross_at.len() {
             if !saving[iv.cross_v[k] as usize] { continue; }
             keep_at.push(iv.cross_at[k]);
@@ -597,4 +1386,196 @@ impl Assignment {
             self.saves_v.push(keep_v[j]);
         }
     }
+
+    fn pieces(&mut self, iv: &Intervals, parts: &Parts, fa: &facts.Facts, order: &[u32], nb: usize, class: &[u8], pools: Pools, held: &[u64], twice: &[u64], mine: &mut [u32], keep_at: &mut vec.Vec<u32>, keep_v: &mut vec.Vec<u32>) {
+        if parts.segs.len() == 0 { return; }
+        if self.live_in.len() == 0 { self.live_in = col.filled(nb, 0u64); }
+        let mut blk = vec.Vec::<u32>.with_capacity(parts.at.len());
+        let mut who = vec.Vec::<u32>.with_capacity(parts.at.len());
+        let mut on = col.filled(nb, NONE);
+        for k in 0..parts.segs.len() {
+            let g = parts.segs[k];
+            if g.lo == g.hi { continue; }
+            let i = g.iv as usize;
+            let v = iv.value[i] as usize;
+            let base: u32 = if class[v] != CLASS_INT then 32 else 0;
+            let bit = 1u64 << (base + g.reg as u32) as u64;
+            let at = &parts.at.as_slice()[g.lo as usize..g.hi as usize];
+            if base == 0 { self.int_used = self.int_used | (bit as% u32); } else { self.float_used = self.float_used | ((bit >> 32) as% u32); }
+            if g.def { self.own_run(v, g.reg, base, (iv.value.len() + k) as% u32, at[0], at, held, twice, mine); }
+            for j in 0..at.len() {
+                let x = order[at[j] as usize];
+                blk.push(x);
+                who.push(k as% u32);
+                on[x as usize] = k as% u32;
+                if x != fa.def_block[v] { self.live_in[x as usize] = self.live_in[x as usize] | bit; }
+            }
+            let kept = if class[v] == CLASS_INT then pools.int_saved else if class[v] == CLASS_VEC then cmp.min(pools.float_saved, pools.vec_saved) else pools.float_saved;
+            if g.reg < kept { continue; }
+            for c in iv.any_lo[i] as usize..iv.any_lo[i + 1] as usize {
+                if on[iv.any_b[c] as usize] != k as% u32 { continue; }
+                keep_at.push(iv.any_at[c]);
+                keep_v.push(v as% u32);
+            }
+        }
+        let by = sort.sort_perm(blk.as_slice());
+        let mut n: usize = 0;
+        for b in 0..nb {
+            self.part_lo.push(n as% u32);
+            while n < by.len() && blk[by[n] as usize] == b as% u32 {
+                let g = parts.segs[who[by[n] as usize] as usize];
+                self.part_v.push(iv.value[g.iv as usize]);
+                self.part_r.push(g.reg);
+                n = n + 1;
+            }
+        }
+        self.part_lo.push(n as% u32);
+    }
+}
+
+pub fn check(m: &model.Module, f: usize, class: &[u8], clobbers: &[bool], reads_first: &[bool], pools: Pools, a: &Assignment) -> bool {
+    let g = blocks.edges(m, f);
+    let fa = facts.of(m, f, g.reach.as_slice());
+    let bd = blocks.body(m, f);
+    let mut top = col.filled(bd.nb * 64, NONE);
+    let mut spots = vec.Vec::<(u32, Spot)>.new();
+    let mut bits = col.filled(bd.nb, 0u64);
+    let mut into = col.filled(bd.nb, NONE);
+    let mut read = col.filled(bd.nb, NONE);
+    let mut at = col.filled(bd.nb, 0u32);
+    let mut work = vec.Vec::<u32>.new();
+    let mut live = vec.Vec::<u32>.new();
+    let mut site = col.filled(fa.use_v.len(), NONE);
+    for b in 0..bd.nb {
+        let (lo, hi) = fa.block_uses(b);
+        for j in lo..hi { site[j] = if g.reach[b] then b as% u32 else NONE; }
+    }
+    let by = sort.sort_perm(fa.use_v.as_slice());
+    let mut next: usize = 0;
+    let mut parts: usize = 0;
+    let mut saves: usize = 0;
+    let mut passes: usize = 0;
+    for v in 0..bd.nv {
+        let whole = a.reg[v] != NO_REG;
+        let d = fa.def_block[v];
+        live.clear();
+        while next < by.len() && fa.use_v[by[next] as usize] as usize == v {
+            let j = by[next] as usize;
+            next = next + 1;
+            let x = site[j];
+            let row = (fa.use_row[j] as usize - bd.ilo) as% u32;
+            if x == NONE || d == NONE { continue; }
+            if read[x as usize] != v as% u32 || at[x as usize] < row { at[x as usize] = row; }
+            read[x as usize] = v as% u32;
+            if x != d { work.push(x); }
+        }
+        loop {
+            match work.pop() {
+                Option.Some(x) => {
+                    if x == d || into[x as usize] == v as% u32 { continue; }
+                    into[x as usize] = v as% u32;
+                    live.push(x);
+                    work.extend_from_slice(g.preds(x as usize));
+                }
+                Option.None => { break; }
+            }
+        }
+        if d == NONE || !g.reach[d as usize] { continue; }
+        live.push(d);
+        let base: u32 = if class[v] != CLASS_INT then 32 else 0;
+        let kept = if class[v] == CLASS_INT then pools.int_saved else if class[v] == CLASS_VEC then cmp.min(pools.float_saved, pools.vec_saved) else pools.float_saved;
+        for k in 0..live.len() {
+            let b = live[k] as usize;
+            let mut r = a.reg[v];
+            if a.part_lo.len() > 0 {
+                for j in a.part_lo[b] as usize..a.part_lo[b + 1] as usize {
+                    if a.part_v[j] != v as% u32 { continue; }
+                    if whole || r != NO_REG { return false; }
+                    r = a.part_r[j];
+                    parts = parts + 1;
+                }
+            }
+            if r == NO_REG { continue; }
+            if class[v] == CLASS_NONE { return false; }
+            let mut out = false;
+            let ss = g.succs(b);
+            for j in 0..ss.len() {
+                if into[ss[j] as usize] == v as% u32 { out = true; }
+            }
+            let here = b == d as usize && fa.def_row[v] != NONE;
+            let since = if here then (fa.def_row[v] as usize - bd.ilo) as% u32 + 1 else 0u32;
+            let till = if out then ON else if read[b] == v as% u32 then at[b] else since;
+            let slot = b * 64 + (base + r as u32) as usize;
+            let mut c = top[slot];
+            while c != NONE {
+                let (u, o) = spots[c as usize];
+                let clash = if o.since < since then o.till >= since else if since < o.since then till >= o.since else true;
+                if clash || class[u as usize] != class[v] { return false; }
+                c = o.up;
+            }
+            spots.push((v as% u32, Spot.{ since: since, till: till, up: top[slot] }));
+            top[slot] = (spots.len() - 1) as% u32;
+            if b != d as usize { bits[b] = bits[b] | (1u64 << (base + r as u32) as u64); }
+            if r < kept { continue; }
+            let (il, ih) = bd.insts(m, b);
+            let mut i = if here then fa.def_row[v] as usize + 1 else il;
+            while i < ih {
+                let c = i - bd.ilo;
+                i = i + 1;
+                if c < clobbers.len() && !clobbers[c] { continue; }
+                if (c >= reads_first.len() || !reads_first[c]) && reads_at(m, bd.ilo + c, v as% u32) { return false; }
+                if till as usize <= c { continue; }
+                saves = saves + 1;
+                if !listed(a.saves_at.as_slice(), a.saves_v.as_slice(), c as% u32, v as% u32) { return false; }
+            }
+        }
+    }
+    for s in 0..top.len() {
+        let mut c = top[s];
+        while c != NONE {
+            let (_, o) = spots[c as usize];
+            let mut prev = NONE;
+            let mut near: u32 = 0;
+            let mut e = top[s];
+            while e != NONE {
+                let (u, q) = spots[e as usize];
+                if q.since < o.since && (prev == NONE || q.since > near) {
+                    prev = u;
+                    near = q.since;
+                }
+                e = q.up;
+            }
+            if prev != NONE {
+                passes = passes + 1;
+                if !listed(a.pass_at.as_slice(), a.pass_v.as_slice(), o.since - 1, prev) { return false; }
+            }
+            c = o.up;
+        }
+    }
+    for b in 0..a.live_in.len() {
+        if a.live_in[b] != bits[b] { return false; }
+    }
+    return parts == a.part_v.len() && saves == a.saves_at.len() && passes == a.pass_at.len();
+}
+
+fn reads_at(m: &model.Module, row: usize, v: u32) -> bool {
+    let lo = m.ins_opnd_lo[row] as usize;
+    for k in lo..lo + m.ins_opnd_n[row] as usize {
+        if blocks.value_of(m, k) == v { return true; }
+    }
+    return false;
+}
+
+fn listed(rows: &[u32], vals: &[u32], c: u32, v: u32) -> bool {
+    let mut lo: usize = 0;
+    let mut hi = rows.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if rows[mid] < c { lo = mid + 1; } else { hi = mid; }
+    }
+    while lo < rows.len() && rows[lo] == c {
+        if vals[lo] == v { return true; }
+        lo = lo + 1;
+    }
+    return false;
 }

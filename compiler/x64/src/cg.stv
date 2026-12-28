@@ -197,6 +197,14 @@ impl Feats {
         };
     }
 
+    pub fn without_avx(self) -> Feats {
+        let mut out = self;
+        out.avx = false;
+        out.avx2 = false;
+        out.v4 = false;
+        return out;
+    }
+
     // The widest vector register in bytes.
     pub fn vector_bytes(self) -> u32 {
         return if self.v4 then 64u32 else if self.avx then 32u32 else 16u32;
@@ -679,13 +687,22 @@ pub view struct Cg {
     pub early: vec.Vec<bool>,
     pub own_set: u64,
     pub skip: u64,
+    pub skip_in: vec.Vec<u64>,
+    pub fixed_to: u32,
+    pub homed: vec.Vec<bool>,
+    pub part_lo: vec.Vec<u32>,
+    pub part_v: vec.Vec<u32>,
+    pub part_r: vec.Vec<u8>,
+    pub pass_at: vec.Vec<u32>,
+    pub pass_v: vec.Vec<u32>,
+    pub lent: vec.Vec<u32>,
+    pub gone: u32,
     pub epilogue_bound: bool,
     // Release: per owned value, the first and last block (emission index) of its interval.
     pub first: vec.Vec<u32>,
     pub last: vec.Vec<u32>,
     // Release: per clobbering instruction (its index in the body, ascending) each owned value of
-    // a call-clobbered register live across it, `saves_v[k]` at `saves_at[k]`: stored to its home
-    // before the instruction, loaded back after.
+    // a call-clobbered register live across it, `saves_v[k]` at `saves_at[k]`.
     pub saves_at: vec.Vec<u32>,
     pub saves_v: vec.Vec<u32>,
     // Release, per value: the `cur_at` of the block whose code last stored its register for a
@@ -736,6 +753,10 @@ pub view struct Cg {
     // The instruction defining each value (`NONE`: a block parameter), built on first use by
     // `def_of`; empty before.
     vdef: vec.Vec<u32>,
+    pub twin: vec.Vec<u32>,
+    pub read_to: vec.Vec<u32>,
+    pub shared: vec.Vec<u32>,
+    pub low: vec.Vec<u8>,
     // Most bytes the code puts below the frame at once.
     pub below: u32,
     // The reserve-table word (symbol, byte offset) of a fn that probes its reserve at entry;
@@ -897,6 +918,16 @@ impl Cg {
             early: vec.Vec::<bool>.new(),
             own_set: 0,
             skip: 0,
+            skip_in: vec.Vec::<u64>.new(),
+            fixed_to: 0,
+            homed: vec.Vec::<bool>.new(),
+            part_lo: vec.Vec::<u32>.new(),
+            part_v: vec.Vec::<u32>.new(),
+            part_r: vec.Vec::<u8>.new(),
+            pass_at: vec.Vec::<u32>.new(),
+            pass_v: vec.Vec::<u32>.new(),
+            lent: vec.Vec::<u32>.new(),
+            gone: NONE,
             epilogue_bound: false,
             first: vec.Vec::<u32>.new(),
             last: vec.Vec::<u32>.new(),
@@ -924,6 +955,10 @@ impl Cg {
             vpool_heads: vec.Vec::<u32>.new(),
             vpool_next: vec.Vec::<u32>.new(),
             vdef: vec.Vec::<u32>.new(),
+            twin: vec.Vec::<u32>.new(),
+            read_to: vec.Vec::<u32>.new(),
+            shared: vec.Vec::<u32>.new(),
+            low: vec.Vec::<u8>.new(),
             below: 0,
             reserve_sym: NONE,
             reserve_off: 0,

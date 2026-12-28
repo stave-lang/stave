@@ -299,8 +299,14 @@ done <<'EOF'
 1|error: ir opt reads a `release checked` module|--passes=base @OPT@
 1|bad.ir:|@DIR@/bad.ir
 0||--dump-phase=late @IN@
+0||--dump-phase=proved @IN@
 0||--dump-phase=tidy --verify-phases @IN@
 0||--dump-phase=scalar2 --limit rounds=2 @IN@
+0||--dump-phase=inline1 --verify-phases @IN@
+0||--dump-phase=clean1 --limit rounds=3 @IN@
+2|--dump-phase names round 3, and there are 2|--dump-phase=clean3 --limit rounds=2 @IN@
+2|unknown or repeated flag `--dump-phase=clean0`|--dump-phase=clean0 @IN@
+2|unknown or repeated flag `--dump-phase=inline1`|--dump-phase=clean1 --dump-phase=inline1 @IN@
 2|unknown or repeated flag `--dump-phase=load`|--dump-phase=slot --dump-phase=load @IN@
 2|unknown or repeated flag `--dump-phase=load3`|--dump-phase=load3 @IN@
 2|--passes=base runs no decision|--passes=base --dump-phase=site @IN@

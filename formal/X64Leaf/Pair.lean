@@ -37,7 +37,8 @@ def inBody (fr : Frame) (ss : SymState) : Bool := frameOff (ss.regs X64.Reg.rsp)
 def sameE (T : Ir.Types) (ci : List (Nat × Bool × Nat)) (ty : Ir.Ty) (mode : A64Leaf.RepMode)
     (irE a : SymExpr) : Bool :=
   exprsMatch T ci ty mode irE a || exprsMatch T ci ty mode (plainE ci irE) (plainE ci a) ||
-    exprsMatch T ci ty mode (plusE ci irE) (plusE ci a)
+    exprsMatch T ci ty mode (plusE ci irE) (plusE ci a) ||
+    (decide (mode = .lowBits) && Half.sameLow T ty (plainE ci irE) (plainE ci a))
 
 def symPlace (ss : SymState) : CutPlace → Option SymExpr
   | .reg r => some (ss.regs r)

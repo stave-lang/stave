@@ -49,10 +49,14 @@ the base passes on the canonical result. `M` is the loaded `checked` module of a
 canonical. `D` decides (section 3), `X` expands (section 4), `C*` cleans up (section 5), `B` is
 the base passes (section 6), `canon` is checked-ir.md "Canonical module". In the last round `C*`
 also runs the phases on the merged body and, on every target, writes the call-site stores
-(section 12). Each phase reads only the module the previous one wrote. With `n` rounds, `--dump-phase=inline` and
-`--dump-phase=clean` print the canonical module after `X` and after `C*` of round `n`; H7 has the
-texts between them. [N: a
+(section 12); a round before the last does neither, and there an accepted row of the call-site store stays a call (H3).
+Each phase reads only the module the previous one wrote. With `n` rounds, `--dump-phase=inline` and
+`--dump-phase=clean` print the canonical module after `X` and after `C*` of round `n`, `--dump-phase=inlineR` and
+`--dump-phase=cleanR` those of round `R`, `1 <= R <= n`; H7 has the texts between them. [N: a
 composition of functions.]
+
+A second round decides on cleaned bodies. It takes a callee that `C*` of the first round made small, and it sees the loop
+a copy was put into: a call that stands in no loop of its own fn, but whose fn was copied into a loop, is a row in that loop.
 
 **P2.** Every phase keeps every fn, its instance id, header, and `claim` lines, and the site,
 string, static, `main`, and `cell` lines and the stack section. Only bodies change, and with them
@@ -87,7 +91,7 @@ phase module and the output may hold one.
 | `W_CALL` | `limits.call_saved` | 3 | the weight an inlined call removes |
 | `SLOT_CALLEE` | `limits.slot_callee` | 64 | largest closed slot bytes `SB` of an inlined callee |
 | `SLOT_CALLER` | `limits.slot_caller` | 1024 | most slot bytes one caller gains in a round |
-| `ROUNDS` | `limits.rounds` | 1 | rounds of rule P1 (`stave ir opt --limit NAME=N` overrides a limit for one run) |
+| `ROUNDS` | `limits.rounds` | 2 | rounds of rule P1 (`stave ir opt --limit NAME=N` overrides a limit for one run) |
 | `IF_ARM` | `limits.if_arm` | 3 | the most weight of moved instructions of an arm that accumulates (C3b) |
 | `IF_PLAIN` | `limits.if_plain` | 0 | the most weight of moved instructions of an arm that does not (C3b) |
 | `IF_SELECT` | `limits.if_select` | 1 | the most plain selects of one if-conversion (C3b) |
@@ -206,7 +210,7 @@ a panic report entry, which is never marked `inline`, so it fails `noret` or `kn
 [N: pointwise.]
 
 **F10. `loop(f, b)`**: block `b` of `f` has loop depth (B7) at least 1. Only rows whose callee
-has `T < S(g, r) <= T_LOOP` (F12) read it. [F: as B7.]
+has `T < S(g, r) <= T_LOOP` (F12), and the rows of D2 in a round after the first, read it. [F: as B7.]
 
 **F11. `kept(g)`, `RS(g, i)`, `writes(g)`**: for a fn `g` with `S(g) <= T_LOOP`, or `S(g) <= T_LOOP + T`
 where F12 can take something off, whether every
@@ -244,7 +248,9 @@ and for every param `i` with `RS(g, i)` the row's argument `a_i` is rooted, as t
 reload address, at a `slot`, a cast of one, or a shared `&` param of `f` whose pointee is not an
 `UnsafeCell` (never a `&mut` param), in `s` field steps with `RS(g, i) + s <= DEPTH - 1`. A call in a loop runs once per iteration, and the registers it
 clobbers hold no value live across it. A copy of a callee that fails `audit` would leave an access
-the audit refuses: its call stays.
+the audit refuses: its call stays. In a round after the first (the module has level `opt`) a callee whose own body has a
+loop is a candidate only with `loop(f, b)`: its loop costs more than one call, and a caller that takes it has fewer
+registers for it.
 
 **D3. Order.** Candidates sort by the key `(S(g), b, k)` ascending. The key is total: `(b, k)`
 names one instruction of `f`. [A.]
@@ -265,7 +271,7 @@ cyclic component decide like other callers; their callees inside the component f
 
 **D6. Verdict** of a row: the name of the first test it fails, in the order `nobody`, `noret`,
 `cyclic`, `altstack` (caller), `symbol`, `known`, `indirect`, `gpu`, `features`, `cold`, then
-**`size`** (`S(g, r) > T`, unless `S(g, r) <= T_LOOP` and `loop(f, b)`), **`slots`**
+**`size`** (`S(g, r) > T`, unless `S(g, r) <= T_LOOP` and `loop(f, b)`, or the last rule of D2), **`slots`**
 (`SB(g) > SLOT_CALLEE`), **`audit`** (D2), **`budget`** (a candidate D4 does not accept); else
 **`inline`**, or **`site`** when the callee is the call-site store and H3 keeps its call. [N: the
 first failing test of a fixed list.]
@@ -421,7 +427,8 @@ range for every `x`, so I1 holds. A `select c x y` whose `x` and `y` are the sam
 deleted and its result reads `x`; a `select c 1 0` of result type `bool` reads `c`. In place, a
 `select c 1 0` of an int result type R becomes `cast R c`, and a `select c 0 1` of result type
 `bool` becomes `not c`. `slice.ptr` and `slice.len` of a `slice.make` are not
-forwarded: the post-opt bounds audit ties a guard to a slice through its `slice.len`.
+forwarded here: the post-opt bounds audit ties a guard to a slice through its `slice.len`. The
+late step forwards them behind the audit.
 [N: a fold never turns a constant back into a value, a forwarded `get` reads an operand of a
 `make` that C2 never deletes, and an identity
 reads an operand of its own instruction, whose value is the instruction's on every input, so the
@@ -482,7 +489,7 @@ arm: `cbr c J(a..) J(b..)`), and:
   accumulating op, else at most `IF_PLAIN`;
 - per position `j` of `J`'s params, with `a` the argument on `T`'s side and `b` on `F`'s: `a` and
   `b` are the same operand, or one is an accumulating `r` as above, or else *plain*; some
-  position is not the first kind, at most `IF_SELECT` are plain, and the params at the positions
+  position is not the first kind or there is an arm, at most `IF_SELECT` are plain, and the params at the positions
   of the last two kinds have an int, `bool`, `char`, or thin pointer type;
 - no param at a position of the last two kinds is an *index source*: a value a live `addr.elem`,
   `get`, or `set` reads, or one a live `cast add sub add.wrap sub.wrap` reads whose result is an
@@ -564,15 +571,17 @@ type table when the module lacks them. [N: pointwise.]
 **B3. Chunk bounds.** B1 with the parts `%v = sub.sat t n k`, `n` a value and `k` an int constant,
 grouped by `(n, t, k)`.
 
-**B4. Repeated values.** A *candidate* is an instruction whose op is one of `add sub mul neg
+**B4. Repeated values.** A *candidate* is an instruction whose op is one of `add sub mul div rem neg
 add.wrap sub.wrap mul.wrap shl.wrap shr.wrap add.sat sub.sat mul.sat shl shr and or xor eq ne lt le gt
-ge`, whose result type is an int type or `bool`, and which has at most two operands. Its *key* is
-`(op, result type, operands)`, an int constant compared by value, a value by identity (as in
-B4's input), any other operand as the same operand (section 0). The walk visits the dominator
-tree of the body in preorder from `b0`, a block's children in ascending block number, and keeps a
+ge`, whose result type is an int type or `bool`, and which has at most two operands, or a
+`check.bounds`. Its *key* is `(op, result type, operands)`, an int constant compared by value, a
+value by identity (as in B4's input), any other operand as the same operand (section 0); the key of
+a `check.bounds` holds no type. B1 has made the lengths of one slice one value, so two checks of one
+index of one slice have one key. The walk visits the dominator tree of the body in preorder from
+`b0`, a block's children in ascending block number, and keeps a
 scope: the keys added by the blocks on the current path. At each candidate `i` of the visited
-block `x`, in order: if its key is in scope with result `p`, `i` is deleted and its result
-replaced by `p`; else it enters the scope with `i`'s result. The instruction that added `p`
+block `x`, in order: if its key is in scope with result `p`, `i` is deleted and its result, if it
+has one, replaced by `p`; else it enters the scope with `i`'s result. The instruction that added `p`
 dominates `i` and ran on the same operands; it computed the same result, or trapped first, so
 `i` never traps. [A: among equal keys in scope the survivor is the first in dominator preorder
 and instruction order; a fixed sequential procedure on one body.]
@@ -645,7 +654,7 @@ it as they count an `inline` row. Each line ends with one `\n`; nothing else is 
   array index constant past the length, its result read and unread; more than one round. A case
   run under limits other than the table's keeps them beside its texts in a file `limits`, one
   `NAME=N` per line (K1), each passed as `--limit NAME=N` to every run of the case (10.10:
-  `cap=20`). A case is a directory holding `input.ir` and, of the texts it checks,
+  `cap=20`, `rounds=1`). A case about one round has `rounds=1`. A case is a directory holding `input.ir` and, of the texts it checks,
   `inline.txt` (the `inline` dump), `inline.ir` (after `X`), `clean.ir` (after `C*`, omitted
   when equal to `output.ir`), `output.ir`; and `limits` when it has one. A case run with
   `--passes=base` holds a file `passes` with the one line `base`, and only `input.ir` and
@@ -672,14 +681,14 @@ it as they count an `inline` row. Each line ends with one `\n`; nothing else is 
 - **Mutants**: a fixed list of seeded faults in the optimizer (a swapped argument in `σ`, a
   dropped slot move, a missing `K` param, an off-by-one block place, a skipped tie-break, a wrong
   prefix cut, a fold with the wrong signedness, ...), each built and run through the goldens, the
-  verifiers, and the behaviour gate: every mutant is killed. Built for one pass, the fills of
-  opt-loops.md section 7: `tests/mutants/fill.txt`, run against the unit tests alone
+  verifiers, and the behaviour gate: every mutant is killed. Built for two passes, the fills and the
+  blocks of opt-loops.md sections 7 and 8: `tests/mutants/fill.txt`, run against the unit tests alone
   (`opt-mutants`). No other pass has a list (`stage1-irmut` mutates IR texts for the reader and the
   verifier, not the optimizer).
 
 ## 10. Worked examples
 
-Target `x86_64-linux-v2` (baseline `sse42`), the constants of K1. Each input is a complete
+Target `x86_64-linux-v2` (baseline `sse42`), the constants of K1, one round (`rounds=1`). Each input is a complete
 `release checked` text; each output repeats the input's lines except the header (`release opt`)
 and the bodies shown. `canon` keeps every type in 10.1-10.6 and 10.9-10.10, so type ids do not
 change there; 10.7 and 10.8 show their whole output.
@@ -2046,8 +2055,8 @@ The lane-loop expander rests on M25, not on this order.
 ## 12. The phases on the merged body
 
 Each phase has a file with its exact rules: [opt-memory.md](opt-memory.md) (`mem`) and
-[opt-scalar.md](opt-scalar.md) (`scalar`). `site` is specified in H3 below; `loops` and `late`
-(`split`, `combine`) currently have no separate contract files (`late` applies H6 below). A phase
+[opt-scalar.md](opt-scalar.md) (`scalar`), [opt-loops.md](opt-loops.md) (`loops`), and
+[opt-late.md](opt-late.md) (`late`, with H6 below). `site` is specified in H3 below. A phase
 without rules there changes nothing. This section holds what they share.
 
 **H1. Order.** On `x86_64-linux`, `aarch64-linux`, their feature levels, `aarch64-none`, and `aarch64-macos`, in the last round, per body `f`:
@@ -2073,34 +2082,47 @@ no longer fits. The budget is not refilled.
 place of their caller. The decision counts its rows as rows of an inlined fn, so `S`, `size0`, and
 every other verdict are what they are when `X` expands it. When its own body, with its accepted rows
 expanded, is one block without slots and ends in `ret`, an accepted row gets the verdict `site`: the
-call stays through `X` and all phases, and after the last phase each one that is left is replaced by
+call stays through `X`, through the rounds before the last, and through all phases, and after the last phase each one that is left is replaced by
 the cleaned body of the store, its param by the argument, on every target and whatever the switches
 say. Else (the store of a GPU target has several blocks) the row is an `inline` row. A row that is
 not accepted stays a call.
 
+The phase `site` moves and drops these calls. The word they write is a field of the thread's block: `set_user_site` stores the
+whole field, at an address made of `intrinsic.thread_block`, casts, constant sums, and `addr.field`, whose offset is that of the
+field in the block's layout. What a call does to the word is computed on the module `X` reads: a fn reads it (before it stores
+it), writes it, or neither, through its callees too; the address may pass to one-block fns that only load from it, store to it,
+or give it back. `call.ind`, a fn without a body, a call into C and a change of stack read and write it. The phase does nothing in the whole module when
+the store has another form, when the address of the field goes anywhere else, when a fn other than `set_user_site` computes with
+the block's address as a number, or when the signal handler or the report of a failed check (`runtime.panic.trap`, `begin`) reads the word. In a body, a store that every way overwrites before a
+read is dropped, a store that only some ways read moves to those ways (never into a loop it stood in front of), and a read behind a constant store is the
+constant. At a `ret` the word counts as read, unless every caller stores it again before a read.
+
 **H4. Types.** A phase adds no type while bodies are worked on. Before the first body the type table
 gets, in type order, `ptr const T` and `ptr mut T` for each element type `T` of a slice type, then for
-each field or element type `T` of every struct, tuple, and array type that is the type of a value.
+each field or element type `T` of every struct, tuple, and array type that is the type of a value. The vectors
+of 16 bytes for section 9 of [opt-loops.md](opt-loops.md) come between these two groups.
 `canon` drops what no body uses.
 
 **H5. A refused fn.** The bounds audit reads the module after `canon`. When it refuses fns, the
 optimizer runs again on the input module with every switch of H1 off for these fns only. Inline
 decisions do not depend on the switches, and after `X` bodies are independent, so no other body
 changes. When the audit refuses again, all bodies run with the switches off; when it refuses that
-module too, the compiler stops with an internal error (exit 3). `--timings` then has a line
+module too, the compiler stops with an internal error (exit 3). Only the last round runs again: the rounds before it have no
+phases, so the module they leave is the same. `--timings` then has a line
 `opt again` with the number of fns whose switches were off in the last run. With `strict=1` the first refusal is the error, and
 the IR verifier reads the module before the audit does. `--dump=off` lists the fns whose switches were off in
 the last run. `stave ir opt` runs once and refuses what the audit refuses; with that list as `--off LIST` it switches the same fns
-off and prints the texts of the compile. With `rounds` other than 1 there is no second run either.
+off and prints the texts of the compile.
 
 **H6. The late step** runs behind the audit, on `x86_64-linux`, `aarch64-linux`, their feature levels, `aarch64-none`, and `aarch64-macos`: it applies what the
-audit proved, then splits and combines. `split` changes nothing yet. `combine` joins loads: a tree of `or`, `xor`, `add`, and `add.wrap` in one
+audit proved, then splits and combines, and deletes what nothing reads any more ([opt-late.md](opt-late.md)). `split` lets the readers of the pointer and the length of a made slice read what it was made of. `share` makes the address of an element that is an aggregate once. `combine` joins loads: a tree of `or`, `xor`, `add`, and `add.wrap` in one
 block whose leaves are 2, 4, or 8 loads of `u8`, each used once, widened, and shifted to a byte of its own (`shl`, `shl.wrap` by
 a constant multiple of 8), and which covers the lowest bytes without a gap, becomes one load of that width when the addresses
 are consecutive, going up (or down: then a `bswap` follows) with the byte, and nothing from the first load to the root may write.
 Then it writes a `vec.lookup` of 8 or 16 byte lanes whose indices are loaded from a static as a `vec.permute`: every index byte is below
 the lane count, the static holds no refs, no other static points at it, and in the whole module its address only reaches address rows and loads.
-`--dump=opt` and `stave ir opt` print the module before the late step, the form the audit accepts; `--dump=late` and `--dump-phase=late` print the one behind it.
+`--dump=opt` and `stave ir opt` print the module before the late step, the form the audit accepts; `--dump-phase=proved` prints the one in which
+only the proofs are applied (checks gone, operations wrapped), and `--dump=late` and `--dump-phase=late` print the one behind the whole step.
 The IR verifier reads the module after it. `stave ir build` on a text of
 level `opt` runs the late step too, without proofs when the audit does not accept the text.
 
@@ -2116,7 +2138,7 @@ touched, so a body that a phase leaves alone has the same text on both sides of 
 | `slot`, `slot2` | the removal of the slots nothing reads, with their stores. No `C*` ran |
 | `mem`, `mem2` | `mem` and its `C*` |
 | `scalar`, `scalar2` | `scalar` |
-| `unroll`, `unswitch`, `loops` | each part of `loops` (copies of a loop with few trips, a loop per side of a test that does not change, code moved in front of a loop) and its `C*` |
+| `unroll`, `unswitch`, `hoist`, `loops` | each part of `loops` (copies of a loop with few trips, a loop per side of a test that does not change, code moved in front of a loop, a copy of a loop behind tests of its lengths, blocks of 16 bytes) and its `C*` |
 | `site` | `site` and its `C*` |
 
 A name with a 2 is the second run of `mem` and `scalar`, behind `loops`. On a target without phases every stop has the text of `tidy`.

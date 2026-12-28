@@ -248,7 +248,7 @@ for b in irproof irrun ircode oracle; do
 done
 PROOF_ELF=${PROOF_ELF:-fixed}
 PROOF_STEPS=$("$BIN/irproof" steps | tr '\n' ' ')
-case $PROOF_STEPS in "elide:ir calls:inline "*) ;; *)
+case $PROOF_STEPS in "elide:ir calls1:inline1 clean1:clean1 calls:inline "*) ;; *)
   echo "proof-gate: $BIN/irproof names no steps" >&2
   exit 2
   ;;
@@ -541,7 +541,7 @@ cases() {
       steps=
       for pair in $PROOF_STEPS; do
         phase=${pair#*:}
-        [ "$phase" != ir ] || continue
+        case "$phase $lims" in "ir "* | "inline1 "*"--limit rounds=1 "* | "clean1 "*"--limit rounds=1 "*) continue ;; esac
         steps=$steps,${pair%%:*}
         set -- "$@" "$o.$phase"
         [ "$phase" != opt ] || continue

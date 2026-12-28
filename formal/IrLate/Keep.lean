@@ -34,9 +34,35 @@ theorem clear_val {F : Fixed} {T : Tables} {m : Mem} {fill : Raw} {op : Op} {ty 
       · exact .inr (.inr ⟨_, rfl⟩)
       · exact .inr (.inl ⟨_, rfl⟩)
 
+def Passed (F : Fixed) (T : Tables) (i : Inst) (e : Env) : Prop :=
+  ∀ a b, i.op = .checkBounds → i.args = [a, b] → (opnd F T e a).toInt < (opnd F T e b).toInt
+
+theorem passed_act {F : Fixed} {T : Tables} {i : Inst} {e : Env} {m m' : Mem} {fill : Raw} {v : Option Val}
+    (h : act F T m fill i.op i.ty i.tys (i.args.map (opnd F T e)) = .val v m') : Passed F T i e := by
+  intro a b ho ha
+  rw [ho, ha] at h
+  have h : (if (opnd F T e a).toInt < (opnd F T e b).toInt then Act.val none m else .trap .bounds) = .val v m' := h
+  split at h
+  · assumption
+  · cases h
+
+theorem passed_ask {F : Fixed} {T : Tables} {i : Inst} {e : Env} {m : Mem} {fill : Raw} {o : Ask} {as : List Val}
+    (h : act F T m fill i.op i.ty i.tys (i.args.map (opnd F T e)) = .ask o as) : Passed F T i e := by
+  intro a b ho ha
+  rw [ho, ha] at h
+  have h : (if (opnd F T e a).toInt < (opnd F T e b).toInt then Act.val none m else .trap .bounds) = .ask o as := h
+  split at h <;> cases h
+
+theorem passed_call {F : Fixed} {T : Tables} {i : Inst} {e : Env} {m : Mem} {fill : Raw} {f : FnId} {as : List Val} {t : Bool}
+    (h : act F T m fill i.op i.ty i.tys (i.args.map (opnd F T e)) = .call f as t) : Passed F T i e := by
+  intro a b ho ha
+  rw [ho, ha] at h
+  have h : (if (opnd F T e a).toInt < (opnd F T e b).toInt then Act.val none m else .trap .bounds) = .call f as t := h
+  split at h <;> cases h
+
 inductive Became (F : Fixed) (T : Tables) (i : Inst) (e : Env) : Env → Prop
-  | rest : i.res = none → Became F T i e e
-  | wait : clear i.op = false → Became F T i e e
+  | rest : i.res = none → Passed F T i e → Became F T i e e
+  | wait : clear i.op = false → Passed F T i e → Became F T i e e
   | put {r : Vid} {v : Val} : i.res = some r → (clear i.op = false ∨ ∃ m fill m', act F T m fill i.op i.ty i.tys (i.args.map (opnd F T e)) = .val (some v) m') →
       Became F T i e (e.insert r v)
 
@@ -92,19 +118,19 @@ theorem keep_step {g : FnId} (hx : A.body? g = some bs) (K : Keeps W A g bs P) {
     rw [hi] at cd
     have go : ∀ e, Became W.toFixed A.tab i f.env e → Standing g P ({ f with pos := f.pos + 1, env := e } :: rest) := fun e k =>
       whole.top rfl rfl fun own' => K.next f b i e own' (h1 own') fine (own own') hi k
-    have wide : ∀ v, clear i.op = false → Became W.toFixed A.tab i f.env (f.env.set i.res v) := by
-      intro v hs
+    have wide : ∀ v, clear i.op = false → Passed W.toFixed A.tab i f.env → Became W.toFixed A.tab i f.env (f.env.set i.res v) := by
+      intro v hs hq
       cases hr : i.res with
-      | none => exact .rest hr
+      | none => exact .rest hr hq
       | some r => cases v with
-        | none => exact .wait hs
+        | none => exact .wait hs hq
         | some v => exact .put hr (.inl hs)
     by_cases hs : i.op = .slot
     · rw [step_inst cd] at key
       unfold stepInst at key
       rw [ite_eq_left hs] at key
       split at key <;> rcases key with key | ⟨_, _, _, _, _, key, _⟩ <;> cases key
-      exact go _ (wide _ (by rw [hs]; rfl))
+      exact go _ (wide _ (by rw [hs]; rfl) fun _ _ h => by rw [hs] at h; cases h)
     · rw [step_act cd hs] at key
       cases ha : act W.toFixed A.tab n ch.fill i.op i.ty i.tys (i.args.map (opnd W.toFixed A.tab f.env)) with
       | trap q => rw [ha] at key; rcases key with key | ⟨_, _, _, _, _, key, _⟩ <;> cases key
@@ -114,12 +140,12 @@ theorem keep_step {g : FnId} (hx : A.body? g = some bs) (K : Keeps W A g bs P) {
         rcases key with key | ⟨_, _, _, _, _, key, _⟩ <;> cases key
         refine go _ ?_
         cases hsc : clear i.op with
-        | false => exact wide v hsc
+        | false => exact wide v hsc (passed_act ha)
         | true =>
           rcases clear_val (F := W.toFixed) (T := A.tab) (m := n) (fill := ch.fill) (ty := i.ty) (tys := i.tys) (as := i.args.map (opnd W.toFixed A.tab f.env)) hsc
             with ⟨q, k⟩ | ⟨w, k⟩ | ⟨w, k⟩ <;> rw [ha] at k <;> cases k
           cases hr : i.res with
-          | none => exact .rest hr
+          | none => exact .rest hr (passed_act ha)
           | some r => exact .put hr (.inr ⟨_, _, _, ha⟩)
       | ask o' as' =>
         have hsc : clear i.op = false := by
@@ -128,7 +154,7 @@ theorem keep_step {g : FnId} (hx : A.body? g = some bs) (K : Keeps W A g bs P) {
             (by simpa using no) with ⟨q, k⟩ | ⟨w, k⟩ | ⟨w, k⟩ <;> rw [ha] at k <;> cases k
         rw [ha] at key
         rcases key with key | ⟨_, _, _, _, _, key, rfl⟩ <;> cases key
-        exact go _ (wide _ hsc)
+        exact go _ (wide _ hsc (passed_ask ha))
       | call q as sta =>
         have hsc : clear i.op = false := by
           refine Classical.byContradiction fun no => ?_
@@ -142,13 +168,13 @@ theorem keep_step {g : FnId} (hx : A.body? g = some bs) (K : Keeps W A g bs P) {
         · rcases key with key | ⟨_, _, _, _, _, key, _⟩ <;> cases key
         split at key
         · rcases key with key | ⟨_, _, _, _, _, key, rfl⟩ <;> cases key
-          exact go _ (wide _ hsc)
+          exact go _ (wide _ hsc (passed_call ha))
         · split at key
           · split at key
             · rename_i fr m' he
               rcases key with key | ⟨_, _, _, _, _, key, _⟩ <;> cases key
               obtain ⟨b0, e1, e2, _, e4, _⟩ := enter_go he
-              refine .cons (fun e => ?_) (fun w hw e v => ?_) (go _ (.wait hsc))
+              refine .cons (fun e => ?_) (fun w hw e v => ?_) (go _ (.wait hsc (passed_call ha)))
               · rw [e4] at e ⊢
                 have e : q = g := e
                 subst e
@@ -159,7 +185,7 @@ theorem keep_step {g : FnId} (hx : A.body? g = some bs) (K : Keeps W A g bs P) {
                 refine K.next f b i _ e (h1 e) fine (own e) hi ?_
                 show Became _ _ i f.env (give f.env (dest i.res sta) v)
                 cases hr : i.res with
-                | none => exact .rest hr
+                | none => exact .rest hr (passed_call ha)
                 | some r => cases sta <;> exact .put hr (.inl hsc)
             · rcases key with key | ⟨_, _, _, _, _, key, _⟩ <;> cases key
             · rcases key with key | ⟨_, _, _, _, _, key, _⟩ <;> cases key

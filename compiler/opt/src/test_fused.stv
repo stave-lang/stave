@@ -90,18 +90,29 @@ fn two_pointers(dead: &str, used: &str) -> vec.Vec<u8> {
     return o;
 }
 
-fn stepwise(src: &[u8]) -> vec.Vec<u8> {
+fn limits(rounds: u64) -> decide.Limits {
+    let mut lim = decide.Limits.table();
+    lim.rounds = rounds;
+    return lim;
+}
+
+fn stepwise(src: &[u8], rounds: u64) -> vec.Vec<u8> {
     let mut ld = load.load(src);
     debug.assert(ld.ok(), "the module loads");
     canon.canon(&mut ld.m);
-    let fx = facts.build(&ld.m);
-    let d = decide.decide(&ld.m, &fx, &decide.Limits.table());
-    let sum = summary.build(&ld.m);
-    let ends = sitesum.Sums.build(&ld.m, d.site);
-    expand.run_in(&mut ld.m, &fx, &d, 1);
-    canon.canon(&mut ld.m);
-    fused.tidy(&mut ld.m, ends, 1, &decide.Limits.table(), &sum, true);
-    canon.canon(&mut ld.m);
+    let lim = limits(rounds);
+    for r in 0..rounds {
+        let last = r + 1 == rounds;
+        let fx = facts.build(&ld.m);
+        let mut d = decide.decide(&ld.m, &fx, &lim);
+        if !last { d.leave_sites(); }
+        let sum = if last then summary.build(&ld.m) else summary.none();
+        let ends = if last then sitesum.Sums.build(&ld.m, d.site) else sitesum.Sums.only(d.site);
+        expand.run_in(&mut ld.m, &fx, &d, 1);
+        canon.canon(&mut ld.m);
+        fused.tidy(&mut ld.m, ends, 1, &lim, &sum, last);
+        canon.canon(&mut ld.m);
+    }
     base.run_in(&mut ld.m, 1);
     canon.canon(&mut ld.m);
     ld.m.level = model.LEVEL_OPT;
@@ -110,18 +121,124 @@ fn stepwise(src: &[u8]) -> vec.Vec<u8> {
     return out;
 }
 
+fn whole(src: &[u8], rounds: u64) -> vec.Vec<u8> {
+    let mut ld = load.load(src);
+    canon.canon(&mut ld.m);
+    let none = vec.Vec::<bool>.new();
+    fused.run(&mut ld.m, &limits(rounds), none.as_slice());
+    return print.print(&ld.m);
+}
+
 fn agrees(src: &[u8], what: &str) {
-    let want = stepwise(src);
+    let want = stepwise(src, 1);
     let runs = [1usize, 2, 7, 64, 1000];
     for k in 0..runs.len() {
         let mut ld = load.load(src);
         canon.canon(&mut ld.m);
-        let p = fused.plan(&ld.m, &decide.Limits.table());
-        fused.run_in(&mut ld.m, &p, runs[k], &decide.Limits.table());
+        let p = fused.plan(&ld.m, &limits(1));
+        fused.run_in(&mut ld.m, &p, runs[k], &limits(1));
         debug.assert(print.print(&ld.m).as_slice().eq(want.as_slice()), what);
         canon.canon(&mut ld.m);
         debug.assert(print.print(&ld.m).as_slice().eq(want.as_slice()), "the output is canonical");
     }
+    for rounds in 1..4u64 {
+        debug.assert(whole(src, rounds).as_slice().eq(stepwise(src, rounds).as_slice()), what);
+    }
+}
+
+fn waste(o: &mut vec.Vec<u8>, f: u32, rows: u32) {
+    test_scramble.put(o, &["fn @", " m.waste(t0) -> t0 {\nb0(%0: t0):\n"], f);
+    for k in 1..rows + 1 {
+        test_scramble.put(o, &["  %", " = add.wrap t0 7 1\n"], k);
+    }
+    bytes.push_str(o, "  ret %0\n}\n");
+}
+
+fn chain(o: &mut vec.Vec<u8>, f: u32, rows: u32) {
+    test_scramble.put(o, &["fn @", " m.chain(t0) -> t0 {\nb0(%0: t0):\n"], f);
+    for k in 1..rows + 1 {
+        test_scramble.put(o, &["  %", " = mul.wrap t0 %"], k);
+        test_scramble.put(o, &["", " 3\n"], k - 1);
+    }
+    test_scramble.put(o, &["  ret %", "\n}\n"], rows);
+}
+
+test fn a_second_round_takes_the_callee_that_the_first_one_made_small() {
+    let mut src = vec.Vec::<u8>.new();
+    header(&mut src);
+    waste(&mut src, 0, 70);
+    bytes.push_str(&mut src, "fn @1 m.top(t0) -> t0 {\nb0(%0: t0):\n  %1 = call t0 @0 %0\n  %2 = add.wrap t0 %1 5\n  ret %2\n}\n");
+    debug.assert(whole(src.as_slice(), 1).as_slice().contains(mem.str_bytes("call t0 @0")), "too large as it is written");
+    debug.assert(!whole(src.as_slice(), 2).as_slice().contains(mem.str_bytes("call t0 @0")), "small once it is clean");
+    agrees(src.as_slice(), "a callee of dead rows");
+}
+
+test fn a_second_round_sees_the_loop_a_copy_was_put_into() {
+    let mut src = vec.Vec::<u8>.new();
+    header(&mut src);
+    chain(&mut src, 0, 40);
+    bytes.push_str(&mut src, "fn @1 m.mid(t0) -> t0 {\nb0(%0: t0):\n  %1 = call t0 @0 %0\n  %2 = add.wrap t0 %1 1\n  ret %2\n}\n");
+    bytes.push_str(&mut src, "fn @2 m.top(t0) -> t0 {\nb0(%0: t0):\n  br b1(0, %0)\nb1(%1: t0, %2: t0):\n  %3 = lt t1 %1 %0\n  cbr %3 b2() b3()\nb2():\n  %4 = call t0 @1 %2\n  %5 = add.wrap t0 %1 1\n  br b1(%5, %4)\nb3():\n  ret %2\n}\n");
+    let one = whole(src.as_slice(), 1);
+    let two = whole(src.as_slice(), 2);
+    let top = mem.str_bytes("fn @2 m.top");
+    let of = fn(o: &[u8]) -> usize { return bytes.find_bytes(o, top); };
+    debug.assert(one.as_slice()[of(one.as_slice())..one.len()].contains(mem.str_bytes("call t0 @0")), "outside a loop of its own caller");
+    debug.assert(!two.as_slice()[of(two.as_slice())..two.len()].contains(mem.str_bytes("call t0 @")), "in the loop of the caller's caller");
+    debug.assert(two.as_slice()[0..of(two.as_slice())].contains(mem.str_bytes("call t0 @0")), "the caller without a loop keeps its call");
+    agrees(src.as_slice(), "a call that a copy brings into a loop");
+}
+
+fn spin(o: &mut vec.Vec<u8>, f: u32, rows: u32) {
+    test_scramble.put(o, &["fn @", " m.spin(t0) -> t0 {\nb0(%0: t0):\n"], f);
+    for k in 1..rows + 1 {
+        test_scramble.put(o, &["  %", " = add.wrap t0 7 1\n"], k);
+    }
+    bytes.push_str(o, "  br b1(0, %0)\n");
+    test_scramble.put(o, &["b1(%", ": t0, "], rows + 1);
+    test_scramble.put(o, &["%", ": t0):\n"], rows + 2);
+    test_scramble.put(o, &["  %", " = lt t1 "], rows + 3);
+    test_scramble.put(o, &["%", " %0\n"], rows + 1);
+    test_scramble.put(o, &["  cbr %", " b2() b3()\nb2():\n"], rows + 3);
+    test_scramble.put(o, &["  %", " = add.wrap t0 "], rows + 4);
+    test_scramble.put(o, &["%", " 1\n"], rows + 1);
+    test_scramble.put(o, &["  %", " = xor t0 "], rows + 5);
+    test_scramble.put(o, &["%", " "], rows + 2);
+    test_scramble.put(o, &["%", "\n"], rows + 1);
+    test_scramble.put(o, &["  br b1(%", ", "], rows + 4);
+    test_scramble.put(o, &["%", ")\nb3():\n"], rows + 5);
+    test_scramble.put(o, &["  ret %", "\n}\n"], rows + 2);
+}
+
+test fn a_later_round_takes_a_callee_with_a_loop_only_into_a_loop() {
+    let mut src = vec.Vec::<u8>.new();
+    header(&mut src);
+    spin(&mut src, 0, 70);
+    bytes.push_str(&mut src, "fn @1 m.once(t0) -> t0 {\nb0(%0: t0):\n  %1 = call t0 @0 %0\n  %2 = add.wrap t0 %1 1\n  ret %2\n}\n");
+    bytes.push_str(&mut src, "fn @2 m.top(t0) -> t0 {\nb0(%0: t0):\n  br b1(0, %0)\nb1(%1: t0, %2: t0):\n  %3 = lt t1 %1 %0\n  cbr %3 b2() b3()\nb2():\n  %4 = call t0 @0 %2\n  %5 = add.wrap t0 %1 1\n  br b1(%5, %4)\nb3():\n  ret %2\n}\n");
+    let two = whole(src.as_slice(), 2);
+    let top = bytes.find_bytes(two.as_slice(), mem.str_bytes("fn @2 m.top"));
+    debug.assert(two.as_slice()[0..top].contains(mem.str_bytes("call t0 @0")), "its own loop outweighs one call");
+    debug.assert(!two.as_slice()[top..two.len()].contains(mem.str_bytes("call t0 @0")), "called on each trip");
+    agrees(src.as_slice(), "a callee with a loop");
+}
+
+test fn the_store_calls_stay_until_the_last_round() {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"x86_64-linux-v2\" release checked\ndecl d0 struct runtime.state.Block\ntype t0 int u 32\ntype t1 int u size\ntype t2 adt d0\ntype t3 ptr mut t2\ntype t4 ptr mut t0\nshape t2 struct t1 t1 t0\n");
+    bytes.push_str(&mut src, "fn @0 runtime.panic.set_user_site(t0) known {\nb0(%0: t0):\n  %1 = intrinsic.thread_block t1\n  %2 = cast t3 %1\n  %3 = addr.field t4 %2 2\n  store () %3 %0\n  ret\n}\n");
+    bytes.push_str(&mut src, "fn @1 m.top(t0) -> t0 {\nb0(%0: t0):\n  call () @0 7\n  %1 = add.wrap t0 %0 1\n  ret %1\n}\n");
+    let mut ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "the module loads");
+    canon.canon(&mut ld.m);
+    fused.early(&mut ld.m, &limits(2));
+    debug.assert(print.print(&ld.m).as_slice().contains(mem.str_bytes("call () @0 7")), "round 1 of 2 keeps the call");
+    let none = vec.Vec::<bool>.new();
+    fused.run(&mut ld.m, &limits(1), none.as_slice());
+    let out = print.print(&ld.m);
+    debug.assert(!out.as_slice().contains(mem.str_bytes("call () @0")), "the last one writes the store");
+    debug.assert(out.as_slice().eq(whole(src.as_slice(), 2).as_slice()), "rounds in one run or in two");
+    agrees(src.as_slice(), "store calls");
 }
 
 test fn one_pass_over_the_bodies_is_the_passes_in_turn() {
@@ -143,7 +260,7 @@ test fn parts_of_one_slice_go_shared_first() {
             agrees(src.as_slice(), "element pointers of two types on one slice, one of them otherwise only in dead code");
         }
     }
-    let out = stepwise(two_pointers("t6", "t5").as_slice());
+    let out = stepwise(two_pointers("t6", "t5").as_slice(), 1);
     let want = "  %2 = slice.ptr t5 %0\n  %3 = slice.ptr t6 %0\n";
     debug.assert(bytes.find_bytes(out.as_slice(), mem.str_bytes(want)) < out.len(), "the shared pointer first, then the mutable one B2 adds");
 }

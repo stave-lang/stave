@@ -435,6 +435,77 @@ theorem sar_wordE {ρ : SymEnv} {ci : Ints} (hci : CanonIntsOk ρ ci) {a b : Sym
   rw [wordE_ok, hx]
   exact asr_word x (small_ok h.2)
 
+theorem maskLen_ok {e : SymExpr} {k : Nat} (h : maskLen e = some k) (ρ : SymEnv) :
+    k ≤ 16 ∧ (evalSymExpr ρ e).toNat = 2 ^ k - 1 := by
+  unfold maskLen at h
+  split at h
+  · split at h
+    · rename_i hc; cases h; subst hc; exact ⟨by decide, rfl⟩
+    · split at h
+      · rename_i hc; cases h; subst hc; exact ⟨by decide, rfl⟩
+      · cases h
+  · cases h
+
+theorem and_mask {k : Nat} (hk : k ≤ 16) (wd : A64.Width) {c : BitVec 64} (hc : c.toNat = 2 ^ k - 1)
+    (x : BitVec 64) : evalSymBin .and wd x c = zextBv k x := by
+  have hs : c.toNat < 2 ^ 32 := by
+    rw [hc]
+    exact Nat.lt_of_lt_of_le (Nat.sub_lt (Nat.two_pow_pos k) (by decide)) (Nat.pow_le_pow_right (by decide) (by omega))
+  have hx : evalSymBin .and .x x c = zextBv k x := by
+    simp only [evalSymBin, A64.State.maskWidth, zextBv, show ¬ k ≥ 64 by omega, ite_false]
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_and, hc, Nat.and_two_pow_sub_one_eq_mod, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+    exact (Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.mod_le _ _) x.isLt)).symm
+  cases wd with
+  | w => rw [and_word (.inr hs)]; exact hx
+  | x => exact hx
+
+theorem and_swap (wd : A64.Width) (x y : BitVec 64) : evalSymBin .and wd x y = evalSymBin .and wd y x :=
+  congrArg (A64.State.maskWidth wd) (BitVec.and_comm _ _)
+
+theorem eval_maskE (ρ : SymEnv) (e : SymExpr) : evalSymExpr ρ (maskE e) = evalSymExpr ρ e := by
+  unfold maskE
+  split
+  · rename_i wd a b
+    split
+    · rename_i k h
+      obtain ⟨hk, hc⟩ := maskLen_ok h ρ
+      exact (and_mask hk wd hc _).symm
+    · split
+      · rename_i k h
+        obtain ⟨hk, hc⟩ := maskLen_ok h ρ
+        exact ((and_swap wd _ _).trans (and_mask hk wd hc _)).symm
+      · rfl
+  · rfl
+
+theorem and_zero {k : Nat} {x y : BitVec 64} (hx : x.toNat < 2 ^ k) (hy : y.toNat % 2 ^ k = 0) : x &&& y = 0#64 := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_and]
+  change _ = 0
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_and, Nat.zero_testBit]
+  by_cases hi : i < k
+  · have h : (y.toNat % 2 ^ k).testBit i = false := by rw [hy, Nat.zero_testBit]
+    rw [Nat.testBit_mod_two_pow, decide_eq_true hi, Bool.true_and] at h
+    rw [h, Bool.and_false]
+  · rw [Nat.testBit_lt_two_pow (lt_mono hx (Nat.le_of_not_lt hi)), Bool.false_and]
+
+theorem eval_dropE {ρ : SymEnv} {ci : Ints} (hci : CanonIntsOk ρ ci) (e : SymExpr) :
+    evalSymExpr ρ (dropE ci e) = evalSymExpr ρ e := by
+  unfold dropE
+  split
+  · split
+    · rename_i h
+      exact (and_zero (bits_ok hci _) h).symm
+    · rfl
+  · split
+    · rename_i h
+      subst h
+      exact (BitVec.zero_or).symm
+    · rfl
+  · rfl
+
 theorem eval_node {ρ : SymEnv} {ci : Ints} (hci : CanonIntsOk ρ ci) (e : SymExpr) :
     evalSymExpr ρ (node ci e) = evalSymExpr ρ e := by
   have hb : ∀ {a : SymExpr} {k : Nat}, bits ci a ≤ k → (evalSymExpr ρ a).toNat < 2 ^ k :=
@@ -492,7 +563,7 @@ theorem eval_narrowX {ρ : SymEnv} {ci : Ints} (hci : CanonIntsOk ρ ci) (e : Sy
   | .bin op wd a b =>
     have ha := eval_narrowX hci a
     have hb := eval_narrowX hci b
-    simp only [narrowX, eval_node hci, evalSymExpr, ha, hb]
+    simp only [narrowX, eval_node hci, eval_dropE hci, eval_maskE, evalSymExpr, ha, hb]
   | .un op wd a =>
     have ha := eval_narrowX hci a
     simp only [narrowX, eval_node hci, evalSymExpr, ha]

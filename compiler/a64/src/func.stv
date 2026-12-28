@@ -9,6 +9,7 @@ import cg;
 import inst;
 import intrin;
 import isel;
+import low;
 import map;
 import profile;
 import simd;
@@ -20,6 +21,7 @@ import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
 import obj.stub;
+import prims.sort;
 import std.mem;
 import std.vec;
 
@@ -73,8 +75,8 @@ impl Copy for PMove {}
 enum Test {
     Reg(asm.Reg),
     Flags(asm.Cond),
-    Zero(asm.Reg),
-    NonZero(asm.Reg),
+    Zero(asm.Width, asm.Reg),
+    NonZero(asm.Width, asm.Reg),
 }
 
 impl Copy for Test {}
@@ -192,6 +194,7 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32, want_map: bool, sym: u32
     let mut an = analysis.Analysis.new();
     an.no_fp = cx.no_fp;
     an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), cx.release, f as usize)?;
+    if cx.release { an.low = low.values(m, &an, cx.tys.as_slice(), f as usize); }
     // Long branch veneers start off and turn on once, when a conditional or 14-bit branch is out
     // of range; that round goes through the same home checks as every other.
     let mut veneers = false;
@@ -319,6 +322,63 @@ fn sym_repeats_in_blk(g: &cg.Cg, cur: u32, sym: u32) -> bool {
     return false;
 }
 
+fn emit_hoist_base(g: &mut cg.Cg, rn: u8, v: u32, off: i64) -> Result<(), cg.Fault> {
+    let rd = cg.xr(rn);
+    match g.cached(v) {
+        Option.Some(r) => { return g.add_imm(rd, cg.xr(r), off); }
+        Option.None => {}
+    }
+    match g.vkind(v) {
+        analysis.Vk.Slot => { return g.add_imm(rd, cg.SP, g.home(v) + off); }
+        _ => {}
+    }
+    g.ld(inst.MemSize.X, false, rd, cg.SP, g.home(v))?;
+    return g.add_imm(rd, rd, off);
+}
+
+fn hoistable_base(g: &cg.Cg, v: u32, li: u32) -> bool {
+    let i = v as usize;
+    match g.vkind(v) {
+        analysis.Vk.Slot => { return true; }
+        analysis.Vk.Gpr(_) => {}
+        _ => { return false; }
+    }
+    if i >= g.an.def_blk.len() || g.an.def_blk.as_slice()[i] == cg.NONE { return false; }
+    let blk = g.an.def_blk.as_slice()[i] as usize;
+    if li == cg.NONE { return blk == 0 && g.an.def_inst.as_slice()[i] == cg.NONE && g.owned(v).is_some(); }
+    let mut l = g.an.block_loop.as_slice()[g.an.rpo_of.as_slice()[blk] as usize];
+    while l != cg.NONE {
+        if l == li { return false; }
+        l = g.an.loop_parent.as_slice()[l as usize];
+    }
+    return true;
+}
+
+fn collect_bases(g: &mut cg.Cg, at: usize, li: u32, w: u32, cand_g: &mut vec.Vec<cg.HoistCandG>) {
+    let blk = g.an.emit.as_slice()[at];
+    let b = (g.blk_lo + blk) as usize;
+    let il = g.m.blk_ins_lo.as_slice()[b];
+    g.at = at;
+    g.cur = g.an.rpo_of.as_slice()[blk as usize];
+    g.cur_blk = blk;
+    for k in il..il + g.m.blk_ins_n.as_slice()[b] {
+        match isel.shifted_base(g, k) {
+            Option.Some((v, off)) => {
+                if off != 0 && hoistable_base(g, v, li) { cg.bump_cand_g_sym(cand_g, cg.AT_VALUE | v, off as% u64, w); }
+            }
+            Option.None => {}
+        }
+        if g.op(k) != tk.IR_T_ADDR_DOT_ELEM { continue; }
+        let a = g.args(k);
+        let p = g.opnd(a.lo);
+        if p.kind != model.O_VALUE || g.int_const(g.opnd(a.lo + 1)).is_some() { continue; }
+        match g.vkind(p.id) {
+            analysis.Vk.Slot => { cg.bump_cand_g_sym(cand_g, cg.AT_VALUE | p.id, 0, w); }
+            _ => {}
+        }
+    }
+}
+
 fn emit_hoist_loads(g: &mut cg.Cg, p: &cg.HoistPlan, evict: bool) -> Result<(), cg.Fault> {
     for k in 0..p.g_regs.len() {
         let rn = p.g_regs.as_slice()[k];
@@ -327,6 +387,8 @@ fn emit_hoist_loads(g: &mut cg.Cg, p: &cg.HoistPlan, evict: bool) -> Result<(), 
         if evict { g.evict_g_for_hoist(rn)?; }
         if sym == cg.NONE {
             cg.ck(g.a.mov_imm(cg.X, cg.xr(rn), val))?;
+        } else if sym & cg.AT_VALUE != 0 {
+            emit_hoist_base(g, rn, sym & ~cg.AT_VALUE, val as% i64)?;
         } else {
             cg.ck(g.a.addr_of_sym(cg.xr(rn), sym, val as% i64))?;
         }
@@ -414,7 +476,19 @@ fn collect_block_consts(g: &cg.Cg, blk: usize, w: u32, cand_g: &mut vec.Vec<cg.H
             simd.collect_vec_consts(g, ku, w, cand_g, cand_f);
             continue;
         }
-        if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ADDR_DOT_ELEM || op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD || op == tk.IR_T_KW_STORE || op == tk.IR_T_MEM_DOT_STORE_STREAM || op == tk.IR_T_KW_MAKE || op == tk.IR_T_SLICE_DOT_MAKE || op == tk.IR_T_FN_DOT_MAKE {
+        if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ADDR_DOT_ELEM || op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD || op == tk.IR_T_KW_MAKE || op == tk.IR_T_SLICE_DOT_MAKE || op == tk.IR_T_FN_DOT_MAKE {
+            continue;
+        }
+        if op == tk.IR_T_KW_STORE || op == tk.IR_T_MEM_DOT_STORE_STREAM {
+            let a = g.args(ku);
+            let o = g.opnd(a.lo + 1);
+            if a.n != 2 || o.kind != model.O_CONST { continue; }
+            match g.int_const(o) {
+                Option.Some(c) => {
+                    if c.lo != 0 { cg.bump_cand_g(cand_g, c.lo, w * cg.mov_imm_cost(c.lo, 64u32)); }
+                }
+                Option.None => {}
+            }
             continue;
         }
         let args = g.args(ku);
@@ -494,6 +568,8 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
     let mut entry_plan = cg.NONE;
     g.hoist_pre.clear();
     for _ in 0..nb { g.hoist_pre.push(false); }
+    let (keep_g, keep_f) = entry_masks(g);
+    let goals = reg_goals(g);
     if g.rel && nloops > 0 {
         let mut blk_clob = vec.Vec::<bool>.with_capacity(nb);
         for _ in 0..nb {
@@ -546,8 +622,9 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
                     l = g.an.loop_parent.as_slice()[l as usize];
                 }
                 collect_block_consts(g, blk, w, &mut cand_g, &mut cand_f);
+                collect_bases(g, at, cg.NONE, w, &mut cand_g);
             }
-            let plan = cg.pick_hoist_plan(g.an.own_g_mask, g.an.own_f_mask, &mut cand_g, &mut cand_f);
+            let plan = cg.pick_hoist_plan(g.an.own_g_mask, g.an.own_f_mask, keep_g, keep_f, &mut cand_g, &mut cand_f);
             if !plan.is_empty() {
                 plans.push(plan);
                 entry_plan = 0u32;
@@ -618,8 +695,9 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
                     }
                     if !in_l { continue; }
                     collect_block_consts(g, blk, w, &mut cand_g, &mut cand_f);
+                    collect_bases(g, at, li as% u32, w, &mut cand_g);
                 }
-                let plan = cg.pick_hoist_plan(g.an.own_g_mask, g.an.own_f_mask, &mut cand_g, &mut cand_f);
+                let plan = cg.pick_hoist_plan(g.an.own_g_mask, g.an.own_f_mask, keep_g, keep_f, &mut cand_g, &mut cand_f);
                 if !plan.is_empty() {
                     let pid = plans.len() as% u32;
                     plans.push(plan);
@@ -668,6 +746,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             g.map_rec.set_block(blk, b_pc);
             map_block_params(g, blk, b_pc);
         }
+        if blk == 0 { bind_entry(g); }
         let b = (g.blk_lo as usize) + blk;
         let il = g.m.blk_ins_lo.as_slice()[b] as usize;
         let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
@@ -680,7 +759,13 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             let s1 = saves_end(g, s0, ku);
             let i_lo = if g.map_on then g.a.offset() else 0u32;
             if ku != fused {
-                if g.an.own.len() > 0 { g.hint = edge_hint(g, blk, ku); }
+                if g.an.own.len() > 0 {
+                    g.hint = edge_hint(g, blk, ku);
+                    if g.hint == cg.NOREG { g.hint = cast_hint(g, ku); }
+                }
+                g.goal = goal_of(g, goals.as_slice(), ku);
+                g.goal_over = g.goal != cg.NOREG && reads_before_def(g, ku);
+                g.goal_from = cg.NONE;
                 g.row = ku;
                 for si in s0..s1 {
                     let sv = g.an.saves_v.as_slice()[si];
@@ -688,6 +773,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
                 }
                 inst_emit(g, ku)?;
                 g.hint = cg.NOREG;
+                g.goal = cg.NOREG;
                 for si in s0..s1 {
                     let sv = g.an.saves_v.as_slice()[si];
                     cross_save(g, sv, false)?;
@@ -718,7 +804,10 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             flush_lits_far(g)?;
         }
     }
-    if g.map_on { g.map_rec.close_all(g.a.offset()); }
+    if g.map_on {
+        g.map_rec.close_all(g.a.offset());
+        g.map_rec.mark_low(g.an.low.as_slice());
+    }
     g.flush_lits()?;
     let ntraps = g.traps.len();
     let calls_trap = ntraps > 0 && g.cx.trap_sym != cg.NONE;
@@ -790,6 +879,19 @@ fn c_narrow(g: &cg.Cg, t: abi.Ty) -> Option<abi.Sc> {
     };
 }
 
+fn fixed_shift(g: &cg.Cg, k: u32) -> bool {
+    let a = g.args(k);
+    if a.n != 2 { return false; }
+    let bits = match g.cx.ty(g.ins_ty(k)) {
+        abi.Ty.Sc(s) => s.bits() as u64,
+        _ => 0,
+    };
+    return match g.int_const(g.opnd(a.lo + 1)) {
+        Option.Some(c) => c.hi == 0 && c.lo < bits,
+        Option.None => false,
+    };
+}
+
 fn can_elide_frame(g: &cg.Cg) -> bool {
     if !g.cx.release { return false; }
     if g.an.frame != 0 || !g.an.saved.is_empty() { return false; }
@@ -857,7 +959,8 @@ fn can_elide_frame(g: &cg.Cg) -> bool {
                     if !is_fp_fmt { return false; }
                 }
                 if op == tk.IR_T_KW_NEG && !is_fp { return false; }
-                if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_CHECK_DOT_BOUNDS || op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET {
+                if (op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR) && !fixed_shift(g, ku) { return false; }
+                if op == tk.IR_T_CHECK_DOT_BOUNDS || op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET {
                     return false;
                 }
                 if op == tk.IR_T_VEC_DOT_DIV_CONST || op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_STORE_MASKED || op == tk.IR_T_VEC_DOT_GATHER || op == tk.IR_T_VEC_DOT_SCATTER {
@@ -914,7 +1017,9 @@ fn map_block_params(g: &mut cg.Cg, blk: usize, pc: u32) {
         match g.owned(p) {
             Option.Some(r) => { g.map_rec.open_reg(p, map_is_fp(vk), r, pc); }
             Option.None => {
-                if g.has_home(p) {
+                let r = if blk == 0 then g.an.entry_reg_of(p as usize) else cg.NOREG;
+                if r != cg.NOREG { g.map_rec.open_reg(p, map_is_fp(vk), r, pc); }
+                if g.has_home(p) && (blk != 0 || g.an.stored_at_entry(p as usize)) {
                     g.map_rec.open_slot_sp(p, g.home(p), g.slot_bytes(p), pc);
                 }
             }
@@ -1086,6 +1191,13 @@ pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
             _ => false,
         };
         if is_stack { continue; }
+        if g.an.entry_reg_of(p as usize) != cg.NOREG {
+            match (loc, t) {
+                (abi.Loc.V(n), abi.Ty.Vec(vt)) => { g.vec_move(cg.vr(n), cg.vr(n), vt)?; }
+                _ => {}
+            }
+        }
+        if !g.an.stored_at_entry(p as usize) { continue; }
         let h = g.home(p);
         match loc {
             abi.Loc.X(n) => {
@@ -1314,11 +1426,13 @@ fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
         if i < (k as usize) && !isel.is_read_late(g, iu, k, ih as% u32) { continue; }
         let ia = g.args(iu);
         for oi in 0..ia.n {
-            if g.opnd(ia.lo + oi).eq(pv) { return cg.NOREG; }
+            let o = g.opnd(ia.lo + oi);
+            if o.eq(pv) || g.shares(o, rp) { return cg.NOREG; }
         }
     }
     for j in 0..ta.n {
-        if g.opnd(ta.lo + j).eq(pv) { return cg.NOREG; }
+        let o = g.opnd(ta.lo + j);
+        if o.eq(pv) || g.shares(o, rp) { return cg.NOREG; }
     }
     let op = g.op(k);
     let mut float = false;
@@ -1330,7 +1444,7 @@ fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
         }
     }
     let mut simple = false;
-    if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_NEG || op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP || op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR || op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS || op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ {
+    if in_place(op) {
         simple = true;
     } else if op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV {
         simple = float;
@@ -1345,6 +1459,109 @@ fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
     };
     if !kept && g.an.clobber_follows(k) { return cg.NOREG; }
     return rp;
+}
+
+fn in_place(op: u16) -> bool {
+    return op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_NEG || op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP || op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR || op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS || op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ;
+}
+
+fn reads_before_def(g: &cg.Cg, k: u32) -> bool {
+    let op = g.op(k);
+    if g.is_vec(g.ins_res(k)) { return false; }
+    if in_place(op) || op == tk.IR_T_KW_LOAD || op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_KW_SELECT { return true; }
+    if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE { return true; }
+    if op != tk.IR_T_KW_MUL && op != tk.IR_T_KW_DIV { return false; }
+    return match g.vkind(g.ins_res(k)) {
+        analysis.Vk.Fpr(_) => true,
+        analysis.Vk.Gpr(s) => op == tk.IR_T_KW_MUL && s.bits() == 32,
+        _ => false,
+    };
+}
+
+fn entry_masks(g: &cg.Cg) -> (u32, u32) {
+    let p0 = g.m.blk_val_lo.as_slice()[g.blk_lo as usize];
+    let np = g.m.blk_param_n.as_slice()[g.blk_lo as usize];
+    let mut mg = 0u32;
+    let mut mf = 0u32;
+    for k in 0..np {
+        let r = g.an.entry_reg_of((p0 + k) as usize);
+        if r == cg.NOREG { continue; }
+        if map_is_fp(g.vkind(p0 + k)) { mf = mf | (1u32 << (r as u32)); } else { mg = mg | (1u32 << (r as u32)); }
+    }
+    return (mg, mf);
+}
+
+pub fn bind_entry(g: &mut cg.Cg) {
+    let p0 = g.m.blk_val_lo.as_slice()[g.blk_lo as usize];
+    let np = g.m.blk_param_n.as_slice()[g.blk_lo as usize];
+    for k in 0..np {
+        let p = p0 + k;
+        let r = g.an.entry_reg_of(p as usize);
+        if r == cg.NOREG { continue; }
+        let dirty = !g.an.stored_at_entry(p as usize);
+        if map_is_fp(g.vkind(p)) { g.bind_f(p, r, dirty); } else { g.bind_g(p, r, dirty); }
+    }
+}
+
+fn reg_goals(g: &cg.Cg) -> vec.Vec<u8> {
+    let mut goals = vec.Vec::<u8>.new();
+    if !g.rel { return goals; }
+    let nv = g.m.fn_val_n.as_slice()[g.f as usize];
+    let mut locs = vec.Vec::<abi.Arg>.new();
+    for _ in 0..nv { goals.push(cg.NOREG); }
+    for at in 0..g.an.emit.len() {
+        let b = (g.blk_lo + g.an.emit.as_slice()[at]) as usize;
+        let il = g.m.blk_ins_lo.as_slice()[b];
+        if g.m.blk_tkind.as_slice()[b] == model.TM_RET && g.m.blk_topnd.as_slice()[b] != cg.NONE {
+            let o = g.opnd(g.m.blk_topnd.as_slice()[b]);
+            if o.kind == model.O_VALUE && o.id < nv { goals.as_mut_slice()[o.id as usize] = 0; }
+        }
+        let mut k = il + g.m.blk_ins_n.as_slice()[b];
+        while k > il {
+            k = k - 1;
+            let a = g.args(k);
+            if g.op(k) == tk.IR_T_KW_CALL && a.n > 1 && g.opnd(a.lo).kind == model.O_FUNC && (g.opnd(a.lo).id as usize) < g.m.fns() {
+                let _ = abi.classify_param_ids(g.cx.tys.as_slice(), g.m.fn_params.row(g.opnd(a.lo).id as usize), false, &mut locs);
+                for j in 1..a.n {
+                    let o = g.opnd(a.lo + j);
+                    if o.kind != model.O_VALUE || o.id >= nv || (j as usize) > locs.len() || g.an.last_at.as_slice()[o.id as usize] != k { continue; }
+                    goals.as_mut_slice()[o.id as usize] = match locs.as_slice()[(j - 1) as usize].loc {
+                        abi.Loc.X(n) | abi.Loc.V(n) => n,
+                        _ => cg.NOREG,
+                    };
+                }
+            } else if cast.is_copy(g, k) {
+                let to = goals.as_slice()[g.ins_res(k) as usize];
+                let o = g.opnd(a.lo);
+                if to != cg.NOREG && g.an.last_at.as_slice()[o.id as usize] == k { goals.as_mut_slice()[o.id as usize] = to; }
+            }
+        }
+    }
+    return goals;
+}
+
+fn goal_of(g: &cg.Cg, goals: &[u8], k: u32) -> u8 {
+    let v = g.ins_res(k);
+    if v == cg.NONE || (v as usize) >= goals.len() || goals[v as usize] == cg.NOREG || g.owned(v).is_some() { return cg.NOREG; }
+    let u = g.an.last_at.as_slice()[v as usize];
+    if u == cg.NONE || !g.an.unclobbered_to(k, u - 1) { return cg.NOREG; }
+    return goals[v as usize];
+}
+
+fn cast_hint(g: &cg.Cg, k: u32) -> u8 {
+    let v = g.ins_res(k);
+    if v == cg.NONE || (v as usize) >= g.an.uses.len() || g.an.uses.as_slice()[v as usize] != 1 || g.owned(v).is_some() { return cg.NOREG; }
+    match g.vkind(v) {
+        analysis.Vk.Gpr(_) => {}
+        _ => { return cg.NOREG; }
+    }
+    if !g.an.lives_to(v, k) { return cg.NOREG; }
+    let c = g.an.last_at.as_slice()[v as usize];
+    if c == analysis.TERM_ROW || c <= k || !cast.is_copy(g, c) || !g.opnd(g.args(c).lo).eq(cg.Opnd.{ kind: model.O_VALUE, id: v }) { return cg.NOREG; }
+    return match g.owned(g.ins_res(c)) {
+        Option.Some(r) => r,
+        Option.None => cg.NOREG,
+    };
 }
 
 fn psrc(g: &cg.Cg, o: cg.Opnd) -> Result<PSrc, cg.Fault> {
@@ -1705,8 +1922,8 @@ fn branch_if(g: &mut cg.Cg, t: Test, l: asm.Label) -> Result<(), cg.Fault> {
     return match t {
         Test.Reg(r) => cg.ck(g.a.cbnz(cg.W, r, l)),
         Test.Flags(c) => cg.ck(g.a.b_cond(c, l)),
-        Test.Zero(r) => cg.ck(g.a.cbz(cg.X, r, l)),
-        Test.NonZero(r) => cg.ck(g.a.cbnz(cg.X, r, l)),
+        Test.Zero(w, r) => cg.ck(g.a.cbz(w, r, l)),
+        Test.NonZero(w, r) => cg.ck(g.a.cbnz(w, r, l)),
     };
 }
 
@@ -1714,8 +1931,8 @@ fn branch_unless(g: &mut cg.Cg, t: Test, l: asm.Label) -> Result<(), cg.Fault> {
     return match t {
         Test.Reg(r) => cg.ck(g.a.cbz(cg.W, r, l)),
         Test.Flags(c) => cg.ck(g.a.b_cond(c.negate(), l)),
-        Test.Zero(r) => cg.ck(g.a.cbnz(cg.X, r, l)),
-        Test.NonZero(r) => cg.ck(g.a.cbz(cg.X, r, l)),
+        Test.Zero(w, r) => cg.ck(g.a.cbnz(w, r, l)),
+        Test.NonZero(w, r) => cg.ck(g.a.cbz(w, r, l)),
     };
 }
 
@@ -1833,7 +2050,8 @@ fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, con
         match isel.zero_branch(g, fused) {
             Option.Some((o, on_zero)) => {
                 let r = g.use_g(o)?;
-                cond_test = if on_zero then Test.Zero(r) else Test.NonZero(r);
+                let w = if g.low(o) then cg.W else cg.X;
+                cond_test = if on_zero then Test.Zero(w, r) else Test.NonZero(w, r);
             }
             Option.None => {
                 cur_cond = isel.compare_flags(g, fused)?;
@@ -1905,13 +2123,13 @@ fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, con
                             cur_cond = c;
                             has_flags = true;
                         }
-                        Test.Zero(r) => {
-                            cg.ck(g.a.cmp_imm(cg.X, r, 0))?;
+                        Test.Zero(w, r) => {
+                            cg.ck(g.a.cmp_imm(w, r, 0))?;
                             cur_cond = asm.Cond.Eq;
                             has_flags = true;
                         }
-                        Test.NonZero(r) => {
-                            cg.ck(g.a.cmp_imm(cg.X, r, 0))?;
+                        Test.NonZero(w, r) => {
+                            cg.ck(g.a.cmp_imm(w, r, 0))?;
                             cur_cond = asm.Cond.Ne;
                             has_flags = true;
                         }
@@ -1947,6 +2165,67 @@ fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, con
     }
     if has_flags { cond_test = Test.Flags(cur_cond); }
     return emit_cbr_pair(g, cond_test, then_t, els_t);
+}
+
+const LINEAR_CASES: usize = 4;
+
+fn cmp_case(g: &mut cg.Cg, rs: asm.Reg, cv: arith.I128) -> Result<(), cg.Fault> {
+    let (is_imm, is_neg, mag) = isel.cmp_imm12(Option.Some(cv));
+    if is_imm && !is_neg { return cg.ck(g.a.cmp_imm(cg.X, rs, mag)); }
+    if is_imm { return cg.ck(g.a.cmn_imm(cg.X, rs, mag)); }
+    cg.ck(g.a.mov_imm(cg.X, cg.s15(), cv.lo))?;
+    return cg.ck(g.a.cmp(cg.X, rs, cg.s15()));
+}
+
+fn search_cases(g: &mut cg.Cg, rs: asm.Reg, signed: bool, vals: &[arith.I128], labs: &[asm.Label], els: asm.Label) -> Result<(), cg.Fault> {
+    let n = vals.len();
+    if n <= LINEAR_CASES {
+        for k in 0..n {
+            cmp_case(g, rs, vals[k])?;
+            cg.ck(g.a.b_cond(asm.Cond.Eq, labs[k]))?;
+        }
+        return Result.Ok(());
+    }
+    let mut keys = vec.Vec::<u64>.with_capacity(n);
+    for k in 0..n { keys.push(if signed then vals[k].lo ^ 0x8000_0000_0000_0000u64 else vals[k].lo); }
+    let order = sort.sort_perm(keys.as_slice());
+    let below = if signed then asm.Cond.Lt else asm.Cond.Lo;
+    let mut parts = vec.Vec::<(usize, usize, Option<asm.Label>)>.new();
+    parts.push((0, n, Option.None));
+    loop {
+        let mut lo: usize = 0;
+        let mut hi: usize = 0;
+        let mut at: Option<asm.Label> = Option.None;
+        match parts.pop() {
+            Option.Some(p) => {
+                lo = p.0;
+                hi = p.1;
+                at = p.2;
+            }
+            Option.None => { return Result.Ok(()); }
+        }
+        match at {
+            Option.Some(l) => { cg.ck(g.a.bind(l))?; }
+            Option.None => {}
+        }
+        if hi - lo <= LINEAR_CASES {
+            for k in lo..hi {
+                let c = order.as_slice()[k] as usize;
+                cmp_case(g, rs, vals[c])?;
+                cg.ck(g.a.b_cond(asm.Cond.Eq, labs[c]))?;
+            }
+            if !parts.is_empty() { cg.ck(g.a.b(els))?; }
+            continue;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let c = order.as_slice()[mid] as usize;
+        let left = g.a.new_label();
+        cmp_case(g, rs, vals[c])?;
+        cg.ck(g.a.b_cond(asm.Cond.Eq, labs[c]))?;
+        cg.ck(g.a.b_cond(below, left))?;
+        parts.push((lo, mid, Option.Some(left)));
+        parts.push((mid + 1, hi, Option.None));
+    }
 }
 
 fn term(g: &mut cg.Cg, blk: usize, bypassed: &mut [bool]) -> Result<(), cg.Fault> {
@@ -2034,41 +2313,32 @@ fn term(g: &mut cg.Cg, blk: usize, bypassed: &mut [bool]) -> Result<(), cg.Fault
         }
         let rs = g.use_g(scrut)?;
         g.flush_live_out()?;
-        let mut pend_lbl = vec.Vec::<asm.Label>.new();
-        let mut pend_tgt = vec.Vec::<usize>.new();
+        let signed = match g.vkind(scrut.id) {
+            analysis.Vk.Gpr(sc) => sc.signed(),
+            _ => false,
+        };
+        let mut vals = vec.Vec::<arith.I128>.with_capacity(tn);
+        let mut labs = vec.Vec::<asm.Label>.with_capacity(tn);
         for c in tl..def_t {
             let w = g.m.tgt_case.as_slice()[c] as usize;
-            let cv = arith.I128.{ hi: g.m.wide.hi.as_slice()[w], lo: g.m.wide.lo.as_slice()[w] };
-            let (is_imm, is_neg, mag) = isel.cmp_imm12(Option.Some(cv));
-            if is_imm && !is_neg {
-                cg.ck(g.a.cmp_imm(cg.X, rs, mag))?;
-            } else if is_imm && is_neg {
-                cg.ck(g.a.cmn_imm(cg.X, rs, mag))?;
-            } else {
-                cg.ck(g.a.mov_imm(cg.X, cg.s15(), cv.lo))?;
-                cg.ck(g.a.cmp(cg.X, rs, cg.s15()))?;
-            }
-            if g.tgt_args(c).n == 0 {
-                let cblk = g.m.tgt_blk.as_slice()[c] as usize;
-                let cl = g.labels.as_slice()[cblk];
-                cg.ck(g.a.b_cond(asm.Cond.Eq, cl))?;
-            } else {
-                let cl = g.a.new_label();
-                cg.ck(g.a.b_cond(asm.Cond.Eq, cl))?;
-                pend_lbl.push(cl);
-                pend_tgt.push(c);
-            }
+            vals.push(arith.I128.{ hi: g.m.wide.hi.as_slice()[w], lo: g.m.wide.lo.as_slice()[w] });
+            labs.push(if g.tgt_args(c).n == 0 then g.labels.as_slice()[g.m.tgt_blk.as_slice()[c] as usize] else g.a.new_label());
         }
         let def_blk = g.m.tgt_blk.as_slice()[def_t];
+        let els = if g.tgt_args(def_t).n == 0 then g.labels.as_slice()[def_blk as usize] else g.a.new_label();
+        search_cases(g, rs, signed, vals.as_slice(), labs.as_slice(), els)?;
+        if g.tgt_args(def_t).n != 0 { cg.ck(g.a.bind(els))?; }
         edge(g, def_t)?;
-        if pend_lbl.len() == 0 { return jump(g, def_blk); }
+        let mut pending = false;
+        for c in tl..def_t { pending = pending || g.tgt_args(c).n != 0; }
+        if !pending { return jump(g, def_blk); }
         let ld = g.labels.as_slice()[def_blk as usize];
         cg.ck(g.a.b(ld))?;
-        for k in 0..pend_lbl.len() {
-            let pt = pend_tgt.as_slice()[k];
-            cg.ck(g.a.bind(pend_lbl.as_slice()[k]))?;
-            edge(g, pt)?;
-            let lt = g.labels.as_slice()[g.m.tgt_blk.as_slice()[pt] as usize];
+        for c in tl..def_t {
+            if g.tgt_args(c).n == 0 { continue; }
+            cg.ck(g.a.bind(labs.as_slice()[c - tl]))?;
+            edge(g, c)?;
+            let lt = g.labels.as_slice()[g.m.tgt_blk.as_slice()[c] as usize];
             cg.ck(g.a.b(lt))?;
         }
         return Result.Ok(());

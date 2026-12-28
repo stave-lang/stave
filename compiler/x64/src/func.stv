@@ -23,6 +23,7 @@ import regs;
 import be.blocks;
 import be.facts;
 import be.inplace;
+import be.opfam;
 import be.regalloc;
 import ir.arith;
 import ir.generated.ir_text_terminals as tk;
@@ -31,6 +32,7 @@ import ir.types;
 import ir.vtypes;
 import obj.stub;
 import prims.col;
+import prims.ragged;
 import prims.sort;
 import std.cmp;
 import std.mem;
@@ -137,12 +139,18 @@ fn finished<T>(r: Result<T, asm.EncError>) -> Result<T, cg.Fault> {
 struct Owned {
     reg: vec.Vec<u8>,
     set: u64,
+    lent: u64,
     first: vec.Vec<u32>,
     last: vec.Vec<u32>,
     saves_at: vec.Vec<u32>,
     saves_v: vec.Vec<u32>,
     // per block the owned registers of the values live-in at it (`regs.rbit`)
     live_in: vec.Vec<u64>,
+    part_lo: vec.Vec<u32>,
+    part_v: vec.Vec<u32>,
+    part_r: vec.Vec<u8>,
+    pass_at: vec.Vec<u32>,
+    pass_v: vec.Vec<u32>,
 }
 
 fn has_cpuid(m: &model.Module, cx: &cg.Ctx, fi: usize) -> bool {
@@ -174,14 +182,16 @@ fn compile_checked(m: &model.Module, cx: &cg.Ctx, f: u32, s: &mut Scratch) -> Re
     if !m.has_body(f as usize) { return Result.Err(cg.bad("function has no body")); }
     if !blocks.body(m, f as usize).contiguous(m) { return Result.Err(cg.bad("the instructions of the blocks do not follow each other")); }
     if cx.release && !has_cpuid(m, cx, f as usize) {
-        match compile_with(m, cx, f, true, s) {
-            Result.Ok(c) => { return Result.Ok(c); }
-            Result.Err(e) => {
-                if !is_out_of_regs(&e) { return Result.Err(e); }
+        for own in [regs.OWN_G_SCRATCH.len() as% u8, regs.OWN_G_FEW] {
+            match compile_with(m, cx, f, true, own, s) {
+                Result.Ok(c) => { return Result.Ok(c); }
+                Result.Err(e) => {
+                    if !is_out_of_regs(&e) { return Result.Err(e); }
+                }
             }
         }
     }
-    return compile_with(m, cx, f, false, s);
+    return compile_with(m, cx, f, false, 0, s);
 }
 
 // Compiles fn `f` of `m`, which has a body, with the symbols and classes of `cx`. A fault
@@ -213,6 +223,10 @@ pub fn plan_inputs(m: &model.Module, cx: &cg.Ctx, f: u32) -> (vec.Vec<u8>, vec.V
         Result.Err(_) => { g.dead.clear(); }
     }
     return reg_classes(&g);
+}
+
+pub fn plan_near(m: &model.Module, cx: &cg.Ctx, f: u32, class: &[u8], scratch: u8) -> vec.Vec<u8> {
+    return near_args(&cg.Cg.new(m, cx, f), class, scratch);
 }
 
 // Per value its register class; per instruction whether it clobbers the scratch registers, and
@@ -275,9 +289,68 @@ fn reg_classes(g: &cg.Cg) -> (vec.Vec<u8>, vec.Vec<bool>, vec.Vec<bool>) {
     return (class, clobbers, reads);
 }
 
-fn ownership(m: &model.Module, fi: usize, an: &analysis.Analysis, freq: &[u64], order: &[u32], class: &[u8], clobbers: &[bool], reads: &[bool], w: &mut regalloc.Work) -> Owned {
+fn near_args(g: &cg.Cg, class: &[u8], scratch: u8) -> vec.Vec<u8> {
+    let m = g.m;
+    let bd = blocks.body(m, g.f as usize);
+    let mut near = col.filled(class.len(), regalloc.NO_REG);
+    let (p0, _) = bd.params(m, 0);
+    match g.abi_of(m.fn_params.row(g.f as usize), m.fn_ret.as_slice()[g.f as usize]) {
+        Result.Ok(ca) => {
+            for k in 0..ca.args.len() {
+                match ca.args[k] {
+                    abi.Loc.Reg(abi.Piece.G(r)) => { near[p0 as usize + k] = pool_of(r, scratch); }
+                    _ => {}
+                }
+            }
+        }
+        Result.Err(_) => {}
+    }
+    let (tl, th) = bd.targets(m, 0);
+    for t in tl..th {
+        let tb = m.tgt_blk[t] as usize;
+        if tb == 0 || tb >= bd.nb { continue; }
+        let (q0, qn) = bd.params(m, tb);
+        for k in 0..cmp.min(qn, m.tgt_opnd_n[t]) {
+            let o = g.opnd(m.tgt_opnd_lo[t] + k);
+            let q = (q0 + k) as usize;
+            if o.kind != model.O_VALUE || g.an.facts.outside[o.id as usize] || class[q] != regalloc.CLASS_INT || near[q] != regalloc.NO_REG { continue; }
+            near[q] = near[o.id as usize];
+        }
+    }
+    for i in bd.ilo..bd.ilo + bd.ni {
+        if m.ins_op[i] != tk.IR_T_KW_CALL { continue; }
+        let res = g.ins_res(i as% u32);
+        if res != cg.NONE && class[res as usize] == regalloc.CLASS_NONE { continue; }
+        let a = g.args(i as% u32);
+        let mut n: usize = 0;
+        for j in 1..a.n {
+            let o = g.opnd(a.lo + j);
+            if o.kind == model.O_VALUE {
+                let v = o.id as usize;
+                if class[v] == regalloc.CLASS_NONE { break; }
+                if class[v] != regalloc.CLASS_INT { continue; }
+                if near[v] == regalloc.NO_REG && n < abi.ARG_GPRS.len() { near[v] = pool_of(abi.ARG_GPRS[n], scratch); }
+            }
+            n = n + 1;
+        }
+    }
+    return near;
+}
+
+fn pool_of(g: asm.Gpr, scratch: u8) -> u8 {
+    for r in 0..scratch as usize {
+        if regs.OWN_G_SCRATCH[r].num() == g.num() { return (regs.CALLEE_SAVED.len() + r) as% u8; }
+    }
+    return regalloc.NO_REG;
+}
+
+pub fn spare_g(scratch: u8) -> u32 {
+    return (regs.ALLOC_G.popcount() as% u32) - (regs.CALLEE_SAVED.len() as% u32) - (scratch as u32);
+}
+
+fn ownership(m: &model.Module, fi: usize, an: &analysis.Analysis, loops: &blocks.Loops, freq: &[u64], order: &[u32], class: &[u8], clobbers: &[bool], reads: &[bool], near: &[u8], scratch: u8, w: &mut regalloc.Work) -> Owned {
     let saved = regs.CALLEE_SAVED.len() as% u8;
-    let pools = regalloc.Pools.{ int_saved: saved, int_scratch: regs.OWN_G_SCRATCH.len() as% u8, float_saved: 0, float_scratch: regs.OWN_X_COUNT, vec_saved: 0 };
+    let pools = regalloc.Pools.{ int_saved: saved, int_scratch: scratch, float_saved: 0, float_scratch: regs.OWN_X_COUNT, vec_saved: 0 };
     let mut pred = false;
     for k in 0..class.len() {
         if class[k] == CLASS_PRED {
@@ -293,8 +366,8 @@ fn ownership(m: &model.Module, fi: usize, an: &analysis.Analysis, freq: &[u64], 
         }
     }
     let cls_pass1 = if pred then plain.as_slice() else class;
-    let asg = regalloc.assign_in(m, fi, &an.edges, &an.facts, freq, order, cls_pass1, clobbers, reads, pools, w);
-    let regalloc.Assignment.{ reg: asg_reg, first: mut first, last: mut last, int_used: _, float_used: _, saves_at: mut saves_at, saves_v: mut saves_v, live_in: pool_in } = asg;
+    let asg = regalloc.assign_in(m, fi, &an.edges, loops, &an.facts, freq, order, cls_pass1, clobbers, reads, near, pools, spare_g(scratch), w);
+    let regalloc.Assignment.{ reg: asg_reg, first: mut first, last: mut last, int_used: _, float_used: _, saves_at: mut saves_at, saves_v: mut saves_v, live_in: pool_in, part_lo: part_lo, part_v: part_v, part_r: pool_r, pass_at: pass_at, pass_v: pass_v, lend: lend } = asg;
     let mut set: u64 = 0;
     let mut regs_of = col.filled(asg_reg.len(), cg.NOREG);
     let reg = regs_of.as_mut_slice();
@@ -303,6 +376,13 @@ fn ownership(m: &model.Module, fi: usize, an: &analysis.Analysis, freq: &[u64], 
         if r == regalloc.NO_REG { continue; }
         let phys = if cls_pass1[v] != regalloc.CLASS_INT then cg.R.X(pool_xmm(r)) else cg.R.G(pool_gpr(r));
         reg[v] = cg.code_of(phys);
+        set = set | regs.rbit(phys);
+    }
+    let mut part_r = pool_r;
+    for k in 0..part_r.len() {
+        let r = part_r[k];
+        let phys = if cls_pass1[part_v[k] as usize] != regalloc.CLASS_INT then cg.R.X(pool_xmm(r)) else cg.R.G(pool_gpr(r));
+        part_r[k] = cg.code_of(phys);
         set = set | regs.rbit(phys);
     }
     let nb = m.fn_blk_n.as_slice()[fi] as usize;
@@ -318,7 +398,8 @@ fn ownership(m: &model.Module, fi: usize, an: &analysis.Analysis, freq: &[u64], 
             masks.push(if class[k] == CLASS_PRED then regalloc.CLASS_INT else regalloc.CLASS_NONE);
         }
         let mpools = regalloc.Pools.{ int_saved: 0, int_scratch: regs.OWN_K_COUNT, float_saved: 0, float_scratch: 0, vec_saved: 0 };
-        let masg = regalloc.assign_in(m, fi, &an.edges, &an.facts, freq, order, masks.as_slice(), clobbers, &clobbers[0..0], mpools, w);
+        let whole = blocks.Loops.{ hdr: vec.Vec::<u32>.new(), blocks: ragged.Ragged::<u32>.new() };
+        let masg = regalloc.assign_in(m, fi, &an.edges, &whole, &an.facts, freq, order, masks.as_slice(), clobbers, &clobbers[0..0], &near[0..0], mpools, regalloc.NONE, w);
         for b in 0..masg.live_in.len() {
             let w = masg.live_in.as_slice()[b];
             if b >= live_in.len() { break; }
@@ -353,7 +434,28 @@ fn ownership(m: &model.Module, fi: usize, an: &analysis.Analysis, freq: &[u64], 
             saves_v = vs;
         }
     }
-    return Owned.{ reg: regs_of, set: set, first: first, last: last, saves_at: saves_at, saves_v: saves_v, live_in: live_in };
+    let mut lent: u64 = 0;
+    for r in 0..regs.CALLEE_SAVED.len() {
+        let b = regs.rbit(cg.R.G(regs.CALLEE_SAVED[r]));
+        if set & b == 0 && lent.popcount() < lend as u64 { lent = lent | b; }
+    }
+    return Owned.{ reg: regs_of, set: set, lent: lent, first: first, last: last, saves_at: saves_at, saves_v: saves_v, live_in: live_in, part_lo: part_lo, part_v: part_v, part_r: part_r, pass_at: pass_at, pass_v: pass_v };
+}
+
+fn skipped(an: &analysis.Analysis, own: &[u8], part_lo: &[u32], part_r: &[u8], set: u64) -> vec.Vec<u64> {
+    let db = an.facts.def_block.as_slice();
+    let unsaved = regs.CALLEE_SAVED_SET as u64 & ~set;
+    let mut out = col.filled(an.edges.reach.len(), unsaved);
+    for b in 0..an.own_in.len() { out[b] = unsaved | an.own_in[b]; }
+    for v in 0..own.len() {
+        if own[v] == cg.NOREG || db[v] == cg.NONE { continue; }
+        let b = db[v] as usize;
+        out[b] = out[b] | (1u64 << (own[v] as u64));
+    }
+    for b in 1..part_lo.len() {
+        for k in part_lo[b - 1]..part_lo[b] { out[b - 1] = out[b - 1] | (1u64 << (part_r[k as usize] as u64)); }
+    }
+    return out;
 }
 
 fn phys_of(pool: u64) -> u64 {
@@ -406,40 +508,48 @@ fn early_uses(fa: &facts.Facts, nb: usize, order: &[u32]) -> vec.Vec<bool> {
     return early;
 }
 
-fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool, s: &mut Scratch) -> Result<Compiled, cg.Fault> {
+fn only_moves_vectors(m: &model.Module, cx: &cg.Ctx, f: u32, fx: cg.Feats) -> bool {
+    let fi = f as usize;
+    if !fx.avx || m.fn_feat.as_slice()[fi] != 0 { return false; }
+    let kind = cx.kinds_of(fx);
+    let lo = m.fn_val_lo.as_slice()[fi] as usize;
+    let mut some = false;
+    for v in lo..lo + m.fn_val_n.as_slice()[fi] as usize {
+        let t = m.val_ty.as_slice()[v] as usize;
+        if t >= kind.len() { continue; }
+        let c = kind[t] & kinds.CLASS_BITS;
+        if kind[t] & ~kinds.CLASS_BITS != 0 || c == regalloc.CLASS_FLOAT || c == kinds.CLASS_PRED { return false; }
+        some = some || c == regalloc.CLASS_VEC;
+    }
+    if !some { return false; }
+    let bd = blocks.body(m, fi);
+    for i in bd.ilo..bd.ilo + bd.ni {
+        let op = m.ins_op.as_slice()[i];
+        if opfam.is_vec(op) && op != tk.IR_T_VEC_DOT_SPLAT && op != tk.IR_T_VEC_DOT_LOAD && op != tk.IR_T_VEC_DOT_STORE { return false; }
+    }
+    return true;
+}
+
+fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool, scratch: u8, s: &mut Scratch) -> Result<Compiled, cg.Fault> {
     let mut g = cg.Cg.start(m, cx, f, s);
     let fi = f as usize;
     let nv = g.vreg.len();
     g.rel = release;
     if release {
+        if only_moves_vectors(m, cx, f, g.fx) { g.fx = g.fx.without_avx(); }
         g.find_dispatch()?;
         let (class, clobbers, reads) = reg_classes(&g);
         let mut in_reg = col.filled(nv, false);
         for v in 0..nv {
             in_reg[v] = class[v] != regalloc.CLASS_NONE;
         }
-        // A rotated loop's test is emitted after the blocks that use its values: only values
-        // with a register for their whole life can be read there before their definition.
+        let near = near_args(&g, class.as_slice(), scratch);
         let loops = g.an.edges.loops();
         let freq = regalloc.weights(m, fi, &g.an.edges, &loops);
         g.an.rpo = blocks.rotated_order_in(m, fi, &g.an.edges, &loops, g.an.facts.outside.as_slice(), in_reg.as_slice());
+        let o = ownership(m, fi, &g.an, &loops, freq.as_slice(), g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice(), reads.as_slice(), near.as_slice(), scratch, &mut s.plan);
         mem.drop(loops);
-        let o = ownership(m, fi, &g.an, freq.as_slice(), g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice(), reads.as_slice(), &mut s.plan);
-        let mut early = early_uses(&g.an.facts, m.fn_blk_n[fi] as usize, g.an.rpo.as_slice());
-        let mut ok = true;
-        for v in 0..early.len() {
-            if early[v] && o.reg[v] == cg.NOREG {
-                ok = false;
-                break;
-            }
-        }
-        let mut fin = o;
-        if !ok {
-            g.an.rpo = blocks.order_in(m, fi, &g.an.edges);
-            early = vec.Vec::<bool>.new();
-            fin = ownership(m, fi, &g.an, freq.as_slice(), g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice(), reads.as_slice(), &mut s.plan);
-        }
-        let Owned.{ reg: own_reg, set: own_set, first: own_first, last: own_last, saves_at: own_saves_at, saves_v: own_saves_v, live_in: own_in } = fin;
+        let Owned.{ reg: own_reg, set: own_set, lent: lent, first: own_first, last: own_last, saves_at: own_saves_at, saves_v: own_saves_v, live_in: own_in, part_lo: part_lo, part_v: part_v, part_r: part_r, pass_at: pass_at, pass_v: pass_v } = o;
         let mut own_out = col.filled(own_in.len(), 0u64);
         for b in 0..own_in.len() {
             let row = g.blk_lo as usize + b;
@@ -454,15 +564,27 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool, s: &mut Sc
         }
         g.an.own_in = own_in;
         g.an.own_out = own_out;
+        g.skip_in = skipped(&g.an, own_reg.as_slice(), part_lo.as_slice(), part_r.as_slice(), own_set | lent);
+        if part_v.len() > 0 {
+            let mut homed = col.filled(nv, false);
+            for k in 0..part_v.len() { homed[part_v[k] as usize] = true; }
+            g.homed = homed;
+        }
+        g.part_lo = part_lo;
+        g.part_v = part_v;
+        g.part_r = part_r;
+        g.pass_at = pass_at;
+        g.pass_v = pass_v;
+        g.skip = g.skip_in[0];
         g.own = own_reg;
         g.own_set = own_set;
-        g.skip = own_set | regs.CALLEE_SAVED_SET as u64;
+        g.used_callee = ((own_set | lent) as% u16) & regs.CALLEE_SAVED_SET;
         g.first = own_first;
         g.last = own_last;
         g.saves_at = own_saves_at;
         g.saves_v = own_saves_v;
         g.saved_in = col.taken(&mut s.saved_in, nv, cg.NONE);
-        g.early = early;
+        g.early = early_uses(&g.an.facts, m.fn_blk_n[fi] as usize, g.an.rpo.as_slice());
         g.folded = col.taken(&mut s.folded, nv, cg.NONE);
         g.in_make = inplace.in_place_makes(m, fi, g.an.facts.reads.as_slice());
     }
@@ -498,7 +620,6 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool, s: &mut Sc
     g.ywide = ywide;
     g.ydirty = release && ywide;
     g.yused = release && ywide;
-    g.used_callee = (g.own_set as% u16) & regs.CALLEE_SAVED_SET;
     let saved_bytes = 8u32 * (g.used_callee.popcount() as u32);
     // the entry frame address of a realigned frame, then (release) the save slots of the
     // owned callee-saved registers
@@ -750,6 +871,30 @@ impl cg.Cg {
         return lo;
     }
 
+    fn handed(&self, i: u32) -> u32 {
+        let at = i - self.m.blk_ins_lo[self.blk_lo as usize];
+        let mut lo: usize = 0;
+        let mut hi = self.pass_at.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.pass_at[mid] < at { lo = mid + 1; } else { hi = mid; }
+        }
+        return if lo < self.pass_at.len() && self.pass_at[lo] == at then self.pass_v[lo] else cg.NONE;
+    }
+
+    fn hand_over(&mut self, i: u32, res: u32) -> Result<(), cg.Fault> {
+        let x = self.handed(i);
+        if x == cg.NONE { return Result.Ok(()); }
+        let c = self.own_code(x);
+        if c == cg.NOREG || c != self.own_code(res) || self.vreg[x as usize] != c { return Result.Ok(()); }
+        let late = self.needed_after(x);
+        if self.clobbering(i) {
+            if late { return Result.Err(cg.bad("internal: a register passed on by a call before its last read")); }
+            return Result.Ok(());
+        }
+        return self.release_owned(x, c, late);
+    }
+
     fn saves_end(&self, lo: usize, i: u32) -> usize {
         let n = self.saves_at.len();
         if lo >= n { return lo; }
@@ -769,6 +914,7 @@ impl cg.Cg {
             Option.None => { return Result.Err(cg.bad("internal: a saved value without a register")); }
         }
         let vi = v as usize;
+        if out && self.is_homed(v) { return Result.Ok(()); }
         if out && vi < self.saved_in.len() && self.saved_in[vi] == self.cur_at { return Result.Ok(()); }
         let m = self.hmem(v)?;
         if !out { return self.get_home(v, r, m); }
@@ -776,18 +922,10 @@ impl cg.Cg {
         return self.put_home(v, r, m);
     }
 
-    // The owned register R of the param that instruction i's result is the next value of: the
-    // result's one use is an argument of block row b's `br`, or of one target of its `cbr` when
-    // no value holding R is live into the other target. R must be free to write at i: no other
-    // value holds it in the block and the param is read no later than i, or its one holder in the
-    // block is an operand of the result's type that i reads before writing its result (operand
-    // 0, either operand of an int op `int_bin` commutes), whose last read is i, and that is live
-    // into no successor.
     fn edge_hint(&self, b: usize, i: u32) -> u8 {
         let v = self.ins_res(i);
         if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 { return cg.NOREG; }
         let op = self.op(i);
-        if self.cx.families(op) & optable.HINT == 0 { return cg.NOREG; }
         let m = self.m;
         let kind = m.blk_tkind.as_slice()[b];
         if kind != model.TM_BR && kind != model.TM_CBR { return cg.NOREG; }
@@ -814,13 +952,15 @@ impl cg.Cg {
         let tb_row = (self.blk_lo + tb) as usize;
         if j >= m.blk_param_n.as_slice()[tb_row] { return cg.NOREG; }
         let p = m.blk_val_lo.as_slice()[tb_row] + j;
-        let rp = self.own_code(p);
+        let rp = self.own_at(p, tb);
         if rp == cg.NOREG { return cg.NOREG; }
         let bit = 1u64 << (rp as u64);
         if kind == model.TM_CBR {
             let eb = m.tgt_blk.as_slice()[tl + 1 - t] as usize;
             if eb == (tb as usize) || eb >= self.an.own_in.len() || (self.an.own_in[eb] & bit) != 0 { return cg.NOREG; }
         }
+        if self.skip & bit == 0 { return rp; }
+        if self.cx.families(op) & optable.HINT == 0 { return cg.NOREG; }
         let pi = p as usize;
         if pi >= self.first.len() || pi >= self.last.len() { return cg.NOREG; }
         if self.cur_at >= self.first[pi] && self.cur_at <= self.last[pi] {
@@ -828,7 +968,6 @@ impl cg.Cg {
             if lu != cg.NONE && lu > self.pos { return cg.NOREG; }
             return rp;
         }
-        // R has one owner in the block: if it is the holder, R is dead after i
         let bi = (b as% u32) - self.blk_lo;
         if (bi as usize) >= self.an.own_out.len() || (self.an.own_out[bi as usize] & bit) != 0 { return cg.NOREG; }
         let a = self.args(i);
@@ -843,6 +982,19 @@ impl cg.Cg {
         return cg.NOREG;
     }
 
+    fn takes_fixed(&self, i: u32) -> bool {
+        let op = self.op(i);
+        if op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM { return true; }
+        let shift = op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP || op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR;
+        if !shift && op != tk.IR_T_KW_MUL { return false; }
+        let a = self.args(i);
+        if a.n != 2 || self.int_const(self.opnd(a.lo + 1)).is_some() || self.int_const(self.opnd(a.lo)).is_some() { return false; }
+        return match self.sk(self.ins_ty(i)) {
+            Option.Some(cg.Sk.Int(t)) => shift || (t.bits == 64 && !t.signed),
+            _ => false,
+        };
+    }
+
     // The last use of every value in block bi: instruction positions, the terminator one past
     // the last instruction.
     fn prescan(&mut self, bi: u32) {
@@ -851,6 +1003,12 @@ impl cg.Cg {
         self.fused = if self.rel then self.fusable(b) else cg.NONE;
         let il = m.blk_ins_lo[b];
         let n = m.blk_ins_n[b];
+        self.fixed_to = 0;
+        if self.rel {
+            let mut k = n;
+            while k > 0 && !self.takes_fixed(il + k - 1) { k = k - 1; }
+            self.fixed_to = k;
+        }
         let last = self.last_use.as_mut_slice();
         for k in 0..self.touched.len() { last[self.touched[k] as usize] = cg.NONE; }
         self.touched.clear();
@@ -932,6 +1090,7 @@ impl cg.Cg {
             }
             _ => {}
         }
+        self.enter_parts(0);
         let mut entry_base = false;
         for k in 0..pn {
             let p = p0 + (k as% u32);
@@ -944,10 +1103,16 @@ impl cg.Cg {
         if self.rel {
             self.settle_params(p0, pn)?;
             for v in 0..self.early.len() {
-                if self.early[v] { self.vreg[v] = self.own[v]; }
+                if !self.early[v] { continue; }
+                self.vreg[v] = self.own[v];
+                if self.own[v] == cg.NOREG { let _ = self.def_mem(v as% u32)?; }
+            }
+            for v in 0..self.homed.len() {
+                if self.homed[v] { let _ = self.def_mem(v as% u32)?; }
             }
         }
         let nr = self.an.rpo.len();
+        let mut at: u32 = 0;
         for k in 0..nr {
             self.cur_at = k as% u32;
             let bi = self.an.rpo[k];
@@ -961,6 +1126,14 @@ impl cg.Cg {
             cg.ck(self.a.bind(l))?;
             if bi != 0 {
                 self.reset_regs();
+                if self.rel {
+                    self.return_lent();
+                    if self.shared.len() > 0 { col.refill(&mut self.shared, 16, cg.NONE); }
+                    self.skip = self.skip_in[bi as usize];
+                    self.leave_parts(at);
+                    self.enter_parts(bi);
+                    at = bi;
+                }
                 self.prescan(bi);
                 // a release build knows nothing of the path that led here
                 self.ydirty = self.rel && self.ywide;
@@ -995,6 +1168,7 @@ impl cg.Cg {
                 if self.rel {
                     let h = self.own_code(res);
                     self.hint = if h != cg.NOREG then h else self.edge_hint(b, i);
+                    if self.hint == cg.NOREG { self.hint = self.cast_hint(i, ih); }
                 }
                 if res != cg.NONE && (res as usize) < self.early.len() && self.early[res as usize] {
                     // defined here as if never read before
@@ -1008,6 +1182,8 @@ impl cg.Cg {
                 for k in s0..s1 {
                     self.cross_save(self.saves_v[k], true)?;
                 }
+                if self.shared.len() > 0 && res != cg.NONE { self.part_twins(res)?; }
+                if self.pass_at.len() > 0 && self.rel { self.hand_over(i, res)?; }
                 if i != self.fused && !folded && i != self.skip_store { self.inst(i)?; }
                 self.end_inst(i)?;
                 for k in s0..s1 {
@@ -1192,12 +1368,17 @@ impl cg.Cg {
         let b = (self.blk_lo + tb) as usize;
         let p0 = m.blk_val_lo.as_slice()[b];
         let pn = m.blk_param_n.as_slice()[b];
-        if pn != tn { return true; }
+        if pn != tn || self.lacks_part(tb) { return true; }
         let ol = m.tgt_opnd_lo.as_slice()[t];
         for j in 0..pn {
             let p = p0 + j;
             let o = self.opnd(ol + j);
-            if o.kind == model.O_VALUE && o.id == p { continue; }
+            if o.kind == model.O_VALUE && o.id == p {
+                let r = if self.is_homed(p) then self.own_at(p, tb) else cg.NOREG;
+                if r != cg.NOREG && self.own_code(p) != r { return true; }
+                continue;
+            }
+            if self.is_homed(p) { return true; }
             match self.owned(p) {
                 Option.Some(r) => {
                     match self.psrc(o) {
@@ -1211,6 +1392,27 @@ impl cg.Cg {
             }
         }
         return false;
+    }
+
+    fn lacks_part(&self, tb: u32) -> bool {
+        if self.part_lo.len() == 0 { return false; }
+        for k in self.part_lo[tb as usize]..self.part_lo[tb as usize + 1] {
+            if self.an.facts.def_block[self.part_v[k as usize] as usize] != tb && !self.part_loaded(k) { return true; }
+        }
+        return false;
+    }
+
+    fn part_moves(&self, tb: u32, moves: &mut vec.Vec<cg.PMove>) -> Result<(), cg.Fault> {
+        if self.part_lo.len() == 0 { return Result.Ok(()); }
+        for k in self.part_lo[tb as usize]..self.part_lo[tb as usize + 1] {
+            let v = self.part_v[k as usize];
+            if self.an.facts.def_block[v as usize] == tb || self.part_loaded(k) { continue; }
+            let mut src = cg.PSrc.Loc(cg.PLoc.M(self.home_off[v as usize]));
+            if !self.is_owned(v) { src = self.psrc(cg.Opnd.{ kind: model.O_VALUE, id: v })?; }
+            let c = self.vcls(self.vty(v)?)?;
+            moves.push(cg.PMove.{ dst: cg.ploc(cg.reg_at(self.part_r[k as usize])), src: src, kind: cg.mk_of(c) });
+        }
+        return Result.Ok(());
     }
 
     fn edge(&mut self, t: usize) -> Result<(), cg.Fault> {
@@ -1232,7 +1434,7 @@ impl cg.Cg {
         let pn = m.blk_param_n.as_slice()[b];
         let ol = m.tgt_opnd_lo.as_slice()[t];
         if pn != m.tgt_opnd_n.as_slice()[t] { return Result.Err(cg.bad("branch argument count differs from the target's params")); }
-        if self.rel { return self.edge_moves(p0, pn, ol); }
+        if self.rel { return self.edge_moves(tb, p0, pn, ol); }
         // A source that is another param of the target is saved first.
         let mut saved = vec.Vec::<i32>.with_capacity(pn as usize);
         let mut is_saved = vec.Vec::<bool>.with_capacity(pn as usize);
@@ -1275,7 +1477,7 @@ impl cg.Cg {
 
     // Release form of edge: aggregates go home to home; scalars and vectors are one parallel
     // move into the params' owned registers and homes. Uses scratch registers only.
-    fn edge_moves(&mut self, p0: u32, pn: u32, ol: u32) -> Result<(), cg.Fault> {
+    fn edge_moves(&mut self, tb: u32, p0: u32, pn: u32, ol: u32) -> Result<(), cg.Fault> {
         let mut saved = vec.Vec::<i32>.with_capacity(pn as usize);
         let mut is_saved = vec.Vec::<bool>.with_capacity(pn as usize);
         for j in 0..pn {
@@ -1297,10 +1499,12 @@ impl cg.Cg {
             is_saved.push(sv);
         }
         let mut moves = vec.Vec::<cg.PMove>.new();
+        self.part_moves(tb, &mut moves)?;
         for j in 0..pn {
             let p = p0 + j;
             let o = self.opnd(ol + j);
-            if o.kind == model.O_VALUE && o.id == p { continue; }
+            let same = o.kind == model.O_VALUE && o.id == p;
+            if same && !self.is_homed(p) { continue; }
             let c = self.vcls(self.vty(p)?)?;
             match c {
                 abi.VCls.M.{ size, al: _ } => {
@@ -1309,11 +1513,10 @@ impl cg.Cg {
                     self.copy_agg(dst, src, size)?;
                 }
                 _ => {
-                    let dst = match self.owned(p) {
-                        Option.Some(r) => cg.ploc(r),
-                        Option.None => cg.PLoc.M(self.home(p)?),
-                    };
-                    moves.push(cg.PMove.{ dst: dst, src: self.psrc(o)?, kind: cg.mk_of(c) });
+                    let src = self.psrc(o)?;
+                    let r = self.own_at(p, tb);
+                    if r != cg.NOREG { moves.push(cg.PMove.{ dst: cg.ploc(cg.reg_at(r)), src: src, kind: cg.mk_of(c) }); }
+                    if !same && (r == cg.NOREG || self.is_homed(p)) { moves.push(cg.PMove.{ dst: cg.PLoc.M(self.home(p)?), src: src, kind: cg.mk_of(c) }); }
                 }
             }
         }
@@ -1535,9 +1738,12 @@ impl cg.Cg {
     }
 
     fn evict_if_unowned(&mut self, r: cg.R) -> Result<(), cg.Fault> {
-        if (self.own_set & self.busy & regs.rbit(r)) == 0 { return Result.Ok(()); }
+        if (self.skip & self.busy & regs.rbit(r)) == 0 { return Result.Ok(()); }
         let o = self.occ(r);
-        if o != cg.OCC_FREE && o != cg.OCC_TEMP && !self.is_owned(o) { return self.evict(r); }
+        if o != cg.OCC_FREE && o != cg.OCC_TEMP && !self.is_owned(o) {
+            if self.move_away(r)? { return Result.Ok(()); }
+            return self.evict(r);
+        }
         return Result.Ok(());
     }
 
@@ -1572,7 +1778,7 @@ impl cg.Cg {
             let kind = cg.mk_of(self.vcls(self.vty(p)?)?);
             moves.push(cg.PMove.{ dst: cg.ploc(rp), src: cg.PSrc.Loc(src), kind: kind });
             self.vreg[pi] = cg.code_of(rp);
-            self.in_home[pi] = false;
+            self.in_home[pi] = self.is_homed(p);
         }
         return self.par_moves(moves);
     }

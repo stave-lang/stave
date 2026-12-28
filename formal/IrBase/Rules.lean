@@ -24,7 +24,33 @@ def makeRule : Rule where
         rw [strip_word]
     · cases h
 
-def kit : Kit := { rules := makeRule :: baseRules }
+def wordRun (T : Tables) (op : Op) (ty : Option Ty) (tys : List (Option Ty)) (as : List Tm) : Option Tm :=
+  match op, tys, as with
+  | .cast .exact, some u :: tl, [a] =>
+    if T.types.plain (.cast .exact) ty (some u :: tl) && T.types.thin u && (T.types.key (ty.getD 0)).isInt then
+      some (.app (.cast .exact) ty (some u :: tl) [mkOff (a.strip T.types) 0])
+    else none
+  | _, _, _ => none
+
+def wordRule : Rule where
+  run := wordRun
+  sound {F T φ op ty tys as t} h k := by
+    unfold wordRun at k
+    split at k
+    · rename_i u tl a
+      split at k
+      · rename_i hc
+        cases k
+        simp only [Bool.and_eq_true] at hc
+        obtain ⟨⟨hp, hu⟩, _⟩ := hc
+        obtain ⟨w, hw⟩ := ok_thin (h 0 u (a.eval F T φ) rfl rfl) hu
+        have e : (mkOff (a.strip T.types) 0).eval F T φ = a.eval F T φ := by
+          rw [mkOff_eval, strip_word, BitVec.add_zero, hw]; rfl
+        simp only [Tm.eval, Tm.evals, e, got_plain hp rfl, runScalar, Got.out]
+      · cases k
+    · cases k
+
+def kit : Kit := { rules := makeRule :: baseRules ++ [wordRule] }
 
 def opts : Seek.Options := {}
 

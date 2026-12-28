@@ -1,0 +1,183 @@
+import std.debug;
+import std.string;
+import std.vec;
+import test_release;
+
+fn code(sig: &str, body: &[&str]) -> vec.Vec<u8> {
+    let types = [
+        "type t0 bool",
+        "type t1 int u 32",
+        "type t2 int s 32",
+        "type t3 int u 64",
+        "type t4 int s 64",
+        "type t5 int u 8",
+        "type t6 tuple t3 t1 t3",
+        "type t7 ptr const t1",
+        "type t8 ptr const t6",
+        "type t9 ptr const t3",
+        "site 0 \"a.stv\" 1 1 t.f",
+    ];
+    let head = f"fn @0 t.f({sig}) -> t3 \{";
+    let mut text = string.String.new();
+    test_release.add_lines(&mut text, &types);
+    test_release.add_lines(&mut text, &[head.as_str()]);
+    test_release.add_lines(&mut text, body);
+    test_release.add_lines(&mut text, &["}"]);
+    let ld = test_release.load_rel("x86_64-linux-v2", "release opt", &[text.as_str()]);
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(test_release.compile_rel(&ld.m, true, 0).code.code.as_slice());
+    return out;
+}
+
+fn moves(c: &vec.Vec<u8>) -> usize {
+    let c = c.as_slice();
+    let mut n: usize = 0;
+    for i in 1..c.len() - 1 {
+        if c[i] == 0x89 && c[i + 1] >= 0xc0 && (c[i - 1] & 0xf0) == 0x40 { n = n + 1; }
+    }
+    return n;
+}
+
+fn has(c: &vec.Vec<u8>, pat: &[u8]) -> usize {
+    return test_release.count_subslice(c.as_slice(), pat);
+}
+
+fn walk(counter: &str, limit: &str, step: &str, rows: &[&str]) -> vec.Vec<u8> {
+    let sig = f"{limit}, t3";
+    let entry = f"b0(%0: {limit}, %1: t3):";
+    let head = f"b1(%2: {counter}, %3: t3):";
+    let next = f"  %20 = add.wrap {step}";
+    let mut text = string.String.new();
+    test_release.add_lines(&mut text, &[entry.as_str(), "  br b1(0, 0)", head.as_str(), "  %4 = lt t0 %2 %0", "  cbr %4 b2() b3()", "b2():"]);
+    test_release.add_lines(&mut text, rows);
+    test_release.add_lines(&mut text, &[next.as_str(), "  br b1(%20, %19)", "b3():", "  ret %3"]);
+    return code(sig.as_str(), &[text.as_str()]);
+}
+
+test fn a_cast_that_keeps_the_bits_reads_the_register_of_its_source() {
+    let plain = walk("t3", "t3", "t3 %2 1", &["  %6 = xor t3 %3 %2", "  %19 = add.wrap t3 %6 %2"]);
+    let cast = walk("t1", "t1", "t1 %2 1", &["  %5 = cast t3 %2", "  %6 = xor t3 %3 %5", "  %19 = add.wrap t3 %6 %5"]);
+    debug.assert(moves(&cast) == moves(&plain), "a u32 counter as a u64 moves nothing");
+    let twice = walk("t1", "t1", "t1 %2 1", &["  %5 = cast t3 %2", "  %6 = cast t4 %2", "  %7 = cast.wrap t3 %6", "  %8 = xor t3 %3 %5", "  %19 = add.wrap t3 %8 %7"]);
+    debug.assert(moves(&twice) == moves(&plain), "three names of one register");
+}
+
+test fn a_source_that_is_overwritten_first_is_copied() {
+    let c = walk("t1", "t1", "t1 %2 1", &["  %5 = cast t3 %2", "  %6 = mul.wrap t3 %5 %1", "  %7 = xor t3 %3 %6", "  %19 = add.wrap t3 %7 %5"]);
+    let p = walk("t3", "t3", "t3 %2 1", &["  %6 = mul.wrap t3 %2 %1", "  %7 = xor t3 %3 %6", "  %19 = add.wrap t3 %7 %2"]);
+    debug.assert(moves(&c) == moves(&p), "the product is made in a copy, as without the cast");
+}
+
+test fn a_cast_that_changes_the_bits_stays() {
+    let w = walk("t3", "t3", "t3 %2 1", &["  %5 = cast.wrap t5 %2", "  %6 = cast t3 %5", "  %7 = xor t3 %3 %6", "  %19 = add.wrap t3 %7 %2"]);
+    let mut zx: usize = 0;
+    for i in 0..w.len() - 2 {
+        if w[i] == 0x0f && w[i + 1] == 0xb6 && w[i + 2] >= 0xc0 { zx = zx + 1; }
+    }
+    debug.assert(zx == 1, "the low byte of a counter is one movzx");
+}
+
+test fn a_mask_of_whole_bytes_is_one_movzx() {
+    let b = code("t3", &["b0(%0: t3):", "  %1 = and t3 %0 255", "  %2 = add.wrap t3 %1 %0", "  ret %2"]);
+    debug.assert(has(&b, &[0xffu8, 0, 0, 0]) == 0, "255 is no immediate");
+    let w = code("t3", &["b0(%0: t3):", "  %1 = and t3 65535 %0", "  %2 = add.wrap t3 %1 %0", "  ret %2"]);
+    debug.assert(has(&w, &[0xffu8, 0xff, 0, 0]) == 0, "nor is 65535");
+    let o = code("t3", &["b0(%0: t3):", "  %1 = and t3 %0 511", "  %2 = add.wrap t3 %1 %0", "  ret %2"]);
+    debug.assert(has(&o, &[0xffu8, 1, 0, 0]) == 1, "nine bits are");
+}
+
+test fn a_short_shift_of_a_value_that_lives_on_is_one_lea() {
+    for k in 1..5u32 {
+        let row = f"  %1 = shl t3 %0 {k}";
+        let c = code("t3", &["b0(%0: t3):", row.as_str(), "  %2 = xor t3 %1 %0", "  ret %2"]);
+        let mut shifts: usize = 0;
+        for i in 0..c.len() - 1 {
+            if (c[i] == 0xc1 || c[i] == 0xd1) && (c[i + 1] & 0xf8) == 0xe0 { shifts = shifts + 1; }
+        }
+        debug.assert(shifts == (if k == 4 then 1usize else 0usize), row.as_str());
+    }
+}
+
+test fn the_address_of_an_element_needs_no_copy_of_its_base() {
+    let four = code("t7, t3", &["b0(%0: t7, %1: t3):", "  %2 = addr.elem t7 %0 %1", "  %3 = cast t3 %2", "  %4 = cast t3 %0", "  %5 = xor t3 %3 %4", "  %6 = add.wrap t3 %5 %1", "  ret %6"]);
+    debug.assert(moves(&four) <= 2, "rbp and the result");
+    let far = code("t8, t3", &["b0(%0: t8, %1: t3):", "  %2 = addr.elem t8 %0 %1", "  %3 = cast t3 %2", "  %4 = cast t3 %0", "  %5 = xor t3 %3 %4", "  %6 = add.wrap t3 %5 %1", "  ret %6"]);
+    debug.assert(moves(&far) <= 2 && has(&far, &[0x6bu8]) >= 1, "24 bytes a step: the product in the result's register");
+    let fixed = code("t8", &["b0(%0: t8):", "  %1 = addr.field t9 %0 2", "  %2 = cast t3 %1", "  %3 = cast t3 %0", "  %4 = xor t3 %2 %3", "  ret %4"]);
+    debug.assert(moves(&fixed) <= 2, "a field is one lea");
+}
+
+test fn a_value_read_by_one_cast_is_made_in_the_register_of_the_cast() {
+    let c = code("t7, t3", &["b0(%0: t7, %1: t3):", "  %2 = load t1 %0", "  %3 = cast t3 %2", "  br b1(0, 0)", "b1(%4: t3, %5: t3):", "  %6 = lt t0 %4 %1", "  cbr %6 b2() b3()", "b2():", "  %7 = xor t3 %5 %3", "  %8 = add.wrap t3 %4 1", "  br b1(%8, %7)", "b3():", "  ret %5"]);
+    let d = code("t9, t3", &["b0(%0: t9, %1: t3):", "  %2 = load t3 %0", "  br b1(0, 0)", "b1(%4: t3, %5: t3):", "  %6 = lt t0 %4 %1", "  cbr %6 b2() b3()", "b2():", "  %7 = xor t3 %5 %2", "  %8 = add.wrap t3 %4 1", "  br b1(%8, %7)", "b3():", "  ret %5"]);
+    debug.assert(moves(&c) == moves(&d), "a u32 loaded as a u64 for a loop goes straight into its register");
+}
+
+fn steps(rows: &[&str]) -> vec.Vec<u8> {
+    let types = [
+        "type t0 int u 64",
+        "type t1 int u 32",
+        "type t2 tuple t0 t1 t0",
+        "type t3 ptr mut t2",
+        "type t4 ptr mut t0",
+        "site 0 \"a.stv\" 1 1 t.f",
+    ];
+    let mut text = string.String.new();
+    test_release.add_lines(&mut text, &types);
+    test_release.add_lines(&mut text, &["fn @0 t.f(t0, t0, t0) -> t0 {", "b0(%0: t0, %1: t0, %2: t0):"]);
+    test_release.add_lines(&mut text, rows);
+    test_release.add_lines(&mut text, &["}", "fn @1 t.g(t0) -> t0 {", "b0(%0: t0):", "  ret %0", "}"]);
+    let ld = test_release.load_rel("x86_64-linux-v2", "release opt", &[text.as_str()]);
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(test_release.compile_rel(&ld.m, true, 0).code.code.as_slice());
+    return out;
+}
+
+test fn pointer_casts_and_fields_are_one_memory_operand() {
+    let far = steps(&["  %3 = cast t3 %0", "  %4 = addr.elem t3 %3 1", "  %5 = addr.field t4 %4 2", "  %6 = cast t4 %5", "  %7 = addr.elem t4 %6 %1", "  %8 = load t0 %7", "  %9 = xor t0 %8 %0", "  ret %9"]);
+    debug.assert(has(&far, &[0x48u8, 0x33, 0x7c, 0xf7, 0x28]) == 1, "xor rdi, [rdi + rsi * 8 + 40]");
+    let store = steps(&["  %3 = mul.wrap t0 %0 %1", "  %4 = add.wrap t0 %3 %2", "  %5 = cast t3 %4", "  %6 = addr.field t4 %5 0", "  %7 = cast t4 %6", "  store () %7 %1", "  ret %4"]);
+    debug.assert(has(&store, &[0x48u8, 0x89, 0x37]) == 1, "mov [rdi], rsi: the store reads the register of the sum");
+    let over = steps(&["  %3 = cast t3 %0", "  %4 = addr.field t4 %3 2", "  %5 = add.wrap t0 %0 %1", "  %6 = xor t0 %5 %1", "  %7 = load t0 %4", "  %8 = xor t0 %7 %6", "  ret %8"]);
+    debug.assert(has(&over, &[0x4cu8, 0x33, 0x47, 0x10]) == 1, "xor r8, [rdi + 16]: the sum before the load is not made in the register of the address");
+}
+
+test fn an_address_with_a_second_reader_or_index_or_a_clobber_is_computed() {
+    let twice = steps(&["  %3 = cast t3 %0", "  %4 = addr.field t4 %3 2", "  %5 = load t0 %4", "  %6 = cast t0 %4", "  %7 = xor t0 %5 %6", "  ret %7"]);
+    debug.assert(has(&twice, &[0x48u8, 0x8d]) == 1, "the address is a value of its own");
+    let two = steps(&["  %3 = cast t4 %0", "  %4 = addr.elem t4 %3 %1", "  %5 = addr.elem t4 %4 %2", "  %6 = load t0 %5", "  ret %6"]);
+    debug.assert(has(&two, &[0x48u8, 0x8d]) == 1, "an operand has one index");
+    let call = steps(&["  %3 = cast t3 %0", "  %4 = addr.field t4 %3 2", "  %5 = call t0 @1 %1", "  %6 = load t0 %4", "  %7 = xor t0 %6 %5", "  ret %7"]);
+    debug.assert(has(&call, &[0x48u8, 0x8d]) == 1, "a call stands between the address and the load");
+}
+
+test fn the_base_of_a_delayed_address_survives_a_division() {
+    let div = steps(&["  %3 = cast t3 %2", "  %4 = addr.field t4 %3 2", "  %5 = div t0 %0 %1 !0", "  %6 = load t0 %4", "  %7 = xor t0 %6 %5", "  ret %7"]);
+    debug.assert(has(&div, &[0x49u8, 0x33, 0x40, 0x10]) == 1 && has(&div, &[0x48u8, 0x33, 0x42, 0x10]) == 0, "xor rax, [r8 + 16]: the base left rdx before the division");
+}
+
+test fn far_steps_that_cancel_are_one_small_offset() {
+    let up = steps(&["  %3 = cast t4 %0", "  %4 = addr.elem t4 %3 200000000", "  %5 = addr.elem t4 %4 200000000", "  %6 = addr.elem t4 %5 -200000000", "  %7 = addr.elem t4 %6 -199999999", "  %8 = load t0 %7", "  ret %8"]);
+    let down = steps(&["  %3 = cast t4 %0", "  %4 = addr.elem t4 %3 -200000000", "  %5 = addr.elem t4 %4 -200000000", "  %6 = addr.elem t4 %5 200000000", "  %7 = addr.elem t4 %6 200000001", "  %8 = load t0 %7", "  ret %8"]);
+    debug.assert(has(&up, &[0x4cu8, 0x8b, 0x47, 0x08]) == 1 && has(&down, &[0x4cu8, 0x8b, 0x47, 0x08]) == 1, "mov r8, [rdi + 8]: the parts are summed in 64 bits");
+}
+
+test fn a_cast_keeps_its_value_when_the_counter_moves_on() {
+    let entry = ["b0(%0: t1, %1: t3):", "  br b1(0, 0)", "b1(%2: t1, %3: t3):", "  %4 = lt t0 %2 %0", "  cbr %4 b2() b3()", "b2():", "  %5 = cast t3 %2"];
+    let step = ["  %20 = add.wrap t1 %2 1"];
+    let read = ["  %6 = xor t3 %3 %1", "  %19 = add.wrap t3 %6 %5"];
+    let leave = ["  br b1(%20, %19)", "b3():", "  ret %3"];
+    let mut early = string.String.new();
+    test_release.add_lines(&mut early, &entry);
+    test_release.add_lines(&mut early, &read);
+    test_release.add_lines(&mut early, &step);
+    test_release.add_lines(&mut early, &leave);
+    let mut late = string.String.new();
+    test_release.add_lines(&mut late, &entry);
+    test_release.add_lines(&mut late, &step);
+    test_release.add_lines(&mut late, &read);
+    test_release.add_lines(&mut late, &leave);
+    let before = moves(&code("t1, t3", &[early.as_str()]));
+    let after = moves(&code("t1, t3", &[late.as_str()]));
+    debug.assert(after > before, "a read behind the next value needs a register of its own");
+}

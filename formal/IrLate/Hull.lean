@@ -40,7 +40,7 @@ def spread (t : IT) (op : Op) (a b : Box) : Option Box :=
   | .arith .add => some (cut t (a.1 + b.1, a.2 + b.2))
   | .arith .sub => some (cut t (a.1 - b.2, a.2 - b.1))
   | .arith .mul => if 0 ≤ a.1 ∧ 0 ≤ b.1 then some (cut t (a.1 * b.1, a.2 * b.2)) else none
-  | .arith .div => if 0 ≤ a.1 ∧ 0 ≤ b.1 then some (0, a.2 / max 1 b.1) else none
+  | .arith .div => if 0 ≤ a.1 ∧ 0 ≤ b.1 then some (a.1 / max 1 b.2, a.2 / max 1 b.1) else none
   | .arith .rem => if 0 ≤ a.1 ∧ 0 ≤ b.1 then some (0, min a.2 (b.2 - 1)) else none
   | .arith .shr => if 0 ≤ a.1 then some (0, a.2 / 2 ^ least b) else none
   | .arith .shl => if 0 ≤ a.1 then inside t (a.1 * 2 ^ least b, a.2 * 2 ^ most t b) else none
@@ -140,7 +140,9 @@ theorem spread_arith {g : Bool} {w : IntW} {o : Arith} {a b r : Box} {x y z : In
       rw [Int.tdiv_eq_ediv_of_nonneg hx]
       have q : 0 ≤ x / y := Int.ediv_nonneg hx (Int.le_of_lt hy)
       have low : max 1 b.1 ≤ y := by have := hb.1; omega
-      refine ⟨q, Int.le_ediv_of_mul_le (by omega) (Int.le_trans (Int.mul_le_mul_of_nonneg_left low q) (Int.le_trans ?_ ha.2))⟩
+      have top : y ≤ max 1 b.2 := by have := hb.2; omega
+      have base : 0 ≤ a.1 / max 1 b.2 := Int.ediv_nonneg c.1 (by omega)
+      refine ⟨Int.le_ediv_of_mul_le hy (Int.le_trans (Int.mul_le_mul_of_nonneg_left top base) (Int.le_trans (Int.ediv_mul_le a.1 (by omega)) ha.1)), Int.le_ediv_of_mul_le (by omega) (Int.le_trans (Int.mul_le_mul_of_nonneg_left low q) (Int.le_trans ?_ ha.2))⟩
       exact Int.ediv_mul_le x ne
     · cases h
   · split at h

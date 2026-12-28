@@ -9,7 +9,7 @@ def tool : Tool where
   stage := stage
   before := [.opt]
   after := [.opt]
-  files := ("unswitch", "loops")
+  files := ("hoist", "loops")
   check := fun _ => check
   idle := true
 

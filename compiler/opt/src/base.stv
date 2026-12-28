@@ -38,20 +38,20 @@ const PART_PTR: u8 = 1;
 const PART_CHUNK: u8 = 2;
 
 // B4's candidate ops.
-const CANDIDATES: [u16; 23] = [term.IR_T_KW_ADD, term.IR_T_KW_SUB, term.IR_T_KW_MUL, term.IR_T_KW_NEG, term.IR_T_ADD_DOT_WRAP, term.IR_T_SUB_DOT_WRAP, term.IR_T_MUL_DOT_WRAP, term.IR_T_SHL_DOT_WRAP, term.IR_T_SHR_DOT_WRAP, term.IR_T_ADD_DOT_SAT, term.IR_T_SUB_DOT_SAT, term.IR_T_MUL_DOT_SAT, term.IR_T_KW_SHL, term.IR_T_KW_SHR, term.IR_T_KW_AND, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_EQ, term.IR_T_KW_NE, term.IR_T_KW_LT, term.IR_T_KW_LE, term.IR_T_KW_GT, term.IR_T_KW_GE];
+const CANDIDATES: [u16; 26] = [term.IR_T_KW_ADD, term.IR_T_KW_SUB, term.IR_T_KW_MUL, term.IR_T_KW_DIV, term.IR_T_KW_REM, term.IR_T_CHECK_DOT_BOUNDS, term.IR_T_KW_NEG, term.IR_T_ADD_DOT_WRAP, term.IR_T_SUB_DOT_WRAP, term.IR_T_MUL_DOT_WRAP, term.IR_T_SHL_DOT_WRAP, term.IR_T_SHR_DOT_WRAP, term.IR_T_ADD_DOT_SAT, term.IR_T_SUB_DOT_SAT, term.IR_T_MUL_DOT_SAT, term.IR_T_KW_SHL, term.IR_T_KW_SHR, term.IR_T_KW_AND, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_EQ, term.IR_T_KW_NE, term.IR_T_KW_LT, term.IR_T_KW_LE, term.IR_T_KW_GT, term.IR_T_KW_GE];
 
 const SIGN: u64 = 0x8000_0000_0000_0000;
 
 // Per op of the grammar (by terminal id): whether it is a B4 candidate, and its K2 `removable`
 // class with a `lanes` row resolved to yes or no; the class per name of the module's intrinsic
 // table. An op without a row is `no`.
-struct Ops {
+pub struct Ops {
     cand: vec.Vec<bool>,
     rm: vec.Vec<u8>,
     intr_rm: vec.Vec<u8>,
 }
 
-fn ops(m: &model.Module) -> Ops {
+pub fn ops(m: &model.Module) -> Ops {
     let g = grammar.Grammar.new();
     let mut o = Ops.{ cand: vec.Vec::<bool>.new(), rm: vec.Vec::<u8>.new(), intr_rm: vec.Vec::<u8>.new() };
     for t in 0..g.nterm() {
@@ -75,7 +75,7 @@ impl Ops {
     }
 
     // K2 on instruction row r of fn f.
-    fn removable(&self, sh: &model.Module, m: &model.Module, f: usize, r: usize) -> bool {
+    pub fn removable(&self, sh: &model.Module, m: &model.Module, f: usize, r: usize) -> bool {
         let op = m.ins_op.as_slice()[r];
         let mut c = opt_table.REMOVABLE_NO;
         if op == term.IR_T_INTR {
@@ -199,6 +199,7 @@ fn body(sh: &model.Module, m: &mut model.Module, f: usize, o: &Ops, s: &mut Scra
                 if op == term.IR_T_SLICE_DOT_LEN && on == 1 { n_len = n_len + 1; } else if op == term.IR_T_SUB_DOT_SAT && on == 2 { n_chunk = n_chunk + 1; }
                 if o.candidate(op) && on <= 2 && sh.types.tag_of(t) == types.TK_INT { n_rep = n_rep + 1; }
             }
+            if op == term.IR_T_CHECK_DOT_BOUNDS { n_rep = n_rep + 1; }
             if op == term.IR_T_ADDR_DOT_ELEM && on == 2 {
                 has_elem = true;
             } else if op == term.IR_T_VEC_DOT_LOAD && on == 2 {
@@ -445,7 +446,7 @@ impl Scope {
             let v = m.ins_res.as_slice()[e.row.as_slice()[k] as usize];
             let p = self.val.as_slice()[c];
             if p == NONE {
-                self.val.as_mut_slice()[c] = v;
+                self.val.as_mut_slice()[c] = if v == NONE then 0 else v;
                 self.added.push(c as% u32);
                 continue;
             }
@@ -470,9 +471,12 @@ fn repeats(sh: &model.Module, m: &mut model.Module, f: usize, g: &cfg.Cfg, o: &O
         let t = m.ins_ty.as_slice()[r];
         let op = m.ins_op.as_slice()[r];
         let on = m.ins_opnd_n.as_slice()[r] as usize;
-        if m.ins_res.as_slice()[r] == NONE || t == NONE || !o.candidate(op) || on > 2 { continue; }
-        let tag = sh.types.tag_of(t);
-        if tag != types.TK_INT && tag != types.TK_BOOL { continue; }
+        if !o.candidate(op) || on > 2 { continue; }
+        if op != term.IR_T_CHECK_DOT_BOUNDS {
+            if m.ins_res.as_slice()[r] == NONE || t == NONE { continue; }
+            let tag = sh.types.tag_of(t);
+            if tag != types.TK_INT && tag != types.TK_BOOL { continue; }
+        }
         let ol = m.ins_opnd_lo.as_slice()[r] as usize;
         ck.push(k as% u32);
         w0.push(((op as u64) << 32) | (t as u64));
@@ -602,7 +606,7 @@ fn dead(sh: &model.Module, m: &mut model.Module, f: usize, o: &Ops, w: &mut Scra
 }
 
 // Counts the value operands among rows lo..lo + n.
-fn count(m: &model.Module, lo: u32, n: u32, uses: &mut [u32]) {
+pub fn count(m: &model.Module, lo: u32, n: u32, uses: &mut [u32]) {
     for x in lo as usize..(lo + n) as usize {
         if m.opnd_kind.as_slice()[x] != model.O_VALUE { continue; }
         let v = m.opnd_id.as_slice()[x] as usize;

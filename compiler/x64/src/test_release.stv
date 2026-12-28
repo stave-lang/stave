@@ -14,6 +14,7 @@ import inst;
 import k;
 import regs;
 import roles;
+import be.blocks;
 import be.regalloc;
 import ir.bytes;
 import ir.features;
@@ -198,11 +199,7 @@ test fn callee_saved_top_of_frame_realign_and_epilogue_sharing() {
     debug.assert(has_pat(c3.code.code.as_slice(), ref_rep.bytes()), "realigned leave_ret restores rbp-8 chain");
 }
 
-test fn rotated_loop_and_early_use_fallback() {
-    // When a loop rotates, the header block is emitted after the loop body; values defined in
-    // the header and used in the body become `early_uses` and pre-populate owned registers. If
-    // too many values are live across blocks so an early-used value fails to own a register,
-    // compilation falls back to standard reverse postorder.
+test fn a_rotated_loop_reads_early_values_from_registers_or_homes() {
     let lines = [
         "type t0 int s 64",
         "type t1 bool",
@@ -223,7 +220,7 @@ test fn rotated_loop_and_early_use_fallback() {
         "b3():",
         "  ret %1",
         "}",
-        "fn @2 rel.unrotated(t0, t0, t0, t0, t0, t0, t0, t0, t0) -> t0 {",
+        "fn @2 rel.full(t0, t0, t0, t0, t0, t0, t0, t0, t0) -> t0 {",
         "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0, %8: t0):",
         "  br b1(%0)",
         "b1(%9: t0):",
@@ -254,18 +251,14 @@ test fn rotated_loop_and_early_use_fallback() {
     let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
     let c_rot = compile_rel(&ld.m, true, 1);
     let c_dbg = compile_rel(&ld.m, false, 1);
-    // In rotated mode, b1's loop test (`cmp r9, 10`) is emitted AFTER b2's `call @0`, whereas
-    // unrotated reverse postorder emits b1 before b2. %1 is dead after the call (b2 passes %4),
-    // so it takes the call-clobbered `r9` and the prologue saves no register.
     debug.assert(c_rot.code.code.len() < c_dbg.code.code.len(), "rotated loop avoids per-block spills");
     debug.assert(c_rot.code.relocs.len() == 1, "rotated loop call reloc");
     let call_off = c_rot.code.relocs[0].offset as usize;
-    let cmp_r9_10: [u8; 4] = [0x49, 0x83, 0xf9, 0x0a];
+    let cmp_rdi_10: [u8; 4] = [0x48, 0x83, 0xff, 0x0a];
     let code_rot = c_rot.code.code.as_slice();
-    debug.assert(!has_pat(&code_rot[0..call_off], &cmp_r9_10) && has_pat(&code_rot[call_off..code_rot.len()], &cmp_r9_10), "rotated header test follows loop body");
-    // Unrotated fallback: 9 cross-block values exceed the 7 owned GPRs; must compile cleanly without fault.
-    let c_unrot = compile_rel(&ld.m, true, 2);
-    debug.assert(c_unrot.stack.frame >= 32, "spilled values allocate stack homes in unrotated fallback");
+    debug.assert(!has_pat(&code_rot[0..call_off], &cmp_rdi_10) && has_pat(&code_rot[call_off..code_rot.len()], &cmp_rdi_10), "rotated header test follows loop body");
+    let c_full = compile_rel(&ld.m, true, 2);
+    debug.assert(c_full.stack.frame >= 32, "an early value without a register has a home");
 }
 
 test fn par_moves_breaks_cycles_across_all_register_files() {
@@ -1793,4 +1786,234 @@ test fn a_call_with_aggregate_operands_reads_first() {
     debug.assert(clob.as_slice().eq(&[false, true, true]) && reads.as_slice().eq(&[false, true, true]), "both calls clobber and read their operands first");
     let c = compile_rel(&ld.m, true, 1);
     debug.assert(c.code.code.len() > 0, "the fn compiles in release");
+}
+
+test fn a_value_read_only_in_a_loop_is_loaded_before_it() {
+    let lines = [
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 rel.split(t0, t0, t0, t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0):",
+        "  %6 = mul.wrap t0 %0 3",
+        "  %7 = mul.wrap t0 %1 5",
+        "  %8 = mul.wrap t0 %2 7",
+        "  br b1(%0, %1)",
+        "b1(%9: t0, %10: t0):",
+        "  %11 = add.wrap t0 %9 %0",
+        "  %12 = xor t0 %11 %1",
+        "  %13 = add.wrap t0 %12 %2",
+        "  %14 = xor t0 %13 %3",
+        "  %15 = add.wrap t0 %14 %4",
+        "  %16 = xor t0 %15 %5",
+        "  %17 = add.wrap t0 %16 %6",
+        "  %18 = add.wrap t0 %10 %17",
+        "  %19 = lt t1 %18 %7",
+        "  cbr %19 b1(%17, %18) b2()",
+        "b2():",
+        "  br b3(%18)",
+        "b3(%20: t0):",
+        "  %21 = add.wrap t0 %20 %8",
+        "  %22 = lt t1 %21 %8",
+        "  cbr %22 b3(%21) b4()",
+        "b4():",
+        "  ret %21",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let (cls, clob, reads) = func.plan_inputs(&ld.m, &cx, 0);
+    let scratch = regs.OWN_G_SCRATCH.len() as% u8;
+    let pools = regalloc.Pools.{ int_saved: regs.CALLEE_SAVED.len() as% u8, int_scratch: scratch, float_saved: 0, float_scratch: regs.OWN_X_COUNT, vec_saved: 0 };
+    let ord = blocks.order(&ld.m, 0);
+    let a = regalloc.assign_parts(&ld.m, 0, ord.as_slice(), cls.as_slice(), clob.as_slice(), reads.as_slice(), &cls.as_slice()[0..0], pools, func.spare_g(scratch));
+    debug.assert(regalloc.check(&ld.m, 0, cls.as_slice(), clob.as_slice(), reads.as_slice(), pools, &a), "the plan is sound");
+    let mut held = a.reg[8] != regalloc.NO_REG;
+    if a.part_lo.len() > 4 {
+        for k in a.part_lo[3] as usize..a.part_lo[4] as usize {
+            if a.part_v[k] == 8 { held = true; }
+        }
+    }
+    debug.assert(held, "%8 has a register in the loop that reads it");
+    let c = compile_rel(&ld.m, true, 0);
+    debug.assert(c.stack.frame <= 128, "each value has at most one home");
+}
+
+test fn a_fixed_register_moves_its_value_when_another_is_free() {
+    let lines = [
+        "type t0 int u 64",
+        "fn @0 rel.fixed(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add.wrap t0 %0 1",
+        "  ret %1",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let rax = cg.R.G(asm.RAX);
+    let mut g = cg.Cg.new(&ld.m, &cx, 0);
+    g.rel = true;
+    g.vreg[0] = cg.code_of(rax);
+    g.set_occ(rax, 0);
+    g.last_use[0] = 1;
+    debug.assert(g.reserve(rax).is_ok(), "the register is taken");
+    debug.assert(g.vreg[0] != cg.NOREG && g.vreg[0] > cg.code_of(cg.R.G(asm.RBX)) && !g.in_home[0], "the value is in a register without a fixed use");
+    let mut f = cg.Cg.new(&ld.m, &cx, 0);
+    f.rel = true;
+    f.skip = 0xfff8;
+    f.vreg[0] = cg.code_of(rax);
+    f.set_occ(rax, 0);
+    f.last_use[0] = 1;
+    debug.assert(f.reserve(rax).is_ok(), "the register is taken");
+    debug.assert(f.vreg[0] == cg.NOREG && f.in_home[0], "with no register free the value goes to its home");
+    let mut d = cg.Cg.new(&ld.m, &cx, 0);
+    d.rel = true;
+    d.vreg[0] = cg.code_of(rax);
+    d.set_occ(rax, 0);
+    d.pos = 1;
+    d.last_use[0] = 0;
+    let before = d.a.offset();
+    debug.assert(d.reserve(rax).is_ok() && d.a.offset() == before && d.vreg[0] == cg.NOREG, "a dead value is dropped");
+}
+
+fn pass_module() -> read.Loaded {
+    let lines = [
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 ref mut t0",
+        "type t3 array t0 64",
+        "type t4 ref mut t3",
+        "fn @0 rel.next(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  br b1(%0)",
+        "b1(%2: t0):",
+        "  %3 = add.wrap t0 %2 %1",
+        "  %4 = lt t1 %3 %1",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = lt t1 %3 7",
+        "  cbr %5 b1(%3) b3()",
+        "b3():",
+        "  ret %1",
+        "}",
+        "fn @1 rel.late(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  br b1(%0)",
+        "b1(%2: t0):",
+        "  %3 = add.wrap t0 %2 %1",
+        "  %4 = lt t1 %2 %1",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = lt t1 %3 7",
+        "  cbr %5 b1(%3) b3()",
+        "b3():",
+        "  ret %1",
+        "}",
+        "fn @2 rel.moved(t4, t0) -> t0 {",
+        "b0(%0: t4, %1: t0):",
+        "  br b1(%1)",
+        "b1(%2: t0):",
+        "  %3 = addr.elem t2 %0 %2",
+        "  %4 = add.wrap t0 %2 1",
+        "  %5 = load t0 %3",
+        "  %6 = lt t1 %5 %1",
+        "  cbr %6 b2() b3()",
+        "b2():",
+        "  %7 = lt t1 %4 7",
+        "  cbr %7 b1(%4) b3()",
+        "b3():",
+        "  ret %1",
+        "}",
+    ];
+    return load_rel("x86_64-linux-v2", "release opt", &lines);
+}
+
+test fn the_next_value_of_a_param_is_computed_in_its_register() {
+    let ld = pass_module();
+    let next = compile_rel(&ld.m, true, 0);
+    let mut step = asm.Asm.new();
+    step.alu_rr(inst.AluOp.Add, asm.Size.Q, asm.RDI, asm.RSI);
+    step.alu_rr(inst.AluOp.Cmp, asm.Size.Q, asm.RDI, asm.RSI);
+    debug.assert(has_pat(next.code.code.as_slice(), step.bytes()), "the param and its next value share the register the first argument came in");
+    let late = compile_rel(&ld.m, true, 1);
+    debug.assert(!has_pat(late.code.code.as_slice(), step.bytes()) && late.code.code.len() > next.code.code.len(), "a param read after its next value is computed keeps its own register");
+}
+
+test fn a_fold_that_reads_a_param_after_its_next_value_reads_a_copy() {
+    let ld = pass_module();
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let (cls, clob, reads) = func.plan_inputs(&ld.m, &cx, 2);
+    let scratch = regs.OWN_G_SCRATCH.len() as% u8;
+    let pools = regalloc.Pools.{ int_saved: regs.CALLEE_SAVED.len() as% u8, int_scratch: scratch, float_saved: 0, float_scratch: regs.OWN_X_COUNT, vec_saved: 0 };
+    let ord = blocks.order(&ld.m, 2);
+    let near = func.plan_near(&ld.m, &cx, 2, cls.as_slice(), scratch);
+    let a = regalloc.assign_parts(&ld.m, 2, ord.as_slice(), cls.as_slice(), clob.as_slice(), reads.as_slice(), near.as_slice(), pools, func.spare_g(scratch));
+    debug.assert(a.reg[2] == a.reg[4] && a.pass_v.as_slice().eq(&[2u32]) && a.pass_at.as_slice().eq(&[1u32]), "%4 takes the register of %2");
+    let c = compile_rel(&ld.m, true, 2);
+    let code = c.code.code.as_slice();
+    let mut copied = false;
+    let owned = regs.OWN_G_SCRATCH;
+    for r in 0..owned.len() {
+        for d in 0..16u8 {
+            let mut p = asm.Asm.new();
+            p.mov_rr(asm.Size.Q, asm.Gpr.of_low(d), owned[r]);
+            debug.assert(p.lea(asm.Size.Q, owned[r], asm.Mem.base(asm.Gpr.of_low(d), 1)).is_ok(), "lea");
+            if d != owned[r].num() && has_pat(code, p.bytes()) { copied = true; }
+        }
+    }
+    debug.assert(copied, "the folded address reads a copy made before the register is written");
+}
+
+fn frame_moves(code: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..code.len() {
+        if i + 2 >= code.len() { break; }
+        if (code[i] == 0x48 || code[i] == 0x4c) && (code[i + 1] == 0x89 || code[i + 1] == 0x8b) && code[i + 2] & 0xc7 == 0x45 { n = n + 1; }
+    }
+    return n;
+}
+
+test fn a_loop_short_of_temporaries_uses_saved_registers_and_not_the_frame() {
+    let lines = [
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 rel.crowd(t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  br b1(%0, %1)",
+        "b1(%3: t0, %4: t0):",
+        "  %5 = mul.wrap t0 %3 3",
+        "  %6 = mul.wrap t0 %3 5",
+        "  %7 = mul.wrap t0 %3 7",
+        "  %8 = mul.wrap t0 %3 11",
+        "  %9 = mul.wrap t0 %3 13",
+        "  %10 = mul.wrap t0 %3 17",
+        "  %11 = mul.wrap t0 %3 19",
+        "  %12 = mul.wrap t0 %3 23",
+        "  %13 = xor t0 %5 %6",
+        "  %14 = xor t0 %13 %7",
+        "  %15 = xor t0 %14 %8",
+        "  %16 = xor t0 %15 %9",
+        "  %17 = xor t0 %16 %10",
+        "  %18 = xor t0 %17 %11",
+        "  %19 = xor t0 %18 %12",
+        "  %20 = add.wrap t0 %4 %19",
+        "  %21 = lt t1 %20 %2",
+        "  cbr %21 b1(%19, %20) b2()",
+        "b2():",
+        "  ret %20",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let c = compile_rel(&ld.m, true, 0);
+    let code = c.code.code.as_slice();
+    let mut saves: usize = 0;
+    let saved = regs.CALLEE_SAVED;
+    for r in 0..saved.len() {
+        for k in 1..6i32 {
+            let mut p = asm.Asm.new();
+            debug.assert(p.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, -8 * k), saved[r]).is_ok(), "save");
+            if has_pat(code, p.bytes()) { saves = saves + 1; }
+        }
+    }
+    debug.assert(saves > 0, "the loop borrows saved registers");
+    debug.assert(frame_moves(code) == 2 * saves, "the frame is touched only to save them and to load them back");
 }

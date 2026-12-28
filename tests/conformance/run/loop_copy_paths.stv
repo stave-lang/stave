@@ -1,0 +1,100 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT loop_copy_paths.stdout
+//~ STDERR-CONTAINS "panic: Bounds at loop_copy_paths.stv:77:18 in main.pair"
+import std.env;
+import std.io;
+
+fn find(a: &[u32], n: usize, what: u32) -> usize {
+    for i in 0..n {
+        if a[i] == what { return i; }
+    }
+    return n;
+}
+
+fn part(a: &[u32], from_at: usize, n: usize, what: u32) -> u32 {
+    let mut s: u32 = 0;
+    for i in 0..n {
+        let x = a[from_at + i];
+        if x == what { break; }
+        s = s *% 31 +% x;
+    }
+    return s;
+}
+
+fn table(a: &[u32], w: usize, h: usize, what: u32) -> u32 {
+    let mut s: u32 = 0;
+    for y in 0..h {
+        for x in 0..w {
+            let v = a[y * w + x];
+            if v == what { return s; }
+            s = s *% 31 +% v;
+        }
+    }
+    return s;
+}
+
+fn image(a: &[u32], w: usize, h: u32) -> u32 {
+    let mut s: u32 = 0;
+    for y in 0..h {
+        for x in 0..w { s = s *% 31 +% a[(y as usize) * w + x]; }
+    }
+    return s;
+}
+
+fn fill(out: &mut [u32], from_at: usize, n: usize, by: u32) -> u32 {
+    for i in 0..n { out[from_at + i] = (i as% u32) *% by; }
+    let mut s: u32 = 0;
+    for i in 0..out.len() { s = s *% 31 +% out[i]; }
+    return s;
+}
+
+fn stencil(out: &mut [u32], a: &[u32], n: usize) -> u32 {
+    let mut s: u32 = 0;
+    for i in 1..n {
+        out[i] = a[i - 1] +% a[i] *% 2 +% a[i + 1];
+        s = s *% 31 +% out[i];
+    }
+    return s;
+}
+
+fn last(a: &[u32], n: usize) -> usize {
+    let mut at: usize = 0;
+    let mut best: u32 = 0;
+    for i in 0..n {
+        if a[i] > best {
+            best = a[i];
+            at = i;
+        }
+    }
+    return at;
+}
+
+fn pair(a: &[u32], b: &[u32], n: usize) -> u32 {
+    let mut s: u32 = 0;
+    for i in 0..n {
+        s = s +% a[i];
+        s = s ^ b[i];
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let far: usize = 0 -% env.count();
+    let mut a: [u32; 24] = [0u32; 24];
+    for i in 0..a.len() { a[i] = (i as% u32) *% 2654435761 +% 5; }
+    a[9] = 77;
+    let xs: &[u32] = &a;
+    let r = [find(xs, 24, 77), find(xs, 25, 77), find(xs, far, 77), find(xs, 24, 78), last(xs, 24)];
+    for x in &r { io.print(f"{x}\n"); }
+    let q = [part(xs, 4, 20, 0), part(xs, 4, 21, 77), part(xs, far, 0, 0), part(xs, 24, 0, 0), part(xs, 2, far, 77)];
+    for x in &q { io.print(f"{x}\n"); }
+    let t = [table(xs, 6, 4, 0), table(xs, 5, 5, 77), table(xs, far, 2, 77), table(xs, 2, far, 77), table(xs, 0, 9, 0), table(xs, far, 0, 0), image(xs, 6, 4), image(xs, 0, 9)];
+    for x in &t { io.print(f"{x}\n"); }
+    let mut out: [u32; 24] = [1u32; 24];
+    let u = [fill(&mut out, 0, 24, 3), fill(&mut out, 20, 4, 9), fill(&mut out, 24, 0, 9), fill(&mut out, far, 0, 9), stencil(&mut out, xs, 23)];
+    for x in &u { io.print(f"{x}\n"); }
+    let k = pair(xs, &a[0..7], 24);
+    io.print(f"{k}\n");
+    return 0;
+}

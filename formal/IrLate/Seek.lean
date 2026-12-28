@@ -216,7 +216,22 @@ def settled (T : Elide.Tab) (K : Kinds) (x : Array Ir.Block) (F : Flows) (ways :
         let olds := F.getD b []
         G.insert b ((G.getD b []).filterMap fun p => if vs.contains p.1 then olds.find? fun q => q.1 == p.1 && q != p else some p)) G)
 
-def flowsOf (T : Elide.Tab) (H : Hulls) (x : Array Ir.Block) : Flows :=
+def constants (x : Array Ir.Block) : List Int :=
+  let ints := fun (s : Std.TreeMap Int Unit) (os : List Ir.Opnd) => os.foldl (fun s o => match o with | .int z _ => s.insert z () | _ => s) s
+  (x.foldl (fun s b => (Elide.Seek.targets b.term).foldl (fun s t => ints s t.args)
+    (b.insts.foldl (fun s i => match i.op with
+      | .arith _ | .total _ | .cast _ | .checkBounds | .sliceMake | .call _ => ints s i.args
+      | _ => s) s)) (∅ : Std.TreeMap Int Unit)).keys
+
+def passedOn (H : Hulls) (known : Ir.Opnd → Option Box) (d : Option Ir.Block) (b : Nat) (olds : Rows) (from_ : List (Target × Hulls)) : Rows :=
+  match from_, d with
+  | w :: l, some d => if b == 0 then [] else w.2.foldl (fun R v k => if H[v]? == some k || d.params.any (·.1 == v) then R else
+      match l.foldl (fun (a : Option Box) w => a.bind fun p => (w.2[v]?).map (join p)) (some k), known (.val v) with
+      | some b, some k => if (k.1 < b.1 || b.2 < k.2) && !(olds.any fun q => q.1 == v && q.2.within b) then (v, b) :: R else R
+      | _, _ => R) []
+  | _, _ => []
+
+def flowsPlain (T : Elide.Tab) (H : Hulls) (x : Array Ir.Block) : Flows :=
   let F := flowsSafe T H x
   let K := kinds x
   let ways := fun (b : Nat) (R : Rows) => match x[b]? with
@@ -226,15 +241,80 @@ def flowsOf (T : Elide.Tab) (H : Hulls) (x : Array Ir.Block) : Flows :=
   let first := (orderOf x).foldl (fun (st : Flows × Std.TreeMap Nat (List (Target × Hulls))) b =>
     let olds := F.getD b []
     let from_ := st.2.getD b []
-    let news : Rows := match from_, x[b]? with
-      | w :: l, some d => if b == 0 then [] else w.2.foldl (fun R v k => if H[v]? == some k || d.params.any (·.1 == v) then R else
-          match l.foldl (fun (a : Option Box) w => a.bind fun p => (w.2[v]?).map (join p)) (some k), known (.val v) with
-          | some b, some k => if (k.1 < b.1 || b.2 < k.2) && !(olds.any fun q => q.1 == v && q.2.within b) then (v, b) :: R else R
-          | _, _ => R) []
-      | _, _ => []
+    let news := passedOn H known (x[b]?) b olds from_
     let R := news ++ olds.filter fun q => !(news.any (·.1 == q.1))
     (if R.isEmpty then st.1 else st.1.insert b R, (ways b R).foldl (fun E w => E.insert w.1.blk (E.getD w.1.blk [] ++ [w])) st.2)) (∅, ∅)
-  settled T K x F ways 8 first.1
+  settled T K x F ways 40 first.1
+
+def arrive (T : Types) (K : Kinds) (d : Ir.Block) (from_ : List (Target × Hulls)) (whole : Vid → Option Box) : Rows :=
+  d.params.zipIdx.filterMap fun p =>
+    let at_ := fun (w : Target × Hulls) => (w.1.args[p.2]?).bind (side T w.2 K)
+    let box := match from_ with
+      | [] => none
+      | w :: l => l.foldl (fun a w => match a, at_ w with | some p, some q => some (join p q) | _, _ => none) (at_ w)
+    match box, whole p.1.1 with
+    | some b, some k => if k.1 < b.1 || b.2 < k.2 then some (p.1.1, (max b.1 k.1, min b.2 k.2)) else none
+    | _, _ => none
+
+def widened (n : Nat) (marks : List Int) (whole : Vid → Option Box) (R A : Rows) : Rows :=
+  R.filterMap fun p => match A.lookup p.1, whole p.1 with
+    | some a, some k =>
+      let lo := if p.2.1 ≤ a.1 then p.2.1 else marks.foldl (fun l m => if m ≤ a.1 && l < m && (n < 4 || m ≤ 1) then m else l) k.1
+      let hi := if a.2 ≤ p.2.2 then p.2.2 else marks.foldl (fun h m => if a.2 ≤ m && m < h && (n < 8 || (2 ^ (n - 7) : Int) ≤ m) then m else h) k.2
+      if k.1 < lo || hi < k.2 then some (p.1, (lo, hi)) else none
+    | _, _ => none
+
+abbrev Heads := Std.TreeMap Nat Rows
+
+def inOrder (x : Array Ir.Block) : List Bid :=
+  let next := fun (b : Bid) => ((x[b]?).map fun k => (exits k.term).map (·.blk)).getD []
+  let steps := x.foldl (fun n k => n + (exits k.term).length + 1) 1
+  ((List.range steps).foldl (fun (st : List (Bid × List Bid) × Std.TreeMap Bid Unit × List Bid) _ => match st.1 with
+    | [] => st
+    | (b, []) :: l => (l, st.2.1, b :: st.2.2)
+    | (b, t :: ts) :: l => if st.2.1.contains t then ((b, ts) :: l, st.2) else ((t, next t) :: (b, ts) :: l, st.2.1.insert t (), st.2.2))
+    ([(0, next 0)], (∅ : Std.TreeMap Bid Unit).insert 0 (), [])).2.2
+
+def flowsOnce (T : Elide.Tab) (H : Hulls) (x : Array Ir.Block) (F : Flows) (total : Nat → Nat) (order : List Bid) (B : Heads) :
+    Flows × Std.TreeMap Nat (List (Target × Hulls)) × Heads :=
+  let K := kinds x
+  let known := side T.B.types H K
+  order.foldl (fun st b => match x[b]? with
+    | none => st
+    | some d =>
+      let olds := F.getD b []
+      let from_ := st.2.1.getD b []
+      let mine := if b == 0 then [] else (B[b]?).getD (arrive T.B.types K d from_ fun v => (olds.lookup v).or (known (.val v)))
+      let news := mine ++ passedOn H known (some d) b olds from_
+      let R := news ++ olds.filter fun q => !(news.any (·.1 == q.1))
+      let out := (d.insts.toList.foldl (Scene.after T H K) (opening H R)).ways d.term
+      (if R.isEmpty then st.1 else st.1.insert b R, out.foldl (fun E w => E.insert w.1.blk (E.getD w.1.blk [] ++ [w])) st.2.1,
+        if from_.length < total b && (B.contains b || !mine.isEmpty) then st.2.2.insert b mine else st.2.2)) (∅, ∅, ∅)
+
+def flowsOf (T : Elide.Tab) (H : Hulls) (x : Array Ir.Block) : Flows :=
+  let F := flowsPlain T H x
+  let K := kinds x
+  let known := side T.B.types H K
+  let into := comings x
+  let total := fun b => (into.getD b []).length
+  let order := inOrder x
+  let marks := (constants x).flatMap fun c => [c - 1, c, c + 1]
+  let start := flowsOnce T H x F total order ∅
+  if start.2.2.isEmpty then F else
+  let grow := fun (n : Nat) (p : Flows × Std.TreeMap Nat (List (Target × Hulls)) × Heads) =>
+    p.2.2.foldl (fun (B : Heads) b R => match x[b]? with
+      | none => B
+      | some d =>
+        let whole := fun v => ((F.getD b []).lookup v).or (known (.val v))
+        B.insert b (widened n (if n < 20 then marks else []) whole R (arrive T.B.types K d (p.2.1.getD b []) whole))) ∅
+  let last := (List.range 40).foldl (fun (st : (Flows × Std.TreeMap Nat (List (Target × Hulls)) × Heads) × Bool) n =>
+    if st.2 then st else
+    let B := grow n st.1
+    if B.toList == st.1.2.2.toList then (st.1, true) else (flowsOnce T H x F total order B, false)) (start, false)
+  let ways := fun (b : Nat) (R : Rows) => match x[b]? with
+    | some k => (k.insts.toList.foldl (Scene.after T H K) (opening H R)).ways k.term
+    | none => []
+  settled T K x F ways 16 last.1.1
 
 def heed (x : Array Ir.Block) (start : List Vid) : Std.TreeMap Vid Unit :=
   if start.isEmpty then ∅ else
@@ -247,13 +327,17 @@ def heed (x : Array Ir.Block) (start : List Vid) : Std.TreeMap Vid Unit :=
       | some r, .sliceLen | some r, .arith .add | some r, .arith .sub | some r, .total .addWrap | some r, .total .subWrap | some r, .total .and => D.insert r (vals i.args)
       | some r, .sliceMake => D.insert r (vals (i.args.drop 1))
       | _, _ => D) D) (∅ : Std.TreeMap Vid (List Vid))
+  let defs := x.foldl (fun D b => b.insts.foldl (fun D i => match i.op, i.args with
+    | .total .lt, [.val v, .val w] | .total .le, [.val v, .val w] | .total .gt, [.val v, .val w] | .total .ge, [.val v, .val w] =>
+      (D.insert v (w :: D.getD v [])).insert w (v :: (D.insert v (w :: D.getD v [])).getD w [])
+    | _, _ => D) D) defs
   let go := fun (st : Std.TreeMap Vid Unit × List Vid) => st.2.foldl (fun (st : Std.TreeMap Vid Unit × List Vid) v =>
     if st.1.contains v then st else (st.1.insert v (), D_ defs v ++ st.2)) (st.1, [])
   ((List.range 40).foldl (fun st _ => if st.2.isEmpty then st else go st) (∅, start)).1
 where
   D_ (D : Std.TreeMap Vid (List Vid)) (v : Vid) : List Vid := D.getD v []
 
-def mindOf (x : Array Ir.Block) (l : List Ir.Inst) : Mind := ⟨64, heed x (l.flatMap fun i => i.args.flatMap Opnd.uses)⟩
+def mindOf (x : Array Ir.Block) (l : List Ir.Inst) : Mind := ⟨128, heed x (l.flatMap fun i => i.args.flatMap Opnd.uses)⟩
 
 def unsure (T : Elide.Tab) (H : Hulls) (F : Flows) (x : Array Ir.Block) (l : List Ir.Inst) : List Ir.Inst :=
   if l.isEmpty then [] else
@@ -263,7 +347,7 @@ def unsure (T : Elide.Tab) (H : Hulls) (F : Flows) (x : Array Ir.Block) (l : Lis
       (st.1.after T H K i, if isCheck i && l.contains i && !safe (side T.B.types st.1.now K) i then i :: st.2 else st.2)) (opening H (F.getD b.2 []), [])).2
 
 structure Run where
-  steps : List (Vid × List Tie × List Cond)
+  steps : List (Option Vid × List Tie × List Cond)
   last : Sides
 
 def prunes (n : Nat) (one_ : Binds → Binds) (G : Binds) : Binds :=
@@ -274,33 +358,65 @@ def prunes (n : Nat) (one_ : Binds → Binds) (G : Binds) : Binds :=
     let N := one_ G
     if size N == size G then N else prunes n one_ N
 
-def bindsOf (T : Elide.Tab) (H : Hulls) (F : Flows) (x : Array Ir.Block) (m : Mind) : Binds :=
+def linked (E : List Tie) (w : Vid) (up : Bool) : List (Vid × Int) :=
+  let spot := fun (p : Bool × Vid) => 2 * p.2 + (if p.1 then 1 else 0)
+  let go := fun (M : Std.TreeMap Nat Int) => E.foldl (fun M t =>
+    let (p, q) := if up then (spot t.lo, spot t.hi) else (spot t.hi, spot t.lo)
+    match M[p]?, M[q]? with
+    | some d, some e => if e < d + t.k then M.insert q (d + t.k) else M
+    | some d, none => M.insert q (d + t.k)
+    | none, _ => M) M
+  ((go (go (go (go ((∅ : Std.TreeMap Nat Int).insert (2 * w) 0))))).toList.filter fun p => p.1 % 2 == 0 && p.1 != 2 * w && 0 ≤ p.2).map fun p => (p.1 / 2, min p.2 1)
+
+def bindsOf (T : Elide.Tab) (H : Hulls) (F : Flows) (x : Array Ir.Block) (m : Mind) (more : Bool) : Binds :=
   if m.keys.isEmpty then ∅ else
   let K := kinds x
   let runs : Array Run := (x.toList.zipIdx.map fun b =>
-    let st := b.1.insts.toList.foldl (fun (st : Scene × List (Vid × List Tie × List Cond)) i => (st.1.after T H K i, match i.res with
-      | some r => if m.keys.contains r then (r, (ties T (side T.B.types st.1.now K) i r).filter m.has, []) :: st.2 else match condsOf T m i r with
+    let st := b.1.insts.toList.foldl (fun (st : Scene × List (Option Vid × List Tie × List Cond)) i => (st.1.after T H K i, match i.res with
+      | some r => if m.keys.contains r then (some r, (ties T (side T.B.types st.1.now K) i r).filter m.has, []) :: st.2 else match condsOf T m i r with
         | [] => st.2
-        | l => (r, [], l) :: st.2
-      | none => st.2)) (opening H (F.getD b.2 []), [])
+        | l => (some r, [], l) :: st.2
+      | none => match i.op, i.args with
+        | .checkBounds, [.val x, .val y] => if m.keys.contains x && m.keys.contains y then (none, [⟨(false, x), (false, y), 1⟩], []) :: st.2 else st.2
+        | _, _ => st.2)) (opening H (F.getD b.2 []), [])
     ⟨st.2.reverse, side T.B.types st.1.now K⟩).toArray
   let fin := fun (b : Nat) (start : List Tie) => (((runs[b]?).map (·.steps)).getD []).foldl
-    (fun (k : Knot) p => ⟨(p.2.1 ++ k.ties.filter (Tie.free p.1)).take m.room, (p.2.2 ++ k.conds.filter (Cond.free p.1)).take m.room⟩) { ties := start }
+    (fun (k : Knot) p => ⟨(p.2.1 ++ k.ties.filter fun t => p.1.all fun r => t.free r).take m.room,
+      (p.2.2 ++ k.conds.filter fun c => p.1.all fun r => c.free r).take m.room⟩) { ties := start }
   let out := fun (b : Nat) (start : List Tie) => (((x[b]?).map fun k => (fin b start).ways k.term).getD []).toArray
   let from_ : Std.TreeMap Nat (List (Nat × Nat × Target)) := x.toList.zipIdx.foldl (fun M b => ((({} : Knot).ways b.1.term).zipIdx).foldl (fun M u => M.insert u.1.1.blk (M.getD u.1.1.blk [] ++ [(b.2, u.2, u.1.1)])) M) ∅
-  let guess := fun (E : List Tie) (u : Target) (d : Ir.Block) =>
+  let guess := fun (S : Sides) (E : List Tie) (u : Target) (d : Ir.Block) =>
     let ps := d.params.zip u.args
     let news := ps.flatMap fun p => match p.2 with
       | .val w => if !(m.keys.contains p.1.1 && m.keys.contains w) then [] else
         let r := p.1.1
         ([⟨(false, r), (false, w), 0⟩, ⟨(false, w), (false, r), 0⟩] : List Tie) ++
           E.flatMap fun t => (if t.lo == (false, w) then [{ t with lo := (false, r) }] else []) ++ (if t.hi == (false, w) then [{ t with hi := (false, r) }] else [])
+      | .int z _ => if !m.keys.contains p.1.1 then [] else
+        (m.keys.keys.filterMap fun w => match S (.val w) with
+          | some b => if (z < b.1 || more && z == b.1) && !d.params.any (·.1 == w) then some ⟨(false, p.1.1), (false, w), if z < b.1 then 1 else 0⟩ else none
+          | none => none).take (if more then 24 else 8)
       | _ => []
     let ours := fun (v : Vid) => d.params.any (·.1 == v)
-    ((news.filter fun t => !(ours t.lo.2 && ours t.hi.2)) ++ E.filter fun t => !ours t.lo.2 && !ours t.hi.2).take m.room
+    let far := if !more then [] else (ps.filter fun p => m.keys.contains p.1.1).flatMap fun p => match p.2 with
+      | .val w =>
+        let up := linked E w true
+        ((up.filter (!ours ·.1)).map fun q => (⟨(false, p.1.1), (false, q.1), q.2⟩ : Tie)) ++
+          (up.flatMap fun q => (ps.filter fun o => o.2 == .val q.1 && m.keys.contains o.1.1).map fun o => ⟨(false, p.1.1), (false, o.1.1), q.2⟩) ++
+          ((linked E w false).filter (!ours ·.1)).map fun q => ⟨(false, q.1), (false, p.1.1), q.2⟩
+      | .int z _ => (ps.filter fun o => o.1.1 != p.1.1 && m.keys.contains o.1.1).filterMap fun o => match S o.2 with
+        | some b => if z ≤ b.1 then some ⟨(false, p.1.1), (false, o.1.1), if z < b.1 then 1 else 0⟩ else none
+        | none => none
+      | _ => []
+    ((news.filter fun t => !(ours t.lo.2 && ours t.hi.2)) ++ far ++ E.filter fun t => !ours t.lo.2 && !ours t.hi.2).take m.room
   let start := ((orderOf x).filterMap fun b => (x[b]?).map (·, b)).foldl (fun (st : Binds × Std.TreeMap Nat (Array (Target × List Tie))) b =>
     let G := if b.2 == 0 then [] else match (from_.getD b.2 []).find? fun p => st.2.contains p.1 with
-      | some (p, j, u) => guess ((((st.2.getD p #[])[j]?).map (·.2)).getD []) u b.1
+      | some (p, j, u) =>
+        let G := guess (((runs[p]?).map (·.last)).getD fun _ => none) ((((st.2.getD p #[])[j]?).map (·.2)).getD []) u b.1
+        let less := if (from_.getD b.2 []).length < 2 then [] else G.filterMap fun t =>
+          if 0 < t.k && (b.1.params.any fun p => p.1 == t.lo.2 || p.1 == t.hi.2) then some { t with k := 0 } else none
+        let ours := fun (t : Tie) => b.1.params.any fun p => p.1 == t.lo.2 || p.1 == t.hi.2
+        (G.filter ours ++ less ++ G.filter (!ours ·)).eraseDups.take m.room
       | none => []
     (if G.isEmpty then st.1 else st.1.insert b.2 G, st.2.insert b.2 (out b.2 G))) ((∅ : Binds), ∅)
   let one_ := fun (G : Binds) =>
@@ -327,13 +443,6 @@ def easeAt (T : Elide.Tab) (S : Sides) (l : Laid) (more : List Fact) (i : Ir.Ins
     (((spanOf o w.bits T.B.types l.cx i.args fl).map (Span.trim · sx sy)).filter fun s => (s.fill sx sy).enough ⟨g, w.bits⟩ o).findSome? fun s =>
       (s.rows.mapM (bounded T.B.types l.cx i.args from_)).map fun why => ⟨b, k, s, why⟩
   | _, _ => none
-
-def constants (x : Array Ir.Block) : List Int :=
-  let ints := fun (s : Std.TreeMap Int Unit) (os : List Ir.Opnd) => os.foldl (fun s o => match o with | .int z _ => s.insert z () | _ => s) s
-  (x.foldl (fun s b => (Elide.Seek.targets b.term).foldl (fun s t => ints s t.args)
-    (b.insts.foldl (fun s i => match i.op with
-      | .arith _ | .total _ | .cast _ | .checkBounds | .sliceMake | .call _ => ints s i.args
-      | _ => s) s)) (∅ : Std.TreeMap Int Unit)).keys
 
 def lay (A : Ir.Module) (x : Array Ir.Block) (vows : List Vow := []) (places : List Elide.Place := []) (fields : List (Vid × Nat) := []) : Except Why Laid :=
   let D := Dom.find x
@@ -435,15 +544,21 @@ def bareTab (A : Ir.Module) : Elide.Tab := tabOf A { vt := #[], cs := [], hints 
 
 abbrev Missed := (Bid × Nat) × Ir.Inst × Bool
 
-def prop (T : Elide.Tab) (H : Hulls) (F : Flows) (x : Array Ir.Block) : Nat → List Missed → List Missed
+def prop (T : Elide.Tab) (H : Hulls) (F : Flows) (x : Array Ir.Block) (more : Bool) : Nat → List Missed → List Missed
   | 0, _ => []
   | n + 1, l =>
     let mind := mindOf x (unsure T H F x (l.map (·.2.1)))
-    let G := bindsOf T H F x mind
+    let G := bindsOf T H F x mind more
     let K := kinds x
     let lost := (l.filter fun g => !(g.2.2 || (let v := viewAt T H K mind F G x g.1.1 g.1.2; parted (side T.B.types v.1.now K) v.2.ties g.2.1))).map (·.2.1)
     let r := if lost.isEmpty then l else l.filter fun g => !lost.contains g.2.1
-    if r.length == l.length then l else prop T H F x n r
+    if r.length == l.length then l else prop T H F x more n r
+
+def settles (T : Elide.Tab) (H : Hulls) (F : Flows) (x : Array Ir.Block) (l : List Ir.Inst) (G : Binds × Mind) : Bool :=
+  let K := kinds x
+  x.toList.zipIdx.all fun b => !(b.1.insts.any fun i => isCheck i && l.contains i) ||
+    (b.1.insts.toList.foldl (fun (st : View × Bool) i => let S := side T.B.types st.1.1.now K
+      (both T H K G.2 st.1 i, st.2 && (!(isCheck i && l.contains i) || safe S i || parted S st.1.2.ties i))) ((opening H (F.getD b.2 []), { ties := G.1.getD b.2 [] }), true)).2
 
 def backs (A M : Ir.Module) (x y : Array Ir.Block) (H : Hulls) (F : Flows) : List (Bid × Nat × Ir.Inst) :=
   match wishes A M x y ∅ with
@@ -452,7 +567,14 @@ def backs (A M : Ir.Module) (x y : Array Ir.Block) (H : Hulls) (F : Flows) : Lis
     let T := bareTab A
     let gaps : List Missed := w.gaps.filterMap fun g => ((x[g.1]?).bind (·.insts[g.2]?)).bind fun i =>
       if isCheck i then some (g, i, safe (sceneSides T H F x g.1 g.2) i) else none
-    let held := prop T H F x 6 gaps
+    let kept := x.toList.zipIdx.flatMap fun b =>
+      let away := (w.gaps.filter (·.1 == b.2)).map (·.2)
+      b.1.insts.toList.zipIdx.filterMap fun i => if isCheck i.1 && !away.contains i.2 then some i.1 else none
+    let gaps := gaps.filter fun g => !kept.contains g.2.1
+    let few := prop T H F x false 6 gaps
+    let held := if few.length == gaps.length then few else
+      let many := prop T H F x true 6 gaps
+      if few.length < many.length then many else few
     held.map fun g => ((w.ren[g.1.1]?).getD g.1.1, g.1.2 - (w.gaps.filter fun h => h.1 == g.1.1 && h.2 < g.1.2).length, g.2.1)
 
 def effort : Nat := 6000000
@@ -466,8 +588,10 @@ def find (A M : Ir.Module) (f : FnId) (R : List SumRow) (x y : Array Ir.Block) (
     if w.work x > effort then .error (.search 0 "too many reasons to look for in a function of this size") else
     let H := if ρ.none then ∅ else hullsOf (bareTab A) x
     let F := if ρ.none then ∅ else flowsOf (bareTab A) H x
-    let mind : Mind := mindOf x (unsure (bareTab A) H F x (ρ.back.map (·.2.2)))
-    let G : Binds × Mind := (bindsOf (bareTab A) H F x mind, mind)
+    let puts := ρ.back.map (·.2.2)
+    let mind : Mind := mindOf x (unsure (bareTab A) H F x puts)
+    let few : Binds × Mind := (bindsOf (bareTab A) H F x mind false, mind)
+    let G : Binds × Mind := if settles (bareTab A) H F x puts few then few else (bindsOf (bareTab A) H F x mind true, mind)
     let S := sceneSides (bareTab A) H F x
     let from_ (vows : List Vow) : Except Why Proof := match lay A x vows with
       | .error w => .error w

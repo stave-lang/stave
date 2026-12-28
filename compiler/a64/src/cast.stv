@@ -1,5 +1,6 @@
 // Scalar casts, constant cast folding, integer range/clamp helpers, and half-float conversions.
 import abi;
+import analysis;
 import asm;
 import cg;
 import inst;
@@ -934,6 +935,27 @@ fn is_word(s: abi.Sc) -> bool {
     };
 }
 
+pub fn keeps_bits(kind: u8, src: abi.Sc, to: abi.Sc) -> bool {
+    if kind != vtypes.C_EXACT && kind != vtypes.C_WRAP { return false; }
+    if src.float_fmt().is_some() || to.float_fmt().is_some() { return false; }
+    if is_word(to) && (kind == vtypes.C_WRAP || is_word(src)) { return true; }
+    let (smin, smax) = src.range();
+    let (tmin, tmax) = to.range();
+    return !arith.i128_lt(smin, tmin) && !arith.i128_lt(tmax, smax);
+}
+
+pub fn is_copy(g: &cg.Cg, i: u32) -> bool {
+    let kind = vtypes.cast_kind(g.op(i));
+    let a = g.args(i);
+    if kind == 255 || a.n != 1 { return false; }
+    let x = g.opnd(a.lo);
+    if x.kind != model.O_VALUE { return false; }
+    return match (g.vkind(x.id), g.cx.ty(g.ins_ty(i))) {
+        (analysis.Vk.Gpr(s), abi.Ty.Sc(to)) => (keeps_bits(kind, s, to) && !g.low(x)) || g.is_low(g.ins_res(i)),
+        _ => false,
+    };
+}
+
 pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let kind = vtypes.cast_kind(g.op(i));
     if kind == 255 { return Result.Err(cg.bad("not a cast op")); }
@@ -1006,7 +1028,31 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         return Result.Err(cg.bad("cast operand"));
     }
     let src = if src_sc.is_fp() then Payload.F(g.use_f(x, src_sc)?, src_sc.fp()) else Payload.G(g.use_g(x)?);
-    if kind == vtypes.C_WRAP && is_word(src_sc) && is_word(to) && g.take_over_g(i, 0, v) { return Result.Ok(()); }
+    match src {
+        Payload.G(ra) => {
+            if is_copy(g, i) {
+                if g.take_over_g(i, 0, v) || g.share_g(i, 0, v) { return Result.Ok(()); }
+                let rd = g.def_g(v)?;
+                return if rd.num() == ra.num() then Result.Ok(()) else cg.ck(g.a.mov(cg.X, rd, ra));
+            }
+        }
+        _ => {}
+    }
+    if g.low(x) && !has_opt {
+        match src {
+            Payload.G(ra) => {
+                if to.is_fp() {
+                    let fd = g.def_f(v)?;
+                    return cg.ck(g.a.scvtf(to.fp(), fd, cg.W, ra));
+                }
+                if is_word(to) {
+                    let rd = g.def_g(v)?;
+                    return cg.ck(g.a.sxt(cg.X, rd, ra, inst.Ext.W));
+                }
+            }
+            _ => {}
+        }
+    }
     if !has_opt {
         let dst = if to.is_fp() then Payload.F(g.def_f(v)?, to.fp()) else Payload.G(g.def_g(v)?);
         let _ = cast_core(g, kind, src_sc, to, src, dst)?;

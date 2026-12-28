@@ -19,7 +19,7 @@ import std.debug;
 import std.mem;
 import std.vec;
 
-fn load_ir(lines: &[&str]) -> model.Module {
+pub fn load_ir(lines: &[&str]) -> model.Module {
     let mut src = vec.Vec::<u8>.new();
     for i in 0..lines.len() {
         bytes.push_str(&mut src, lines[i]);
@@ -31,7 +31,7 @@ fn load_ir(lines: &[&str]) -> model.Module {
     return m;
 }
 
-fn compile_fn(m: &model.Module, release: bool, f: u32) -> (vec.Vec<u32>, analysis.Analysis) {
+pub fn compile_fn(m: &model.Module, release: bool, f: u32) -> (vec.Vec<u32>, analysis.Analysis) {
     let cx = cg.Ctx.new(m, release, features.baseline(m.target));
     let mut an = analysis.Analysis.new();
     let mut walk = layout.MaskWalk.new();
@@ -70,11 +70,11 @@ fn is_cmp_x_self(w: u32) -> bool {
     return (w & 0xffe0_fc1fu32) == 0xeb00_001fu32 && rn == rm;
 }
 
-fn is_mov_w_any(w: u32) -> bool {
+pub fn is_mov_w_any(w: u32) -> bool {
     return (w & 0xffe0_ffe0u32) == 0x2a00_03e0u32;
 }
 
-fn is_mov_x_any(w: u32) -> bool {
+pub fn is_mov_x_any(w: u32) -> bool {
     return (w & 0xffe0_ffe0u32) == 0xaa00_03e0u32;
 }
 
@@ -84,7 +84,7 @@ fn is_vmov_16b(w: u32) -> bool {
     return (w & 0xffe0_fc00u32) == 0x4ea0_1c00u32 && rn == rm;
 }
 
-fn count_masked(ws: &[u32], mask: u32, want: u32) -> usize {
+pub fn count_masked(ws: &[u32], mask: u32, want: u32) -> usize {
     let mut n: usize = 0;
     for i in 0..ws.len() {
         if (ws[i] & mask) == want { n = n + 1; }
@@ -92,7 +92,7 @@ fn count_masked(ws: &[u32], mask: u32, want: u32) -> usize {
     return n;
 }
 
-fn count_pred(ws: &[u32], f: fn(u32) -> bool) -> usize {
+pub fn count_pred(ws: &[u32], f: fn(u32) -> bool) -> usize {
     let mut n: usize = 0;
     for i in 0..ws.len() {
         if f(ws[i]) { n = n + 1; }
@@ -198,7 +198,7 @@ test fn no_mov_w_self_in_count_rotate_reorder() {
     debug.assert(count_masked(w3.as_slice(), 0xffe0_fc00u32, 0x1ac0_2c00u32) == 2, "u32 dyn rotate emits two rorv");
 
     let (w4, _) = compile_fn(&m, true, 4);
-    debug.assert(count_masked(w4.as_slice(), 0xffff_fc00u32, 0x9340_7c00u32) == 2, "i32 rotate keeps sxtw");
+    debug.assert(count_masked(w4.as_slice(), 0xffff_fc00u32, 0x9340_7c00u32) == 1, "i32 rotate keeps the sxtw of the result it returns");
 
     let (w5, _) = compile_fn(&m, true, 5);
     debug.assert(count_masked(w5.as_slice(), 0xffff_fc00u32, 0x5300_3c00u32) == 3, "u16 rotate keeps uxth");
@@ -212,7 +212,7 @@ test fn no_mov_w_self_in_count_rotate_reorder() {
     debug.assert(count_masked(w6.as_slice(), 0xffff_fc00u32, 0x5ac0_0000u32) == 1, "u32 reverse_bits emits rbit w");
 
     let (w7, _) = compile_fn(&m, true, 7);
-    debug.assert(count_masked(w7.as_slice(), 0xffff_fc00u32, 0x9340_7c00u32) == 2, "i32 bswap/reverse_bits keep sxtw");
+    debug.assert(count_masked(w7.as_slice(), 0xffff_fc00u32, 0x9340_7c00u32) == 1, "i32 bswap/reverse_bits keep the sxtw of the result they return");
 
     let (w8, _) = compile_fn(&m, true, 8);
     debug.assert(count_masked(w8.as_slice(), 0xffff_fc00u32, 0x5ac0_0400u32) == 1, "u16 bswap emits rev16 w");

@@ -41,7 +41,7 @@ fn byte_array(m: &model.Module, t: u32) -> u64 {
     return vtypes.array_len(m, t);
 }
 
-fn is_static_addr(m: &model.Module, i: usize) -> bool {
+pub fn is_static_addr(m: &model.Module, i: usize) -> bool {
     return m.ins_op.as_slice()[i] == ops.IR_T_INTR && m.intr.row(m.ins_intr.as_slice()[i] as usize).eq(mem.str_bytes("static_addr"));
 }
 

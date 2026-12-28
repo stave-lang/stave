@@ -130,6 +130,7 @@ loc %<v> <place> [0x<lo>, 0x<hi>)
 Where `<place>` is one of:
 
 - `reg x<N>` (`N` in `0..30`)
+- `reg w<N>` (`N` as for `reg x<N>`): the low 32 bits of the register
 - `reg sp`
 - `reg v<N>` (`N` in `0..31`)
 - `slot [sp+<off>] <size>`
@@ -138,6 +139,10 @@ Where `<place>` is one of:
 
 Covers function and block parameters, release register ownership, block-local cache lifetimes, and
 frame homes. Ranges are half-open body-relative PC intervals `[lo, hi)`.
+
+On AArch64 `reg x<N>` holds an integer extended to 64 bits, by its sign when the type is signed. In a
+release build a signed 32-bit value that every reader reads as 32 bits is `reg w<N>`: its upper 32 bits
+are unspecified.
 
 #### Trap stubs
 
@@ -215,6 +220,8 @@ a block has a line that covers the pc of the block, except for the values withou
 register and a slot at the same time.
 
 - A register or an 8 byte slot holds an integer extended to 64 bits, by its sign when the type is signed.
+- `reg w<N>` and a 4 byte slot hold an `i32` in their 32 bits, and the 4 bytes above it are open: no reader of the
+  value uses them.
 - `slot` for a value made by the IR operation `slot`, or by a fixed step into one: the value is the
   address `rbp <+-off>`, in no register, and `<size>` is the size of what it points to.
 

@@ -107,7 +107,12 @@ theorem addSubX64_le {sub s : Bool} {n : Nat} (ha : exprMemLe m a) (hb : exprMem
   split at h
   · split at h
     · cases h; memle
-    · split at h <;> (cases h; memle)
+    · split at h
+      · cases h; memle
+      · cases h
+        apply over_le
+        · split <;> memle
+        · memle
   · cases h
 
 theorem mulArm_le {s : Bool} {n : Nat} (ha : exprMemLe m a) (hb : exprMemLe m b)

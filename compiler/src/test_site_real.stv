@@ -1,0 +1,72 @@
+import build_cmd;
+import files;
+import fmt_cmd;
+import ir_cmd;
+import loops_cmd;
+import source;
+import test_kit;
+import text;
+import ir.canon;
+import ir.load;
+import ir.model;
+import opt.decide;
+import opt.sitesum;
+import std.debug;
+import std.idx;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+const PROGRAM: &str = "import std.endian;\nimport std.io;\nimport std.thread;\nimport std.vec;\n\nfn sum(p: &[u8], v: &mut vec.Vec<u32>) -> Result<u64, u32> {\n    let mut s: u64 = 0;\n    for i in 0usize..8 {\n        s = s +% endian.load_u16_le(p, i) as u64 +% endian.load_u32_be(p, i + 2) as u64;\n        v.push(i as% u32);\n        v.push(7);\n    }\n    if s == 5 { return Result.Err(3); }\n    return Result.Ok(s);\n}\n\nfn twice(p: &[u8]) -> Result<u64, u32> {\n    let mut v = vec.Vec::<u32>.new();\n    let a = sum(p, &mut v)?;\n    let b = sum(p, &mut v)?;\n    return Result.Ok(a +% b +% v.pop().unwrap() as u64);\n}\n\nfn main() -> i32 {\n    let p: [u8; 32] = [3u8; 32];\n    let (a, b) = thread.join::<u64, u64>(fn() -> u64 { return twice(&p[0..32]).unwrap(); }, fn() -> u64 { return 1; });\n    io.print(f\"{a} {b}\\n\");\n    return 0;\n}\n";
+
+fn checked(dir: &str, target: &str) -> vec.Vec<u8> {
+    let tgt = loops_cmd.target_of(target).unwrap();
+    let fl = files.discover(dir, test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.root = string.String.from_str(dir);
+    cli.target = string.String.from_str(target);
+    cli.release = true;
+    cli.emit = true;
+    cli.dumps = build_cmd.D_IR;
+    let mut b = build_cmd.execute_set(&cli, &fl, &set, &tgt);
+    debug.assert(b.code == fmt_cmd.EXIT_OK, text.lossy_str(b.err.as_slice()).as_str());
+    return mem.replace(&mut b.ir, Option.None).unwrap();
+}
+
+fn cleaned(src: &[u8], on: u64) -> vec.Vec<u8> {
+    let mut ld = load.load(src);
+    debug.assert(ld.ok(), "the text loads");
+    let mut lim = decide.Limits.table();
+    debug.assert(lim.set(mem.str_bytes("site"), on), "site is a limit");
+    let (mut out, mut err) = (vec.Vec::<u8>.new(), vec.Vec::<u8>.new());
+    let file = string.String.from_str("real.ir");
+    let code = ir_cmd.optimize(&file, &mut ld.m, &lim, 1, ir_cmd.SHOW_CLEAN, false, fn(_m: &mut model.Module, _r: u64, _ph: u8) {}, &mut out, &mut err);
+    debug.assert(code == 0, text.lossy_str(err.as_slice()).as_str());
+    return out;
+}
+
+test fn the_store_of_the_call_site_is_understood_in_the_real_runtime() {
+    let dir = test_kit.scratch_dir("site-real");
+    io.create_dir_all(f"{dir}/src".as_str()).unwrap();
+    io.write_file(f"{dir}/stave.toml".as_str(), mem.str_bytes("name = \"app\"\n")).unwrap();
+    io.write_file(f"{dir}/src/main.stv".as_str(), mem.str_bytes(PROGRAM)).unwrap();
+    let targets = ["x86_64-linux", "aarch64-linux"];
+    for k in 0..targets.len() {
+        let t = targets[k];
+        let src = checked(dir.as_str(), t);
+        let mut ld = load.load(src.as_slice());
+        debug.assert(ld.ok(), "the text loads");
+        canon.canon(&mut ld.m);
+        let mut site = idx.NONE;
+        for f in 0..ld.m.fns() {
+            if ld.m.fn_path.row(f).eq(mem.str_bytes("runtime.panic.set_user_site")) { site = f as% u32; }
+        }
+        debug.assert(site != idx.NONE, f"{t}: the program stores a call site");
+        debug.assert(sitesum.Sums.build(&ld.m, site).on(), f"{t}: the phase `site` does not understand the runtime");
+        let on = test_kit.count(cleaned(src.as_slice(), 1).as_slice(), "intrinsic.thread_block");
+        let off = test_kit.count(cleaned(src.as_slice(), 0).as_slice(), "intrinsic.thread_block");
+        debug.assert(on < off, f"{t}: {on} addresses of the thread's block with the phase, {off} without it");
+    }
+}
