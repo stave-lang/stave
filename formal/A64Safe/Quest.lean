@@ -110,6 +110,7 @@ def sites (st : St) : Instr → List (Nat × List (Width × E))
   | .sdiv w _ rn rm => match rdE st rn w, rdE st rm w with
     | some a, some b => [(1, [(w, b)]), (2, [(w, a), (w, b)])]
     | _, _ => []
+  | .shiftReg .ror _ _ _ _ => []
   | .shiftReg _ w _ _ rm => (lowE st rm w true).toList.map fun b => (3, [(w, b)])
   | .bitfield .ubfm w _ rn _ immr imms =>
     if imms.toNat + 1 = immr.toNat then arith .mul w (rdE st rn w) (some (.lit (2 ^ (w.bits - immr.toNat)))) else []

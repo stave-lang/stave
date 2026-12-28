@@ -1,6 +1,7 @@
 import A64Safe
 import A64Safe.Main
 import A64Safe.OutTest
+import A64Safe.OutRow
 
 set_option autoImplicit false
 set_option maxRecDepth 100000
@@ -467,17 +468,23 @@ def rawRows (l : String) : List String := ((last [l]).filter (·.1 == "unwritten
 #guard tableOf "ro_zero w 1 w 0 %page:1:0 %memlo:w:1:1:0 1ac10800 d65f03c0 *00000000 @0:0:0" == some [("div0", "input")]
 #guard tableOf "ro_oob w 1 w 0 %page:1:0 %memlo:w:1:1:0 1ac10800 d65f03c0 *2a000000 @0:0:4" == none
 
-#guard tableOf "pac_ok w 1 w 0 d503233f 11000400 d50323bf d65f03c0" == some []
+#guard tableOf "pac_ok w 1 w 0 d503233f 11000400 d50323bf d65f03c0" == some [("wrap", "hint")]
 #guard tableOf "pacib_no w 1 w 0 d503237f d65f03c0" == none
-#guard (match (Main.read [] ("pac_note w 1 w 0 d503233f d50323bf d65f03c0".splitOn " ")).toOption with
-  | some i => (Main.rowsOf "pac_note" (Main.study [] i 50) false).containsSubstr "without pointer authentication"
-  | none => false)
+
+def noted (done : List (String × Main.Item)) (request : String) : Option (Main.Item × Bool) :=
+  (Main.read done (request.splitOn " ")).toOption.map fun i =>
+    (i, ((Main.rowsOf "f" (Main.study done i 50) false).splitOn "without pointer authentication").length > 1)
+
+#guard (noted [] "pac_note w 1 w 0 d503233f d50323bf d65f03c0").any (·.2)
+#guard !(noted [] "no_note w 1 w 0 d65f03c0").any (·.2)
+#guard (noted [] "pac_note w 1 w 0 d503233f d50323bf d65f03c0").any fun i => (noted [("pac_note", i.1)] "calls w 1 w 1 pac_note %tail:0").any (·.2)
 
 #guard tableOf "clz_ok w 1 w 0 34000080 5ac01001 1ac12020 d65f03c0 52800000 d65f03c0" == some [("shift", "proved")]
 #guard tableOf "clz_bad w 1 w 0 5ac01001 1ac12020 d65f03c0" == some [("shift", "input")]
 #guard tableOf "bits_ok w 1 w 0 5ac00000 5ac00400 5ac00800 d65f03c0" == some []
 #guard tableOf "rev64x_ok x 1 x 0 dac00c00 d65f03c0" == some []
 #guard tableOf "rorv_ok w 2 w w 0 1ac12c00 d65f03c0" == some []
+#guard tableOf "lsrv_no w 2 w w 0 1ac12400 d65f03c0" == some [("shift", "input")]
 #guard tableOf "rev64w_no w 1 w 0 5ac00c00 d65f03c0" == none
 
 def four.unit : Fn := { gcd.unit with heads := gcd.unit.heads ++ gcd.unit.heads }
@@ -506,5 +513,27 @@ run_meta do
   let some c := (← getEnv).find? ``four.certified | throwError "no theorem"
   let some v := c.value? (allowOpaque := true) | throwError "no proof"
   unless v.getUsedConstants.contains ``A64Safe.certified_of do throwError "one theorem for all blocks"
+
+section rows
+
+open A64Safe.OutRow
+
+def says (line text : String) : Bool := ((rowText line).splitOn text).length == 2
+
+def under : String := "fn under w 2 p4@1 w 0 51000421 b8615800 d65f03c0"
+
+def pair (rest : String) : String := s!"fn pair w 0 0 %page:0:0 %addlo:0:0:0 b9400001 b9400400 d65f03c0 $4 #0:0:0{rest}"
+
+def walk (rest : String) : String :=
+  s!"fn walk w 0 0 %page:0:0 %addlo:0:0:0 %page:1:1 %addlo:1:1:1 52800002 b8404403 0b030042 eb01001f 54ffffa1 2a0203e0 d65f03c0 $8 $4 #0:0:0 #1:1:0{rest}"
+
+#guard says under "+0x4\toutside\tinput" && says under "at a0 + 17179869180 with a0 -> 0 bytes, a1 = 0"
+#guard says (pair "") "outside\tinput" && says (pair "") "at g0 + 4 with g0 -> 4 bytes"
+#guard says (pair " ^0:3:0:4:0") "at g0 + 4 with g0 -> 4 bytes"
+#guard says (pair " ^0:3:0:8:0") "outside\topen" && says (pair " ^0:3:0:8:0") "g0 is a whole section of 8 bytes"
+#guard says (pair " ^0:3:4:8:1") "at g0 + 4 with g0 -> 4 bytes" && says (pair " ^0:3:4:8:1") "no symbol gives the size of g0, 4 bytes are taken"
+#guard says (walk "") "outside\tinput" && !says (walk " ^0:3:0:12:0 ^1:3:8:12:0") "outside\tinput"
+
+end rows
 
 end A64Safe.Test

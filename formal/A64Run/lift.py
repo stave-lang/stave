@@ -31,6 +31,7 @@ MEM_INFO = {
 LIT_INFO = {0x18000000: ('w', 4), 0x58000000: ('x', 8), 0x98000000: ('swx', 4)}
 MAX_BLOB = 16384
 LOCAL, GLOBAL = 0, 1
+SECTION = 3
 
 
 class Obj:
@@ -143,7 +144,7 @@ class Obj:
 
     def sec_by_va(self, va):
         for idx, s in enumerate(self.sec):
-            if s[1] in (1, 8) and (s[2] & 2) and s[3] <= va < s[3] + s[5]:
+            if s[1] in (1, 8) and (s[2] & 0x402) == 2 and s[3] <= va < s[3] + s[5]:
                 return idx
         return None
 
@@ -167,8 +168,8 @@ class Obj:
             if v > at and v < nxt:
                 nxt = v
         if best is not None:
-            return best[1], best[2]
-        return at, min(sec_end, nxt, at + MAX_BLOB)
+            return best[1], best[2], True
+        return at, min(sec_end, nxt, at + MAX_BLOB), False
 
     def is_writable_sec(self, section):
         s = self.sec[section]
@@ -353,7 +354,63 @@ def slot_for_use(use, k, as_blob=False):
     return f'{w:x}'
 
 
-def classify_target(obj, section, at, width, allow_writable, said):
+def named_bounds(obj, uses):
+    spans = set()
+    for u in uses:
+        if 'sym' not in u:
+            return None
+        _, kind, _, value, size = obj.syms[u['sym']]
+        if kind == SECTION or not size or not 0 <= u['add'] <= size:
+            return None
+        spans.add((value, value + size))
+    return spans.pop() if len(spans) == 1 else None
+
+
+def section_bounds(obj, section):
+    start = obj.sec[section][3] if obj.kind != 1 else 0
+    return start, start + obj.sec[section][5]
+
+
+def move_lent(obj, single, deferred):
+    while True:
+        spans = []
+        for key, uses in deferred:
+            if len(key) == 2 and 0 < key[0] < len(obj.sec):
+                spans.append((key[0], *(named_bounds(obj, uses) or section_bounds(obj, key[0]))))
+        hit = [k for k, (_, wide, _) in single.items() if any(s == k[0] and lo < k[1] + wide and k[1] < hi for s, lo, hi in spans)]
+        if not hit:
+            return
+        for k in hit:
+            deferred.append((k, single.pop(k)[0]))
+
+
+class Lent:
+    def __init__(self, obj):
+        self.obj, self.globs, self.blobs, self.gmap, self.rmap, self.loose = obj, {}, {}, [], [], {}
+
+    def add(self, mode, key, text, k, off):
+        rows, refs, mark = (self.blobs, self.rmap, '@') if mode == 'blob' else (self.globs, self.gmap, '#')
+        rows.setdefault(key, text)
+        refs.append(f'{mark}{k}:{list(rows).index(key)}:{off}')
+
+    def put(self, mode, info, k, uses):
+        section, start, end, off, told = info
+        key = (section, start, end)
+        self.add(mode, key, '*' + self.obj.data(section, start, end - start).hex() if mode == 'blob' else f'${end - start}', k, off)
+        if named_bounds(self.obj, uses) is None:
+            self.loose[(mode, key)] = told
+
+    def tokens(self, areas):
+        out = [*self.blobs.values(), *self.rmap, *self.globs.values(), *self.gmap]
+        if areas:
+            for (mode, key), told in self.loose.items():
+                j = len(self.globs) + list(self.blobs).index(key) if mode == 'blob' else list(self.globs).index(key)
+                start, end = section_bounds(self.obj, key[0])
+                out.append(f'^{j}:{key[0]}:{key[1] - start}:{end - start}:{0 if told else 1}')
+        return out
+
+
+def classify_target(obj, section, at, width, allow_writable, said, bounds=None):
     if not (0 < section < len(obj.sec) and section < 0xff00):
         return 'err', f'!other:{said}', None
     s = obj.sec[section]
@@ -365,9 +422,9 @@ def classify_target(obj, section, at, width, allow_writable, said):
     if width > 0:
         if at % width or not sec_start <= at <= sec_end - width:
             return 'err', f'!wide:{said}', None
-    elif not sec_start <= at < sec_end:
+    elif not sec_start <= at < sec_end + (bounds is not None):
         return 'err', f'!wide:{said}', None
-    obj_start, obj_end = obj.slice_bounds(section, at)
+    obj_start, obj_end, told = (*bounds, True) if bounds else obj.slice_bounds(section, at)
     if obj_end <= obj_start:
         return 'err', f'!wide:{said}', None
     is_write = obj.is_writable_sec(section)
@@ -375,12 +432,12 @@ def classify_target(obj, section, at, width, allow_writable, said):
     if is_write:
         if not allow_writable:
             return 'err', f'!write:{said}', None
-        return 'glob', None, (section, obj_start, obj_end, at - obj_start)
+        return 'glob', None, (section, obj_start, obj_end, at - obj_start, told)
     if is_moved or sh_type != 1:
         if not allow_writable:
             return 'err', f'!moved:{said}', None
-        return 'glob', None, (section, obj_start, obj_end, at - obj_start)
-    return 'blob', None, (section, obj_start, obj_end, at - obj_start)
+        return 'glob', None, (section, obj_start, obj_end, at - obj_start, told)
+    return 'blob', None, (section, obj_start, obj_end, at - obj_start, told)
 
 
 def constants(obj, code, start, rel, allow_writable=False):
@@ -445,9 +502,8 @@ def constants(obj, code, start, rel, allow_writable=False):
                 use['kind'], use['bad'] = 'bad', 'wide'
         key = (section, at) if plain else (sym, add, section)
         groups.setdefault(key, []).append(use)
-    out, vals, blobs, rmap, globs, gmap = {}, [], [], [], [], []
-    blob_idx, glob_idx = {}, {}
-    deferred = []
+    out, vals, lent = {}, [], Lent(obj)
+    single, deferred = {}, []
     for key, uses in groups.items():
         only_dq = all(u['kind'] in ('page', 'ldrd', 'ldrq') for u in uses)
         if only_dq:
@@ -456,16 +512,19 @@ def constants(obj, code, start, rel, allow_writable=False):
             read = [datum(obj, u['sym'], u['add'], None, wide) for u in uses]
             reason = next((val for k, val in read if k is None), None)
             if reason is None:
-                k = len(vals)
-                for u in uses:
-                    out[u['i']] = slot_for_use(u, k)
-                vals += [f'={v:x}' for v in read[0][1]]
+                single[key] = uses, wide, read[0][1]
                 continue
             if reason.startswith('!other:') or (sizes and reason.startswith('!wide:')) or (reason.startswith(('!write:', '!moved:')) and not allow_writable):
                 for u in uses:
                     out[u['i']] = reason
                 continue
         deferred.append((key, uses))
+    if allow_writable:
+        move_lent(obj, single, deferred)
+    for uses, _, words in single.values():
+        for u in uses:
+            out[u['i']] = slot_for_use(u, len(vals))
+        vals += [f'={v:x}' for v in words]
     next_k = len(vals)
     for key, uses in deferred:
         bad_use = next((u for u in uses if u['bad'] is not None), None)
@@ -489,26 +548,14 @@ def constants(obj, code, start, rel, allow_writable=False):
             for u in uses:
                 out[u['i']] = f'!wide:{u["said"]}'
             continue
-        mode, err, info = classify_target(obj, section, at, need_w, allow_writable, uses[0]['said'])
+        mode, err, info = classify_target(obj, section, at, need_w, allow_writable, uses[0]['said'], named_bounds(obj, uses))
         if mode == 'err':
             for u in uses:
                 out[u['i']] = err
             continue
-        _, obj_start, obj_end, off = info
         k = next_k
         next_k += 1
-        if mode == 'blob':
-            bkey = (section, obj_start, obj_end)
-            if bkey not in blob_idx:
-                blob_idx[bkey] = len(blobs)
-                blobs.append('*' + obj.data(section, obj_start, obj_end - obj_start).hex())
-            rmap.append(f'@{k}:{blob_idx[bkey]}:{off}')
-        else:
-            gkey = (section, obj_start, obj_end)
-            if gkey not in glob_idx:
-                glob_idx[gkey] = len(globs)
-                globs.append(f'${obj_end - obj_start}')
-            gmap.append(f'#{k}:{glob_idx[gkey]}:{off}')
+        lent.put(mode, info, k, uses)
         for u in uses:
             out[u['i']] = slot_for_use(u, k, as_blob=True)
     for gkey, item in got_groups.items():
@@ -516,15 +563,12 @@ def constants(obj, code, start, rel, allow_writable=False):
             _, err, i = item
             out[i] = err
             continue
-        if gkey not in glob_idx:
-            glob_idx[gkey] = len(globs)
-            globs.append('$8')
         k = next_k
         next_k += 1
-        gmap.append(f'#{k}:{glob_idx[gkey]}:0')
+        lent.add('glob', gkey, '$8', k, 0)
         for u in item:
             out[u['i']] = slot_for_use(u, k)
-    return out, vals + blobs + rmap + globs + gmap
+    return out, vals + lent.tokens(allow_writable)
 
 
 def linked_constants(obj, code, start, allow_writable=False):
@@ -590,11 +634,10 @@ def linked_constants(obj, code, start, allow_writable=False):
                 pages.pop(rt, None)
             continue
         invalidate_pages(pages, w)
-    out, vals, blobs, rmap, globs, gmap = {}, [], [], [], [], []
-    blob_idx, glob_idx = {}, {}
+    out, vals, lent = {}, [], Lent(obj)
     key_to_k = {}
     key_err = {}
-    deferred = []
+    single, deferred = {}, []
     for key, uses in groups.items():
         section, at = key
         only_dq = all(u['kind'] in ('ldrd', 'ldrq') for u in uses) and bool(uses)
@@ -604,13 +647,16 @@ def linked_constants(obj, code, start, allow_writable=False):
             s = obj.sec[section]
             sec_start = s[3]
             if s[1] == 1 and (s[2] & 2) and not (s[2] & 1) and not obj.is_writable_sec(section) and not obj.has_reloc_in(section, at, at + wide) and at % wide == 0 and s[8] % wide == 0 and sec_start <= at <= sec_start + s[5] - wide:
-                k = len(vals)
-                key_to_k[key] = k
-                for u in uses:
-                    out[u['i']] = slot_for_use(u, k)
-                vals += [f'={v:x}' for v in struct.unpack(f'<{wide // 8}Q', obj.data(section, at, wide))]
+                single[key] = uses, wide, struct.unpack(f'<{wide // 8}Q', obj.data(section, at, wide))
                 continue
         deferred.append((key, uses))
+    if allow_writable:
+        move_lent(obj, single, deferred)
+    for key, (uses, _, words) in single.items():
+        key_to_k[key] = len(vals)
+        for u in uses:
+            out[u['i']] = slot_for_use(u, len(vals))
+        vals += [f'={v:x}' for v in words]
     next_k = len(vals)
     for key, uses in deferred:
         section, at = key
@@ -626,22 +672,10 @@ def linked_constants(obj, code, start, allow_writable=False):
             for u in uses:
                 out[u['i']] = err
             continue
-        _, obj_start, obj_end, off = info
         k = next_k
         next_k += 1
         key_to_k[key] = k
-        if mode == 'blob':
-            bkey = (section, obj_start, obj_end)
-            if bkey not in blob_idx:
-                blob_idx[bkey] = len(blobs)
-                blobs.append('*' + obj.data(section, obj_start, obj_end - obj_start).hex())
-            rmap.append(f'@{k}:{blob_idx[bkey]}:{off}')
-        else:
-            gkey = (section, obj_start, obj_end)
-            if gkey not in glob_idx:
-                glob_idx[gkey] = len(globs)
-                globs.append(f'${obj_end - obj_start}')
-            gmap.append(f'#{k}:{glob_idx[gkey]}:{off}')
+        lent.put(mode, info, k, uses)
         for u in uses:
             out[u['i']] = slot_for_use(u, k, as_blob=True)
     for adrp_i, (adrp_w, refs) in adrp_uses.items():
@@ -652,7 +686,7 @@ def linked_constants(obj, code, start, allow_writable=False):
         k = next((key_to_k[r] for r in refs if r in key_to_k), None)
         if k is not None:
             out[adrp_i] = f'%page:{adrp_w & 31}:{k}'
-    return out, vals + blobs + rmap + globs + gmap
+    return out, vals + lent.tokens(allow_writable)
 
 
 def leaves(w, i, size):

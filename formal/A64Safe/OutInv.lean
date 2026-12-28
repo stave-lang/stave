@@ -33,6 +33,7 @@ structure Arg where
 inductive Prov where
   | plain
   | buf (id : Nat)
+  | blur (id : Nat)
   | deep
   deriving DecidableEq, Repr, Inhabited
 
@@ -54,23 +55,29 @@ def provE (p : ProvEnv) : E → Prov
     match provE p a, provE p b with
     | .buf i, .plain => .buf i
     | .plain, .buf i => .buf i
-    | .buf i, .deep => .buf i
-    | .deep, .buf i => .buf i
+    | .buf i, .deep => .blur i
+    | .deep, .buf i => .blur i
+    | .blur i, .plain => .blur i
+    | .plain, .blur i => .blur i
+    | .blur i, .deep => .blur i
+    | .deep, .blur i => .blur i
     | .deep, _ => .deep
     | _, .deep => .deep
     | _, _ => .plain
   | .bin .sub a b =>
     match provE p a, provE p b with
     | .buf i, .plain => .buf i
-    | .buf i, .deep => .buf i
-    | .deep, .plain => .deep
-    | .deep, .buf _ => .deep
-    | .deep, .deep => .deep
+    | .buf i, .deep => .blur i
+    | .blur i, .plain => .blur i
+    | .blur i, .deep => .blur i
+    | .deep, _ => .deep
     | _, _ => .plain
   | .bin .and a b =>
     match provE p a, b, provE p b, a with
     | .buf i, .lit m, _, _ => if m ≥ 2 ^ 63 then .buf i else .plain
     | _, _, .buf i, .lit m => if m ≥ 2 ^ 63 then .buf i else .plain
+    | .blur i, .lit m, _, _ => if m ≥ 2 ^ 63 then .blur i else .plain
+    | _, _, .blur i, .lit m => if m ≥ 2 ^ 63 then .blur i else .plain
     | pa, _, pb, _ => provJoin pa pb
   | .bin _ a b => provJoin (provE p a) (provE p b)
   | .shi _ a _ => match provE p a with | .deep => .deep | _ => .plain
@@ -325,7 +332,8 @@ structure Seen where
 
 def isDeep (c : Cx) (e : Ev) : Bool :=
   match e.prov with
-  | .buf _ => c.bufs.all fun (_, p, _) => (e.a - p).toInt.natAbs ≥ 2 ^ 32
+  | .buf _ => false
+  | .blur _ => c.bufs.all fun (_, p, _) => (e.a - p).toInt.natAbs ≥ 2 ^ 32
   | .plain | .deep => true
 
 def nearest (c : Cx) (a : BitVec 64) : Nat × Int := Id.run do

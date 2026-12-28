@@ -103,9 +103,9 @@ def fieldOfId (args : List Arg) (id : Nat) : Option (Nat × FieldSpec) := Id.run
         k := k + 1
   return none
 
-def bufArgText (args : List Arg) (i : Nat) : String :=
+def bufArgText (args : List Arg) (argc i : Nat) : String :=
   match args.toArray[i]? with
-  | some a => argText a i
+  | some a => if i < argc then argText a i else s!"g{i - argc} (data of the program, {match a.cnt with | .lit n => toString (a.size * n) | _ => "?"} bytes)"
   | none =>
     match fieldOfId args i with
     | some (oi, fs) => s!"field at +{fs.off} of argument {oi} ({match fs.cnt with
@@ -121,7 +121,7 @@ def bufHasNoLen (args : List Arg) (i : Nat) : Bool :=
     | some (_, fs) => fs.cnt == .none
     | none => true
 
-def accessRows (name : String) (ask : Ask) (l : OLifted) (args : List Arg) (seen : Seen) : R (List String) := do
+def accessRows (name : String) (ask : Ask) (l : OLifted) (args : List Arg) (argc : Nat) (seen : Seen) : R (List String) := do
   let ns := (ask.code.zipIdx.map fun (s, i) => nodeO [] ask.code.length ask.fret i s).toArray
   let on := reachFrom ns [0] fun _ => false
   let mut forcedRuns : List ((Nat × Nat) × Option Seen) := []
@@ -157,7 +157,7 @@ def accessRows (name : String) (ask : Ask) (l : OLifted) (args : List Arg) (seen
                   if wide then "bounds the access" else "does not bound it"
             if verdict == "bounds the access" then some_ := true
             gs := gs ++ [s!"{if before then "" else "on the way back "}{hx (4 * q)} {branchText ns on q} {if s == q + 1 then "not taken" else "taken"}: {verdict}"]
-    let what := s!"{if st then "store" else "load"} of {w} bytes at [x{b}] through {bufArgText args i}, seen from {r.lo} to {r.hi}"
+    let what := s!"{if st then "store" else "load"} of {w} bytes at [x{b}] through {bufArgText args argc i}, seen from {r.lo} to {r.hi}"
     let sum := if some_ then "a compare bounds it" else if gs.isEmpty then "no compare before it" else "no compare bounds it"
     out := out ++ [s!"{name}\t{hx (4 * pc)}\taccess\thint\t\t{what}; {sum}{String.join (gs.map ("; " ++ ·))}"]
   return out

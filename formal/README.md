@@ -1310,7 +1310,8 @@ the compiler made from another one (`f.isra.0`, `f.part.0`) gets the result type
 - Functions with a pointer argument, or with a callee that is not in the given objects, have no Stave text and are counted as refused. When `a64outside` is built, `--safety` adds rows for them:
   `access` for each load and store through a pointer, and `outside`, `proved` only when Lean accepts a theorem that names what the caller has to keep. For that the length of a buffer
   is needed, which debug information does not have: write `{"ptr": "u32", "len": 1}` (argument 1 counts the elements) or `{"ptr": "u32", "count": 10}` into a copy of `port.sigs.json` and
-  give it with `--sigs`. These rows say nothing about divisions, shifts or the end of the run.
+  give it with `--sigs`. These rows say nothing about divisions, shifts or the end of the run, so the row `model` stays and the function is never counted under all proved. A function that `a64safe`
+  refuses for another reason goes to `a64outside` too; when both refuse, the row `model` has the reason of the second.
 - `port.summary.tsv` counts the functions (joined; for `--safety` all proved, proved if an area is one array, an input, unknown, refused) and every reason, with the smallest function that has it. A time limit is a reason
   of its own (`no answer in N s`), never an answer. The exit code is 0 when everything is proved, 1 when not, 2 when a step failed. With `--safety` that counts every row of every
   function, callees too; with `--no-lean` nothing is proved and the code is not 0.
@@ -1350,7 +1351,13 @@ The results of the function are then equal bits, or both a quiet NaN (`Near64`).
 ### Buffers of the caller and unknown callees
 
 `a64outside DIR` reads one line for each function, `fn NAME RESULT COUNT ARGUMENTS.. cc CALLEES.. WORDS..`, and writes `DIR/rows.tsv` and `DIR/NAME.lean`. An argument is `w`, `x`, `d`, a pointer
-to elements counted by another argument (`p4@1`: 4-byte elements, argument 1 counts them), to a fixed number (`p4*10`), or without a length (`p4`). A callee is `!NAME`: unknown code.
+to elements counted by another argument (`p4@1`: 4-byte elements, argument 1 counts them), to a fixed number (`p4*10`), or without a length (`p4`). `+8:p4*10` after a pointer: at byte 8 of its buffer stands a pointer to ten elements of 4 bytes. A callee is `!NAME`: unknown code; the name of a call or a jump to a PLT stub
+comes from the relocation of its GOT cell.
+
+Data of the program outside the function is lent memory with unknown content: `$SIZE` or `*BYTES` for an object, `#K:OBJECT:OFFSET` or `@K:OBJECT:OFFSET` for the address `K` that an instruction names. Rows call it `g0`, `g1`.
+The size is the size of the symbol. A relocation against a section, and every address in a linked program, does not say which variable is meant: compilers reach several variables from one address.
+For these `^OBJECT:SECTION:OFFSET:SIZE:GUESS` gives the place in the section. When a run leaves such an object and stays in its section, the whole section is taken as one buffer, and the row says that an index from one
+variable into the next is not seen. `GUESS` is 1 when no symbol covers the address; the object then ends at the next symbol, and the row says so. No byte is lent memory and a known constant at once.
 
 - Row `access`: one for each load and store through a pointer argument, with the compares before it, and for each compare whether other places are reached when its branch is changed.
   That is a test on sample inputs, never a verdict: the row is a `hint`.
@@ -1359,12 +1366,14 @@ to elements counted by another argument (`p4@1`: 4-byte elements, argument 1 cou
   The row names what the theorem assumes. `input` when an input leaves the buffer: the theorem is `NAME.leaves`, or the row says that there is none. `unknown` in all other cases, with the reason.
 
 Hypotheses of `NAME.outside`, all in the statement: the frame is mapped and apart from the code (`Pre`); the lent memory is mapped, apart from the frame and from the code (`Lends`), and contains the
-buffers (`Covers`); no buffer goes past the end of the address space. Buffers may overlap each other. For each unknown callee `Strange` says that it returns, keeps `x19` to `x30`, `sp`, the low halves of
+buffers (`Covers`), the objects of the program among them (`GMapOk` ties their addresses to the instructions); no buffer goes past the end of the address space; a pointer named in a field is there at the start (`dwordAt`) and, when the function
+stores, its buffer is apart from its slot. Buffers may overlap each other. For each unknown callee `Strange` says that it returns, keeps `x19` to `x30`, `sp`, the low halves of
 `v8` to `v15`, the bytes of the caller's frame, the code and what is mapped. It may change all other memory and registers. The row of such a function names the callee and this assumption. A function
 that gives a callee an address of its own frame is refused.
 
 - Nothing says that such a function ends. The model has a number of rounds, and the theorem holds for each number.
 - No Stave text is made for these functions, and callees with a known body count as unknown.
+- `unknown`: an access through a pointer that was loaded from memory and that no field describes.
 - Refused or `unknown`: flags that a second branch reads when a store stands between the two branches, vectors, `f32`, stores of a stack address, relations that are not linear.
 - `A64Run/{Out,OutStep,OutRule,OutLift,OutSound}.lean`: model, checker and theorem. `A64Safe/{OutVc,OutVcOk,OutEnd}.lean`: the conditions for each block and the theorem. `A64Safe/OutHit.lean`: the machine run
   of an input. `A64Run/OutPlan.lean` and `A64Safe/{OutInv,OutPick,OutText,OutGuard,OutRow,OutMain}.lean`: search and printing; not trusted. `A64Safe/OutTest.lean`: examples and planted faults.
@@ -1376,7 +1385,8 @@ that gives a callee an address of its own frame is refused.
   and `scripts/a64fp/memory.sh` compare model and rules with the CPU of an AArch64 Linux machine; `scripts/a64fp/plant.sh` plants faults that the comparison must find.
 - `FPCR` is 0 for the whole run; that is part of the machine definition and does not stand in the statements. The exception flags in `FPSR` are not described. The model `Arm64`
   lets a program write the bits 0 to 2 of `FPCR` (`FEAT_AFP`) and gives them no effect.
-- `next1` steps `paciasp` and `autiasp` with `x30` unchanged, modelling a CPU without pointer authentication. Nothing is claimed about a CPU that signs or authenticates return addresses.
+- `next1` steps `paciasp` and `autiasp` with `x30` unchanged, modelling a CPU without pointer authentication. Nothing is claimed about a CPU that signs or authenticates return addresses. A row of `--safety` says so when the function, or for `a64safe` a function it calls, has one of the two; the table of
+  joined functions does not repeat it.
 - `FloatsOk` is an assumption about the compiler, taken from the rules of the language; `floats_possible` only shows that it can be met. The theorems hold for the IR text made for
   `aarch64-linux`. Nothing is claimed for x86-64: `a64join` refuses a function with floats when the IR is made for another target. A caller that runs with another rounding mode is outside.
 - A function whose result or branch depends on the bits of a NaN from an operation is refused. A NaN from an operation may lie in the stack area when every access to that area has 8 bytes at a
@@ -1405,8 +1415,11 @@ that gives a callee an address of its own frame is refused.
   address that these two words name. `lift.py` and `objects.py` take the bytes from the object file. They refuse a constant in a writable section, one that the linker
   writes (relocation) and one that another file can replace. That the program does not write to these bytes later is in `Pre`: they are there at each call. A linker that rewrites the
   two words (`--fix-cortex-a53-843419` can) makes a program for which `f.Loaded` does not hold.
-- Refused, with the reason: other data outside the function (tables, strings, 4 byte constants, constants in general registers), calls to code without a symbol, a jump to a function that keeps less, uses more frame or returns another type, recursion, structs and pointers as
-  parameters, arguments on the stack, `f32` and `f16`, `clz`, `rev`, `rbit`, byte and halfword stores, byte and halfword loads beside the low end of a spilled value, vectors beyond a constant that is stored to the own frame or folded, and a compare of four equal lanes with a constant whose pairs differ.
+- Other read-only data (tables, strings, small constants) has no Stave text. `a64lift` and `a64safe` take it as `f.blobs`: a load at a fixed place gives its bytes, and `BlobAt` and `RMapOk` say that memory holds them. `a64safe` refuses a load
+  at a computed place; `a64outside` reads it as lent memory.
+- `clz`, `rbit`, `rev16`, `rev32`, `rev64` and a rotation by a register are lifted for `--safety`. They have no Stave text.
+- Refused, with the reason: writable data outside the function, calls to code without a symbol, a jump to a function that keeps less, uses more frame or returns another type, recursion, structs and pointers as
+  parameters, arguments on the stack, `f32` and `f16`, byte and halfword stores, byte and halfword loads beside the low end of a spilled value, vectors beyond a constant that is stored to the own frame or folded, and a compare of four equal lanes with a constant whose pairs differ.
 - The commands `lift_check`, `stave_check` and the tests with planted faults read definitions with `evalConst`, which is `unsafe`. It only chooses the
   terms; the kernel checks them. Some functions of the planner, the printers and the
   commands are `partial`. No theorem speaks about an `unsafe` or a `partial` definition.

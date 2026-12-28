@@ -102,20 +102,45 @@ CASES = {
 }
 
 
+PAGE2, ADD_X2, LDR_W1, LDR_W2 = 0x90000002, 0x91000042, 0xb9400001, 0xb9400402
+FOUR = [('.rodata', RO, HALF + TWO + TWO + HALF, 8)]
+VARS = [('.data', RW, struct.pack('<2I', 1, 2), 4)]
+TABLE = [PAGE0, LDR_D1, PAGE2, ADD_X2, RET]
+AT_TABLE = [(0, ADRP, 0, 8), (1, LDST64, 0, 8), (2, ADRP, 0, 0), (3, ADD, 0, 0)]
+TWO_VARS = [PAGE0, ADD_X0, LDR_W1, LDR_W2, RET]
+LENT = {
+    'constant alone': (elf(ONE, FOUR, pair(8), SEC), ['%page:0:0', '%ldrd:1:0:0', 'd65f03c0', '=c000000000000000']),
+    'constant in a table': (elf(TABLE, FOUR, AT_TABLE, SEC + [('T', 1, 2, 0, 32)]),
+                            ['%page:0:1', '%memlo:d:1:0:1', '%page:2:0', '%addlo:2:2:0', 'd65f03c0', '*' + FOUR[0][2].hex(), '@0:0:0', '@1:0:8', '^0:2:0:32:0']),
+    'constant beside a table': (elf(TABLE, FOUR, AT_TABLE, SEC + [('T', 1, 2, 0, 8)]),
+                                ['%page:0:1', '%memlo:d:1:0:1', '%page:2:0', '%addlo:2:2:0', 'd65f03c0', '*' + HALF.hex(), '*' + (TWO + TWO + HALF).hex(), '@0:0:0', '@1:1:0', '^0:2:0:32:0', '^1:2:8:32:1']),
+    'constant beside a named table': (elf(TABLE, FOUR, [(0, ADRP, 0, 8), (1, LDST64, 0, 8), (2, ADRP, 1, 0), (3, ADD, 1, 0)], SEC + [('T', GLOBAL << 4 | 1, 2, 0, 8)]),
+                                      ['%page:0:0', '%ldrd:1:0:0', '%page:2:1', '%addlo:2:2:1', 'd65f03c0', '=c000000000000000', '*' + HALF.hex(), '@1:0:0']),
+    'sixteen in a table': (elf([PAGE0, LDR_Q1, PAGE2, ADD_X2, RET], ROQ, [(0, ADRP, 0, 0), (1, LDST128, 0, 0), (2, ADRP, 0, 16), (3, ADD, 0, 16)], SEC),
+                           ['!wide:.rodata.cst16'] * 2 + ['%page:2:0', '%addlo:2:2:0', 'd65f03c0', '*' + (TWO + HALF).hex(), '@0:0:0', '^0:2:16:32:1']),
+    'two variables': (elf(TWO_VARS, VARS, pair(second=ADD), SEC + [('a', 1, 2, 0, 4), ('b', 1, 2, 4, 4)]),
+                      ['%page:0:0', '%addlo:0:0:0', 'b9400001', 'b9400402', 'd65f03c0', '$4', '#0:0:0', '^0:2:0:8:0']),
+    'named variable': (elf(TWO_VARS, VARS, pair(second=ADD), [('a', GLOBAL << 4 | 1, 2, 0, 4)]),
+                       ['%page:0:0', '%addlo:0:0:0', 'b9400001', 'b9400402', 'd65f03c0', '$4', '#0:0:0']),
+    'end of a variable': (elf([PAGE0, ADD_X0, PAGE2, ADD_X2, RET], VARS, [*pair(second=ADD), (2, ADRP, 0, 8), (3, ADD, 0, 8)], [('a', GLOBAL << 4 | 1, 2, 0, 8)]),
+                          ['%page:0:0', '%addlo:0:0:0', '%page:2:1', '%addlo:2:2:1', 'd65f03c0', '$8', '#0:0:0', '#1:0:8']),
+}
+
+
 def main():
     bad = 0
     with tempfile.TemporaryDirectory() as d:
-        for name, (image, want) in CASES.items():
+        for name, (image, want), lent in [*((n, c, False) for n, c in CASES.items()), *((n, c, True) for n, c in LENT.items())]:
             path = os.path.join(d, 'a.o')
             with open(path, 'wb') as f:
                 f.write(image)
-            one = lift.slots(lift.Obj(path), 'f')[0]
+            one = lift.slots(lift.Obj(path), 'f', lent)[0]
             program = objects.Program([path], objects.Types(None))
-            two = program.slots(program.pick('f', path))[0]
+            two = program.slots(program.pick('f', path), lent)[0]
             if one != want or two != want:
                 bad += 1
                 print(f'{name}: wanted {want}, lift.py {one}, objects.py {two}')
-    print(f'{len(CASES)} objects, {bad} wrong')
+    print(f'{len(CASES) + len(LENT)} objects, {bad} wrong')
     raise SystemExit(1 if bad else 0)
 
 

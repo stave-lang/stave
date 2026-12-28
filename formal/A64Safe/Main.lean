@@ -20,6 +20,7 @@ structure Item where
   calls : Calls
   args : List Width
   far : Reach.Far := {}
+  pac : Bool := false
 
 def hexNat? (s : String) : Option Nat :=
   if s.isEmpty then none
@@ -164,7 +165,7 @@ def read (done : List (String × Item)) : List String → Except String Item
       else
         let baseC := callsOf ds
         let cs := if blobs.isEmpty then baseC else roCalls blobs baseC
-        .ok ⟨⟨name, l, isTotal l⟩, callees, brks, false, true, cs, args, {}⟩
+        .ok ⟨⟨name, l, isTotal l⟩, callees, brks, false, true, cs, args, {}, hasPac code || ds.any (·.pac)⟩
   | _ => .error "bad request"
 
 def saidAt (p : Reach.Place) : String :=
@@ -426,7 +427,7 @@ def unwritten (i : Item) : String :=
 
 def rowsOf (name : String) (r : Result) (written : Bool) : String := Id.run do
   let mut rows := ""
-  let pn := if hasPac r.item.d.lifted.u.code then pacNote else ""
+  let pn := if r.item.pac then pacNote else ""
   if r.rows.all (·.verdict == "hint") then rows := rows ++ (if r.ok && written then s!"{name}\t\tnone\tproved\tstrict\tevery run ends, and no access, division or shift by a register in these words can fail; a wrap of + - * is at most a hint, and not every one is listed{pn}\n"
     else s!"{name}\t\tnone\tunknown\t\tno certificate{pn}\n")
   for x in r.rows.map fun x => if written || !sure x then x else { x with verdict := "unknown", detail := unwritten r.item } do rows := rows ++ s!"{name}\t{x.addr}\t{x.kind}\t{x.verdict}\t{if written then x.thm else ""}\t{x.detail}{pn}\n"

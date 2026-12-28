@@ -222,18 +222,22 @@ def main():
             with open(os.devnull, 'w') as sink, contextlib.redirect_stderr(sink):
                 tbl, _ = chain.safety_step(route_a, order_of({'gone': [], 'a': []}), {}, lambda n, at=0: '', stub_more)
             same('route passed model row', 'gone' in seen_failed[0], True)
-            same('route removed stale model', {t[0]: (t[2], t[3]) for t in tbl}, {'gone': ('outside', 'proved'), 'a': ('div0', 'proved')})
-            same('route groups proved', sorted(safety.summary(tbl, ['gone', 'a'], {})[1]['all proved']), ['a', 'gone'])
+            same('route keeps the first refusal', [t[2:4] for t in tbl if t[0] == 'gone'], [['model', 'unknown'], ['outside', 'proved']])
+            lines, groups = safety.summary(tbl, ['gone', 'a'], {})
+            same('route groups', (groups['all proved'], groups['refused']), (['a'], ['gone']))
+            same('route counts the accesses', [l[1] for l in lines if l[0] == 'no access outside the buffers'], [1])
         finally:
             chain.BIN, chain.library, chain.run_lean = old_bin, old_lib, old_lean
         merged_refuse = safety.merge_outside([['gone', '', 'model', 'unknown', '', 'not lifted: callee x is not lifted']], [['gone', '', 'outside', 'unknown', '', 'not lifted: vector instruction at +4']])
         same('merge second refusal', merged_refuse, [['gone', '', 'model', 'unknown', '', 'vector instruction at +4']])
         merged_nolen = safety.merge_outside([['gone', '', 'model', 'unknown', '', 'not lifted: callee x is not lifted']], [['gone', '', 'outside', 'unknown', '', 'a pointer argument without a length']])
         same('merge pointer no length', len(merged_nolen), 2)
+        merged_unknown = safety.merge_outside([['gone', '', 'model', 'unknown', '', 'not lifted: +12']], [['gone', '', 'outside', 'unknown', '', 'no answer in 2 s']])
+        same('merge no answer', [t[5] for t in merged_unknown], ['not lifted: +12', 'no answer in 2 s'])
     names = {'f_1', 'g.isra.0'}
     for text, want in [('callee f_1 is not lifted', 'callee F is not lifted'), ('f_1: no signature', 'no signature'), ('shift amount; arguments 64, 5', 'shift amount'),
                        ('not lifted: the jump at +0x1c leaves', 'not lifted: the jump at N leaves'), ('divisor 0, ARM gives 0', 'divisor 0, ARM gives 0'),
-                       ('load of 4 bytes at a0 + 4 with a0 -> 0 bytes', 'load of 4 bytes outside the buffers'),
+                       ('load of 4 bytes at a0 + 4 with a0 -> 0 bytes', 'load of 4 bytes outside the buffers'), ('store of 8 bytes at g1 - 8 with g1 -> 4 bytes', 'store of 8 bytes outside the buffers'),
                        ('callee g.isra.0 is refused: f_1: no signature', 'no signature')]:
         same(text, safety.plain(text, names), want)
     for text, want in [("'old_f.strict' depends on axioms: [propext, Classical.choice, Quot.sound]", {'old_f.strict'}), ("'old_f.within_g.ends' does not depend on any axioms", {'old_f.within_g.ends'}),

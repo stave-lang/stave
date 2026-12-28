@@ -274,7 +274,7 @@ class Safety:
 
 
 def plain(text, names):
-    text = re.sub(r'^(load|store) of (\d+) bytes at a\d+ [-+] .*', r'\1 of \2 bytes outside the buffers', text)
+    text = re.sub(r'^(load|store) of (\d+) bytes at [afg]\d+ [-+] .*', r'\1 of \2 bytes outside the buffers', text)
     text = text.split('; arguments ')[0].split('; the index at ')[0]
     text = re.sub(r'[\w.$]+', lambda m: 'F' if m[0] in names or m[0].rstrip('.') in names else m[0], text)
     while m := re.match(r'(callee F (?:is|has) \w+(?: \w+)?): F: ', text):
@@ -315,33 +315,15 @@ def tally(table, names):
     return groups, why
 
 
-def outside_refusal(detail):
-    return detail.startswith('not lifted:') or detail == 'a pointer argument without a length'
-
-
 def merge_outside(table, out_rows):
-    by_fn = {}
-    for r in out_rows:
-        by_fn.setdefault(r[0], []).append(r)
-    out = []
+    refused = {r[0]: r[5].removeprefix('not lifted:').strip() for r in out_rows if r[2] == 'outside' and r[5].startswith('not lifted:')}
+    out, said = [], set()
     for t in table:
-        if t[2] == 'model' and t[0] in by_fn:
-            rs = by_fn[t[0]]
-            examined = any(r[3] in ('proved', 'input', 'open') or (r[2] == 'outside' and not outside_refusal(r[5])) for r in rs)
-            if examined:
-                continue
-            refuse = next((r for r in rs if r[2] == 'outside' and r[5].startswith('not lifted:')), None)
-            if refuse is not None:
-                t = list(t)
-                reason = refuse[5].removeprefix('not lifted:').strip()
-                t[5] = reason or refuse[5]
-                out.append(t)
-                by_fn[t[0]] = [r for r in rs if r is not refuse]
-                continue
+        if t[2] == 'model' and refused.get(t[0]):
+            t = [*t[:5], refused[t[0]], *t[6:]]
+            said.add(t[0])
         out.append(t)
-    for rs in by_fn.values():
-        out.extend(rs)
-    return out
+    return out + [r for r in out_rows if not (r[0] in said and r[2] == 'outside')]
 
 
 def summary(table, names, sizes):

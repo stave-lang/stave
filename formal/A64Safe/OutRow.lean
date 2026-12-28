@@ -52,7 +52,22 @@ def gmapOf? (s : String) : Option (Nat × Nat × Nat) :=
     | _ => none
   else none
 
-def isGlobTok (s : String) : Bool := s.startsWith "$" || s.startsWith "#"
+structure Area where
+  j : Nat
+  sec : Nat
+  off : Nat
+  size : Nat
+  guess : Bool
+  deriving DecidableEq, Repr
+
+def areaOf? (s : String) : Option Area :=
+  if s.startsWith "^" then
+    match ((s.drop 1).toString.splitOn ":").mapM (·.toNat?) with
+    | some [j, sec, off, size, guess] => some ⟨j, sec, off, size, guess != 0⟩
+    | _ => none
+  else none
+
+def isGlobTok (s : String) : Bool := s.startsWith "$" || s.startsWith "#" || s.startsWith "^"
 
 def hasPac (u : Fn) : Bool :=
   u.code.any fun s => match s with
@@ -85,6 +100,8 @@ structure Req where
   odd : List String
   globs : List Nat := []
   gmap : List (Nat × Nat × Nat) := []
+  areas : List Area := []
+  merged : List Nat := []
 
 def hexOf (s : String) : Nat :=
   s.foldl (fun n c => n * 16 + (if c.isDigit then c.toNat - 48 else c.toNat - 87)) 0
@@ -113,7 +130,7 @@ def reqOf (l : String) : Option Req :=
       else .word (BitVec.ofNat 32 (hexOf s))
     return { name := name, ret := (if ret == "w" then .w else .x), fret := ret == "d", args := args, callees := known
              strangers := strange.map fun s => (s.drop 1).toString, code := codeRaw.map slot, data := dataOf raw
-             odd := codeRaw.filter (·.startsWith "!"), globs := globs, gmap := gmap }
+             odd := codeRaw.filter (·.startsWith "!"), globs := globs, gmap := gmap, areas := raw.filterMap areaOf? }
   | _ => none
 
 def askOf (r : Req) (cs : List Callee) : Ask :=
@@ -122,9 +139,46 @@ def askOf (r : Req) (cs : List Callee) : Ask :=
 def allArgsOf (r : Req) : List Arg :=
   r.args ++ r.globs.map fun sz => { wd := .x, size := 1, cnt := .lit sz }
 
-def countText (args : List Arg) (c : Cx) : String :=
+def Req.widen (r : Req) (sec : Nat) : Req :=
+  match r.areas.filter (·.sec == sec) with
+  | [] => r
+  | a :: t =>
+    let gone := t.map (·.j)
+    let keep := (List.range r.globs.length).filter fun j => !gone.contains j
+    let idx (j : Nat) : Nat := keep.idxOf (if gone.contains j then a.j else j)
+    let more (j : Nat) : Nat := (((a :: t).find? (·.j == j)).map (·.off)).getD 0
+    { r with
+      globs := keep.map fun j => if j == a.j then a.size else r.globs.getD j 0
+      gmap := r.gmap.map fun (k, j, off) => (k, idx j, off + more j)
+      areas := (r.areas.filter (·.sec != sec)).map fun b => { b with j := idx b.j }
+      merged := idx a.j :: r.merged.map idx }
+
+def Req.crossed (r : Req) (s : Seen) : Option Nat :=
+  match s.bad with
+  | none => none
+  | some (_, c, e, _) =>
+    let (i, d) := nearest c e.a
+    (r.areas.find? fun a => r.args.length + a.j == i).bind fun a =>
+      if 0 ≤ d + a.off && d + a.off + e.n ≤ a.size then some a.sec else none
+
+def settle : Nat → Req → OLifted → Seen → R (Req × OLifted × Seen)
+  | 0, r, l, s => return (r, l, s)
+  | n + 1, r, l, s =>
+    match r.crossed s with
+    | none => return (r, l, s)
+    | some sec =>
+      let wide := r.widen sec
+      match planO (askOf wide []) with
+      | .error _ => return (r, l, { s with bad := none })
+      | .ok l => do settle n wide l (← drive l (allArgsOf wide) lvls 14 160)
+
+def sizeText (r : Req) : String :=
+  String.join ((r.merged.map fun m => s!"; g{m} is a whole section of {r.globs.getD m 0} bytes, an index from one variable into the next is not seen") ++
+    (r.areas.filter (·.guess)).map fun a => s!"; no symbol gives the size of g{a.j}, {r.globs.getD a.j 0} bytes are taken")
+
+def countText (args : List Arg) (argc : Nat) (c : Cx) : String :=
   ", ".intercalate ((c.as.zip args).zipIdx.map fun ((v, a), j) =>
-    if a.size > 0 then s!"a{j} -> {match (c.bufs.find? (·.1 == j)) with | some (_, _, n) => toString n | none => "?"} bytes" else s!"a{j} = {natOf v}")
+    if a.size > 0 then s!"{bufName argc j args.length} -> {match (c.bufs.find? (·.1 == j)) with | some (_, _, n) => toString n | none => "?"} bytes" else s!"a{j} = {natOf v}")
 
 structure Verdict where
   row : String
@@ -158,14 +212,15 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) : R Verdict := do
   let fnote := if r.strangers.isEmpty && !fspecs.isEmpty then
     s!"; assumes of {", ".intercalate (fspecs.zipIdx.map fun ((_, oi, fs), k) => s!"f{k} at a{oi}+{fs.off}")}: valid pointer slots holding mapped buffers apart from writes"
     else ""
-  let lent := if allPtrs.isEmpty then "" else s!"; assumes of {", ".intercalate allPtrs}: mapped for the whole length, not past the end of the address space, apart from the function's frame and code"
+  let argc := r.args.length
+  let lent := if allPtrs.isEmpty then "" else s!"; assumes of {", ".intercalate allPtrs}: mapped for the whole length, not past the end of the address space, apart from the function's frame and code" ++ sizeText r
   let own := if l.blocks.all fun b => plain b.body then "" else "; says nothing about a run after it reads a byte of its own frame that it did not write"
   if let some (_, c, e, seed) := seen.bad then
     let (i, d) := nearest c e.a
     let t := hitText r l c e seed
     let allA := allArgsOf r
     let none_ := if t != "" then "" else if r.strangers.isEmpty then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
-    return ⟨head ++ s!"{hx (4 * e.pc)}\toutside\tinput\t{if t != "" then r.name ++ ".leaves" else ""}\t{if e.st then "store" else "load"} of {e.n} bytes at {bufName allA.length i}{if d < 0 then s!" - {-d}" else s!" + {d}"} with {countText allA c}{none_}{mark}{pac}", "", "", t⟩
+    return ⟨head ++ s!"{hx (4 * e.pc)}\toutside\tinput\t{if t != "" then r.name ++ ".leaves" else ""}\t{if e.st then "store" else "load"} of {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"} with {countText allA argc c}{none_}{sizeText r}{mark}{pac}", "", "", t⟩
   if let some _ := seen.deep then
     return ⟨head ++ s!"\toutside\tunknown\t\tloads a pointer from memory and accesses through it{mark}{pac}", "", "", ""⟩
   if r.args.any fun a => a.size > 0 && a.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer argument without a length{pac}", "", "", ""⟩
@@ -174,7 +229,7 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) : R Verdict := do
   let (s, wide, weak) ← study l allA seen
   let said := String.join ((List.range l.blocks.length).map fun h =>
     let ps := (l.names.toArray[h]!).toArray
-    s!"{r.name} {hx (4 * (l.o.u.heads.toArray[h]!).pc)} ({", ".intercalate ps.toList}): {if h == 0 then "" else factsTx ps s.facts[h]! allA.length}\n")
+    s!"{r.name} {hx (4 * (l.o.u.heads.toArray[h]!).pc)} ({", ".intercalate ps.toList}): {if h == 0 then "" else factsTx ps s.facts[h]! argc r.globs.length}\n")
   if !weak.isEmpty then return ⟨head ++ s!"{", ".intercalate (weak.map fun p => hx (4 * p))}\toutside\tunknown\t\tno relation found that keeps the access inside; {seen.runs} runs stay inside{mark}{pac}", "", said, ""⟩
   let t := (Paper.mk r.name s r.globs r.gmap).src r.strangers
   let t' := (Paper.mk r.name wide r.globs r.gmap).src r.strangers
@@ -230,6 +285,18 @@ def sealAll (out : String) (secs jobs : Nat) (rows : String) : IO String := do
     left := left.drop jobs
   return done
 
+def study1 (r : Req) (l : OLifted) : Verdict × List String :=
+  ((do
+    let (r, l, seen) ← settle (r.areas.length + 1) r l (← drive l (allArgsOf r) lvls 14 160)
+    return (← outsideRow r l seen, ← accessRows r.name (askOf r []) l (allArgsOf r) r.args.length seen) : R (Verdict × List String)).run 0x1234567).1
+
+def rowText (line : String) : String :=
+  match reqOf line with
+  | none => "bad request"
+  | some r => match planO (askOf { r with strangers := r.callees ++ r.strangers, callees := [] } []) with
+    | .error e => e.text
+    | .ok l => (study1 { r with strangers := r.callees ++ r.strangers, callees := [] } l).1.row
+
 def runAll (argv : List String) (lines : List String) : IO UInt32 := do
   let out := argv.headD "."
   let mut rows := ""
@@ -243,10 +310,7 @@ def runAll (argv : List String) (lines : List String) : IO UInt32 := do
         match planO (askOf r []) with
         | .error e => rows := rows ++ s!"{r.name}\t\toutside\tunknown\t\tnot lifted: {e.text}\n"
         | .ok l =>
-          let allA := allArgsOf r
-          let ((v, acc), _) := (do
-            let seen ← drive l allA lvls 14 160
-            return (← outsideRow r l seen, ← accessRows r.name (askOf r []) l allA seen) : R (Verdict × List String)).run 0x1234567
+          let (v, acc) := study1 r l
           rows := rows ++ String.join (acc.map (· ++ "\n")) ++ v.row ++ "\n"
           if argv.contains "facts" then IO.eprint v.facts
           for (t, e) in [(v.lean, ".lean"), (v.more, ".more")] do if t != "" then
