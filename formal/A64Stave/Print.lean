@@ -1,4 +1,6 @@
 import A64Run.Lift
+import A64Stave.PrintMark
+import A64Stave.FloatText
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -15,6 +17,11 @@ structure Src where
   callees : List String
   u : Fn
   ps : List Prog
+  loose : List (List Bool) := []
+
+def openBits : String := "the result depends on the bits of a NaN, which Stave leaves open"
+
+def offset8 : String := "a computed stack offset is not shown to be a multiple of 8"
 
 def keywords : List String :=
   ["fn", "let", "mut", "const", "static", "struct", "enum", "trait", "impl", "for", "in", "while", "loop", "if", "then",
@@ -68,16 +75,29 @@ structure Var where
   w : Width
   zeros : Nat
 
+structure Vars where
+  a : Array Var
+  k : Array Cls
+  o : Array Bool
+
+def Vars.size (vs : Vars) : Nat := vs.a.size
+def Vars.push (vs : Vars) (v : Var) (c : Cls) (o : Bool := false) : Vars := ⟨vs.a.push v, vs.k.push c, vs.o.push (o && c == .dbl)⟩
+
+def cT : Width → Cls → String
+  | .x, .dbl => "f64"
+  | w, _ => uT w
+
 structure Cx where
   pre : String
   rw : Width
   names : List String
   callees : List Callee
-  heads : List (List Width)
+  heads : List (List (Width × Cls))
   entry : Bool
   size : Nat
-
-abbrev Vars := Array Var
+  kinds : Kinds
+  marks : Marks
+  loose : List (List Bool)
 
 def litOf : E → Width → Option Nat
   | .lit n, w => some (n % 2 ^ w.bits)
@@ -85,17 +105,17 @@ def litOf : E → Width → Option Nat
   | .sx a, .w => litOf a .w
   | _, _ => none
 
-def litZeros (n : Nat) : Nat := if n % 4 == 0 then 2 else if n % 2 == 0 then 1 else 0
+def litZeros (n : Nat) : Nat := if n % 8 == 0 then 3 else if n % 4 == 0 then 2 else if n % 2 == 0 then 1 else 0
 
 def zeros (vs : Vars) : E → Nat
   | .lit n => litZeros n
-  | .var _ i => (vs[i]?.map (·.zeros)).getD 0
+  | .var _ i => (vs.a[i]?.map (·.zeros)).getD 0
   | .bin .and a b => max (zeros vs a) (zeros vs b)
   | .bin .add a b => min (zeros vs a) (zeros vs b)
   | .bin .sub a b => min (zeros vs a) (zeros vs b)
   | .bin .or a b => min (zeros vs a) (zeros vs b)
   | .bin .xor a b => min (zeros vs a) (zeros vs b)
-  | .shi .lsl a k => min 2 (zeros vs a + k)
+  | .shi .lsl a k => min 3 (zeros vs a + k)
   | .low a => zeros vs a
   | _ => 0
 
@@ -145,22 +165,37 @@ def pShi (w : Width) (x : String) (k : Nat) (o : ShiftKind) : Out String :=
     else .ok s!"(({x} >>% {k}{uT w}) | ({x} <<% {w.bits - k}{uT w}))"
 
 def pV (c : Cx) (vs : Vars) (k : Width) (i : Nat) : Out String :=
-  match vs[i]? with
+  match vs.a[i]? with
   | some v => if v.w == k then .ok s!"{c.pre}v{i}" else .error s!"variable {i} is read at the wrong width"
   | none => .error s!"variable {i} is not defined"
 
-def pE (c : Cx) (vs : Vars) : E → Width → Out String
-  | .lit n, w => .ok (lit w n)
-  | .var k i, w => do return conv k w (← pV c vs k i)
-  | .bin o a b, w => do pBin w (← pE c vs a w) (← pE c vs b w) (litOf b w) o
-  | .shi o a k, w => do pShi w (← pE c vs a w) k o
-  | .not a, w => do return s!"(~{← pE c vs a w})"
-  | .low a, w => do return conv .w w (← pE c vs a .w)
-  | .sx a, .w => pE c vs a .w
-  | .sx a, .x => do return s!"(({asS .w (← pE c vs a .w)} as i64) as% u64)"
-  | .mulh false a b, w => do return conv .x w s!"{← pE c vs a .x}.mul_hi({← pE c vs b .x})"
-  | .mulh true a b, w => do
-    return conv .x w s!"({asS .x (← pE c vs a .x)}.mul_hi({asS .x (← pE c vs b .x)}) as% u64)"
+def turn (w : Width) (has want : Cls) (opn : Bool) (s : String) : Out String :=
+  match w, has, want with
+  | .x, .dbl, .bits => if opn then .error openBits else .ok (toBitsText s)
+  | .x, .bits, .dbl => .ok (ofBitsText s)
+  | _, _, _ => .ok s
+
+def isD (vs : Vars) (w : Width) (e : E) : Bool := w == .x && kE vs.k e == some .dbl
+
+def pE (c : Cx) (vs : Vars) : E → Width → Cls → Out String
+  | .lit n, .x, .dbl => .ok (lit64 n)
+  | .lit n, w, _ => .ok (lit w n)
+  | .var .w i, w, q => do turn w .bits q false (conv .w w (← pV c vs .w i))
+  | .var .x i, .x, q => do turn .x (vs.k.getD i .bits) q (oE vs.o (.var .x i)) (← pV c vs .x i)
+  | .var .x i, .w, _ => do return conv .x .w (← turn .x (vs.k.getD i .bits) .bits (oE vs.o (.var .x i)) (← pV c vs .x i))
+  | .bin o a b, w, q => do
+    if isD vs w (.bin o a b) then
+      let x ← pE c vs a .x .dbl
+      turn .x .dbl q (oE vs.o a) (if o = .xor then s!"(-{x})" else s!"{x}.abs()")
+    else turn w .bits q false (← pBin w (← pE c vs a w .bits) (← pE c vs b w .bits) (litOf b w) o)
+  | .shi o a k, w, q => do turn w .bits q false (← pShi w (← pE c vs a w .bits) k o)
+  | .not a, w, q => do turn w .bits q false s!"(~{← pE c vs a w .bits})"
+  | .low a, w, q => do turn w .bits q false (conv .w w (← pE c vs a .w .bits))
+  | .sx a, .w, _ => pE c vs a .w .bits
+  | .sx a, .x, q => do turn .x .bits q false s!"(({asS .w (← pE c vs a .w .bits)} as i64) as% u64)"
+  | .mulh false a b, w, q => do turn w .bits q false (conv .x w s!"{← pE c vs a .x .bits}.mul_hi({← pE c vs b .x .bits})")
+  | .mulh true a b, w, q => do
+    turn w .bits q false (conv .x w s!"({asS .x (← pE c vs a .x .bits)}.mul_hi({asS .x (← pE c vs b .x .bits)}) as% u64)")
 
 def pCmp (w : Width) (x y : String) : Cmp → String
   | .eq => s!"({x} == {y})"
@@ -173,36 +208,36 @@ def pCmp (w : Width) (x y : String) : Cmp → String
 def pC (c : Cx) (vs : Vars) : Cnd → Out String
   | .tt => .ok "true"
   | .ff => .ok "false"
-  | .cmp o w a b => do return pCmp w (← pE c vs a w) (← pE c vs b w) o
+  | .cmp o w a b => do return pCmp w (← pE c vs a w .bits) (← pE c vs b w .bits) o
   | .bit w a k => do
     if k ≥ w.bits then .error s!"bit {k} of {w.bits}"
-    return s!"((({← pE c vs a w} >>% {k}{uT w}) & {lit w 1}) != {lit w 0})"
+    return s!"((({← pE c vs a w .bits} >>% {k}{uT w}) & {lit w 1}) != {lit w 0})"
   | .carry w a b => do
-    let x ← pE c vs a w
-    return s!"(({x} +% {← pE c vs b w}) < {x})"
+    let x ← pE c vs a w .bits
+    return s!"(({x} +% {← pE c vs b w .bits}) < {x})"
   | .addOv w a b => do
-    let x ← pE c vs a w
-    let y ← pE c vs b w
+    let x ← pE c vs a w .bits
+    let y ← pE c vs b w .bits
     let r := s!"({x} +% {y})"
     return s!"({asS w s!"(({x} ^ {r}) & ({y} ^ {r}))"} < 0{sT w})"
   | .subOv w a b => do
-    let x ← pE c vs a w
-    let y ← pE c vs b w
+    let x ← pE c vs a w .bits
+    let y ← pE c vs b w .bits
     let r := s!"({x} -% {y})"
     return s!"({asS w s!"(({x} ^ {y}) & ({x} ^ {r}))"} < 0{sT w})"
   | .not a => do return s!"(!{← pC c vs a})"
   | .and a b => do return s!"({← pC c vs a} & {← pC c vs b})"
   | .or a b => do return s!"({← pC c vs a} | {← pC c vs b})"
 
-def pR (c : Cx) (vs : Vars) (w : Width) : Rhs → Out String
-  | .val e => pE c vs e w
-  | .sel q a b => do return s!"{← pC c vs q}.select({← pE c vs a w}, {← pE c vs b w})"
+def pR (c : Cx) (vs : Vars) (w : Width) (q : Cls) : Rhs → Out String
+  | .val e => pE c vs e w q
+  | .sel t a b => do return s!"{← pC c vs t}.select({← pE c vs a w q}, {← pE c vs b w q})"
 
-def pArgs (c : Cx) (vs : Vars) : List (Width × E) → List Width → Out (List String)
+def pArgs (c : Cx) (vs : Vars) : List (Width × E) → List (Width × Cls) → Out (List String)
   | [], [] => .ok []
-  | (w, e) :: as, v :: ws => do
+  | (w, e) :: as, (v, q) :: ws => do
     if w != v then .error "an argument has the wrong width"
-    return (← pE c vs e w) :: (← pArgs c vs as ws)
+    return (← pE c vs e w q) :: (← pArgs c vs as ws)
   | _, _ => .error "wrong number of arguments"
 
 def pJump (c : Cx) (ind : String) (vs : Vars) (h : Nat) (as : List (Width × E)) (out : Array String) : Out (Array String) := do
@@ -210,17 +245,17 @@ def pJump (c : Cx) (ind : String) (vs : Vars) (h : Nat) (as : List (Width × E))
   let some ws := c.heads[h]? | .error s!"jump to head {h}, which does not exist"
   let xs ← pArgs c vs as ws
   let js := (xs.zip ws).zipIdx
-  let out := js.foldl (fun o ((x, w), j) => o.push s!"{ind}let t{two j}: {uT w} = {x};") out
+  let out := js.foldl (fun o ((x, w, q), j) => o.push s!"{ind}let t{two j}: {cT w q} = {x};") out
   let out := js.foldl (fun o (_, j) => o.push s!"{ind}s{h}_{two j} = t{two j};") out
   let out := if c.heads.length > 2 then out.push s!"{ind}pc = {h}u32;" else out
   return if c.entry then out else out.push s!"{ind}continue;"
 
 def z (k : Nat) : String := s!"z{two k}"
 
-def pick (i : String) : Nat → Nat → String
+def pick (i : String) (step : Nat := 1) : Nat → Nat → String
   | 0, _ => ""
-  | 1, k => z k
-  | n + 1, k => s!"({i} == {k}u64).select({z k}, {pick i n (k + 1)})"
+  | 1, k => z (k * step)
+  | n + 1, k => s!"({i} == {k}u64).select({z (k * step)}, {pick i step n (k + 1)})"
 
 def pair (a b : String) : String := s!"(({a} as u64) | (({b} as u64) <<% 32u64))"
 
@@ -242,31 +277,42 @@ def place (c : Cx) (vs : Vars) (w : Width) (off : E) : Out Place :=
 
 def pLoad (c : Cx) (ind : String) (t : Nat) (vs : Vars) (w : Width) (off : E) (out : Array String) : Out (Array String) := do
   let cells := c.size / 4
-  let to := s!"{ind}let {c.pre}v{vs.size}: {uT w} = "
+  let to := s!"{ind}let {c.pre}v{vs.size}: {cT w (c.kinds.at w off)} = "
   match ← place c vs w off, w with
   | .at k, .w => return out.push s!"{to}{z k};"
-  | .at k, .x => return out.push s!"{to}{pair (z k) (z (k + 1))};"
-  | .dyn e, .w => return (out.push s!"{ind}let i{t}: u64 = ({← pE c vs e .x} >>% 2u64);").push s!"{to}{pick s!"i{t}" cells 0};"
+  | .at k, .x => return out.push s!"{to}{if c.kinds.at w off == .dbl then z k else pair (z k) (z (k + 1))};"
+  | .dyn e, .w => return (out.push s!"{ind}let i{t}: u64 = ({← pE c vs e .x .bits} >>% 2u64);").push s!"{to}{pick s!"i{t}" 1 cells 0};"
   | .dyn e, .x =>
-    let out := out.push s!"{ind}let i{t}: u64 = ({← pE c vs e .x} >>% 2u64);"
+    if c.kinds.at w off == .dbl then
+      if zeros vs e < 3 then .error offset8
+      let out := out.push s!"{ind}let i{t}: u64 = ({← pE c vs e .x .bits} >>% 3u64);"
+      return out.push s!"{to}{pick s!"i{t}" 2 (c.size / 8) 0};"
+    let out := out.push s!"{ind}let i{t}: u64 = ({← pE c vs e .x .bits} >>% 2u64);"
     let out := out.push s!"{ind}let j{t}: u64 = (i{t} +% 1u64);"
-    return out.push s!"{to}{pair (pick s!"i{t}" cells 0) (pick s!"j{t}" cells 0)};"
+    return out.push s!"{to}{pair (pick s!"i{t}" 1 cells 0) (pick s!"j{t}" 1 cells 0)};"
 
 def pStore (c : Cx) (ind : String) (t : Nat) (vs : Vars) (w : Width) (off v : E) (out : Array String) : Out (Array String) := do
   let cells := List.range (c.size / 4)
-  let x ← pE c vs v w
+  let q := c.kinds.at w off
+  let x ← pE c vs v w q
   match ← place c vs w off, w with
   | .at k, .w => return out.push s!"{ind}{z k} = {x};"
   | .at k, .x =>
+    if q == .dbl then return out.push s!"{ind}{z k} = {x};"
     let out := out.push s!"{ind}let x{t}: u64 = {x};"
     let out := out.push s!"{ind}{z k} = (x{t} as% u32);"
     return out.push s!"{ind}{z (k + 1)} = ((x{t} >>% 32u64) as% u32);"
   | .dyn e, .w =>
-    let out := out.push s!"{ind}let i{t}: u64 = ({← pE c vs e .x} >>% 2u64);"
+    let out := out.push s!"{ind}let i{t}: u64 = ({← pE c vs e .x .bits} >>% 2u64);"
     let out := out.push s!"{ind}let x{t}: u32 = {x};"
     return cells.foldl (fun o k => o.push s!"{ind}{z k} = (i{t} == {k}u64).select(x{t}, {z k});") out
   | .dyn e, .x =>
-    let out := out.push s!"{ind}let i{t}: u64 = ({← pE c vs e .x} >>% 2u64);"
+    if q == .dbl then
+      if zeros vs e < 3 then .error offset8
+      let out := out.push s!"{ind}let i{t}: u64 = ({← pE c vs e .x .bits} >>% 3u64);"
+      let out := out.push s!"{ind}let x{t}: f64 = {x};"
+      return (List.range (c.size / 8)).foldl (fun o k => o.push s!"{ind}{z (2 * k)} = (i{t} == {k}u64).select(x{t}, {z (2 * k)});") out
+    let out := out.push s!"{ind}let i{t}: u64 = ({← pE c vs e .x .bits} >>% 2u64);"
     let out := out.push s!"{ind}let j{t}: u64 = (i{t} +% 1u64);"
     let out := out.push s!"{ind}let x{t}: u64 = {x};"
     let out := out.push s!"{ind}let y{t}: u32 = (x{t} as% u32);"
@@ -274,46 +320,87 @@ def pStore (c : Cx) (ind : String) (t : Nat) (vs : Vars) (w : Width) (off v : E)
     return cells.foldl (fun o k =>
       o.push s!"{ind}{z k} = (i{t} == {k}u64).select(y{t}, (j{t} == {k}u64).select(w{t}, {z k}));") out
 
+def fopArgs (w : Width) (g : Nat) : List (Width × Cls) :=
+  (argCls w g).map fun q => (if w == .x && (g == 6 || g == 7) then .w else .x, q)
+
+def pFop : Width → Nat → List String → Out String
+  | .x, 0, [a, b] => .ok s!"({a} + {b})"
+  | .x, 1, [a, b] => .ok s!"({a} - {b})"
+  | .x, 2, [a, b] => .ok s!"({a} * {b})"
+  | .x, 3, [a, b] => .ok s!"({a} / {b})"
+  | .x, 4, [a, b] => .ok s!"(-({a} * {b}))"
+  | .x, 5, [a, n, m] => .ok s!"{n}.fma({m}, {a})"
+  | .x, 6, [n] => .ok s!"(({n} as% i32) as f64)"
+  | .x, 7, [n] => .ok s!"({n} as f64)"
+  | .x, 8, [n] => .ok s!"(({n} as% i64) as~ f64)"
+  | .x, 9, [n] => .ok s!"({n} as~ f64)"
+  | .x, 10, [v] => .ok s!"(({v} as| i64) as% u64)"
+  | .x, 11, [v] => .ok s!"({v} as| u64)"
+  | .w, 0, [v] => .ok s!"(({v} as| i32) as% u32)"
+  | .w, 1, [v] => .ok s!"({v} as| u32)"
+  | .w, 2, [a, b] => .ok s!"({a} < {b}).select(0u32, ({a} == {b}).select(1u32, ({a} > {b}).select(2u32, 3u32)))"
+  | _, g, _ => .error s!"float operation {g} has no Stave text"
+
+def argsOf (g : A64Run.Sig) : List (Width × Cls) := g.args.zip (sigCls g)
+
+def strict (vs : Vars) : List (Width × E) → List (Width × Cls) → List Bool → Bool
+  | (_, e) :: as, (w, q) :: ws, l => (q == .dbl && isD vs w e && oE vs.o e && !l.headD false) || strict vs as ws l.tail
+  | _, _, _ => false
+
 def pCall (c : Cx) (ind : String) (vs : Vars) (total : Bool) (w : Width) (g : Nat) (as : List (Width × E))
-    (out : Array String) : Out (Array String) := do
-  if g ≥ A64Run.fbase then .error "float operations have no Stave text yet"
+    (out : Array String) : Out (Array String × Cls) := do
+  let to := s!"{ind}let {c.pre}v{vs.size}: "
+  if g ≥ A64Run.fbase then
+    let g := g - A64Run.fbase
+    let x ← pFop w g (← pArgs c vs as (fopArgs w g))
+    return (out.push s!"{to}{cT w (retCls w g)} = {x};", retCls w g)
   let some q := c.callees[g]? | .error s!"callee {g} does not exist"
   let some f := c.names[g]? | .error s!"callee {g} has no name"
   if q.sig.ret != w then .error s!"the result of {f} has the wrong width"
   if q.total != total then .error s!"the call of {f} is of the wrong kind"
-  return out.push s!"{ind}let {c.pre}v{vs.size}: {uT w} = {f}({", ".intercalate (← pArgs c vs as q.sig.args)});"
+  let xs ← pArgs c vs as (argsOf q.sig)
+  if strict vs as (argsOf q.sig) (c.loose.getD g []) then .error s!"{openBits}: {f} reads the bits of an argument"
+  return (out.push s!"{to}{cT w (resCls q.sig)} = {f}({", ".intercalate xs});", resCls q.sig)
 
-def pP (c : Cx) (ind : String) (t : Nat) (vs : Vars) (p : Prog) (out : Array String) : Out (Array String) :=
+def pP (c : Cx) (ret : Cls) (ind : String) (t : Nat) (vs : Vars) (p : Prog) (out : Array String) : Out (Array String) :=
   match p with
-  | .ret e => do return out.push s!"{ind}return {← pE c vs e c.rw};"
+  | .ret e => do return out.push s!"{ind}return {← pE c vs e c.rw ret};"
   | .bind w r k => do
-    pP c ind (t + 1) (vs.push ⟨w, rhsZeros vs r⟩) k (out.push s!"{ind}let {c.pre}v{vs.size}: {uT w} = {← pR c vs w r};")
+    let q := kBind vs.k w r
+    pP c ret ind (t + 1) (vs.push ⟨w, rhsZeros vs r⟩ q (oR vs.o r)) k
+      (out.push s!"{ind}let {c.pre}v{vs.size}: {cT w q} = {← pR c vs w q r};")
   | .ite q a b => do
     let out := out.push (s!"{ind}if {← pC c vs q} " ++ "{")
-    let out ← pP c (ind ++ "    ") (t + 1) vs a out
-    let out ← pP c (ind ++ "    ") (t + 1) vs b (out.push (ind ++ "} else {"))
+    let out ← pP c ret (ind ++ "    ") (t + 1) vs a out
+    let out ← pP c ret (ind ++ "    ") (t + 1) vs b (out.push (ind ++ "} else {"))
     return out.push (ind ++ "}")
   | .jump h as => pJump c ind vs h as out
-  | .callT w g as k => do pP c ind (t + 1) (vs.push ⟨w, 0⟩) k (← pCall c ind vs true w g as out)
-  | .callP w g as k => do pP c ind (t + 1) (vs.push ⟨w, 0⟩) k (← pCall c ind vs false w g as out)
-  | .load w off k => do pP c ind (t + 1) (vs.push ⟨w, 0⟩) k (← pLoad c ind t vs w off out)
+  | .callT w g as k => do
+    let (out, q) ← pCall c ind vs true w g as out
+    pP c ret ind (t + 1) (vs.push ⟨w, 0⟩ q (oCall w g)) k out
+  | .callP w g as k => do
+    let (out, q) ← pCall c ind vs false w g as out
+    pP c ret ind (t + 1) (vs.push ⟨w, 0⟩ q (oCall w g)) k out
+  | .load w off k => do
+    pP c ret ind (t + 1) (vs.push ⟨w, 0⟩ (c.kinds.at w off) (c.marks.at c.kinds w off)) k (← pLoad c ind t vs w off out)
   | .store w size off v k => do
     if size != c.size then .error "a store names another frame size"
-    pP c ind (t + 1) vs k (← pStore c ind t vs w off v out)
+    pP c ret ind (t + 1) vs k (← pStore c ind t vs w off v out)
 
-def params (ws : List Width) : Vars := (ws.map fun w => ⟨w, 0⟩).toArray
+def params (ws : List (Width × Cls)) (os : List Bool) : Vars :=
+  ws.zipIdx.foldl (fun vs ((w, q), i) => vs.push ⟨w, 0⟩ q (os.getD i false)) ⟨#[], #[], #[]⟩
 
-def pHead (c : Cx) (ind : String) (h : Nat) (ws : List Width) (p : Prog) (out : Array String) : Out (Array String) :=
+def pHead (c : Cx) (ret : Cls) (ind : String) (h : Nat) (ws : List (Width × Cls)) (p : Prog) (out : Array String) : Out (Array String) :=
   let c := { c with pre := s!"h{h}", entry := false }
-  pP c ind 0 (params ws) p
-    (ws.zipIdx.foldl (fun o (w, j) => o.push s!"{ind}let h{h}v{j}: {uT w} = s{h}_{two j};") out)
+  pP c ret ind 0 (params ws (c.marks.heads.getD h [])) p
+    (ws.zipIdx.foldl (fun o ((w, q), j) => o.push s!"{ind}let h{h}v{j}: {cT w q} = s{h}_{two j};") out)
 
-def pChain (c : Cx) (ind : String) : List ((List Width × Prog) × Nat) → Array String → Out (Array String)
+def pChain (c : Cx) (ret : Cls) (ind : String) : List ((List (Width × Cls) × Prog) × Nat) → Array String → Out (Array String)
   | [], out => .ok out
-  | [((ws, p), h)], out => pHead c ind h ws p out
+  | [((ws, p), h)], out => pHead c ret ind h ws p out
   | ((ws, p), h) :: hs, out => do
-    let out ← pHead c (ind ++ "    ") h ws p (out.push (s!"{ind}if pc == {h}u32 " ++ "{"))
-    let out ← pChain c (ind ++ "    ") hs (out.push (ind ++ "} else {"))
+    let out ← pHead c ret (ind ++ "    ") h ws p (out.push (s!"{ind}if pc == {h}u32 " ++ "{"))
+    let out ← pChain c ret (ind ++ "    ") hs (out.push (ind ++ "} else {"))
     return out.push (ind ++ "}")
 
 inductive Abi where
@@ -327,9 +414,14 @@ def Abi.head : Abi → String
 
 def reserved (n : String) : Bool := n == "_start" || n.startsWith "__stave"
 
-def function (s : Src) (abi : Abi := .stave) : Out String := do
-  let heads := s.u.heads.map (·.params)
-  let args := s.u.sig.args
+def zeroOf : Width → Cls → String
+  | .x, .dbl => "0.0f64"
+  | w, _ => lit w 0
+
+def functionAt (s : Src) (abi : Abi) (kinds : Kinds) (loose : List Bool) : Out String := do
+  let heads := (s.u.heads.zip kinds.heads).map fun (h, k) => h.params.zip k
+  let args := argsOf s.u.sig
+  let ret := resCls s.u.sig
   let size := s.u.size
   let name ← staveName s.name
   if abi == .c && reserved name then .error s!"name {s.name} is reserved by the compiler, extern \"C\" cannot have it"
@@ -339,20 +431,45 @@ def function (s : Src) (abi : Abi := .stave) : Out String := do
   if heads.length != s.ps.length then .error "heads and bodies differ in number"
   if heads.head? != some args then .error "the entry does not take the arguments of the function"
   if size % 4 != 0 || size > 256 then .error s!"frame of {size} bytes"
-  let c : Cx := ⟨"", s.u.sig.ret, names, s.u.callees, heads, true, size⟩
+  let c : Cx := ⟨"", s.u.sig.ret, names, s.u.callees, heads, true, size, kinds, marksOf s.u.callees kinds s.ps loose, s.loose⟩
   let some (entry, loops) := (match (heads.zip s.ps).zipIdx with | [] => none | e :: l => some (e, l)) | .error "no entry"
-  let ps := ", ".intercalate (args.zipIdx.map fun (w, i) => s!"v{i}: {uT w}")
-  let out := #[s!"{abi.head} {name}({ps}) -> {uT s.u.sig.ret} " ++ "{"]
-  let out := (List.range (size / 4)).foldl (fun o k => o.push s!"    let mut {z k}: u32 = 0u32;") out
+  let ps := ", ".intercalate (args.zipIdx.map fun ((w, q), i) => s!"v{i}: {cT w q}")
+  let out := #[s!"{abi.head} {name}({ps}) -> {cT s.u.sig.ret ret} " ++ "{"]
+  let out := (List.range (size / 4)).foldl (fun o k =>
+    if kinds.wide.contains (4 * k) then o.push s!"    let mut {z k}: f64 = 0.0f64;"
+    else if k > 0 && kinds.wide.contains (4 * (k - 1)) then o
+    else o.push s!"    let mut {z k}: u32 = 0u32;") out
   let out := loops.foldl (fun o ((ws, _), h) =>
-    ws.zipIdx.foldl (fun o (w, j) => o.push s!"    let mut s{h}_{two j}: {uT w} = {lit w 0};") o) out
+    ws.zipIdx.foldl (fun o ((w, q), j) => o.push s!"    let mut s{h}_{two j}: {cT w q} = {zeroOf w q};") o) out
   let out := if heads.length > 2 then out.push "    let mut pc: u32 = 0u32;" else out
-  let out ← pP c "    " 0 (params args) entry.1.2 out
+  let out ← pP c ret "    " 0 (params args (c.marks.heads.headD [])) entry.1.2 out
   let out ← if loops.isEmpty then pure out
     else do
-      let out ← pChain c "        " loops (out.push "    loop {")
+      let out ← pChain c ret "        " loops (out.push "    loop {")
       pure (out.push "    }")
   return "\n".intercalate (out.push "}").toList ++ "\n"
+
+def functionWith (s : Src) (abi : Abi := .stave) : Out (String × List Bool) :=
+  let area := areaOf s.u.size s.ps
+  let kinds a := kindsOf s.u.sig s.u.callees (s.u.heads.map (·.params)) s.ps a
+  let plain := kinds ⟨[], false⟩
+  let wide := kinds area
+  let all := (sigCls s.u.sig).map (· == .dbl)
+  let tight := all.map fun _ => false
+  let grow (k : Kinds) := all.zipIdx.foldl (fun l (d, i) => if d && (functionAt s abi k (l.set i true)).toOption.isSome then l.set i true else l) tight
+  let part (k : Kinds) := do
+    discard <| functionAt s abi k tight
+    let l := grow k
+    return (← functionAt s abi k l, l)
+  let full (k : Kinds) := do return (← functionAt s abi k all, all)
+  match full plain with
+  | .ok r => .ok r
+  | .error e =>
+    if !e.startsWith openBits then .error e
+    else if wide.dbl.isEmpty then part plain
+    else [full wide, part plain].foldr (fun a b => if a.isOk then a else b) (part wide)
+
+def function (s : Src) (abi : Abi := .stave) : Out String := (functionWith s abi).map (·.1)
 
 def package (l : List Src) (abi : Abi := .stave) : Out String := do
   let mut seen : List String := []

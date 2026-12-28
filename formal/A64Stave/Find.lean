@@ -79,7 +79,7 @@ def trace (c : Ctx) (spot : Bid) : Nat → Prog → St → List St
   | 0, _, _ => []
   | fuel + 1, p, st =>
     let step (st : St) (i : Inst) (is : List Inst) : List St :=
-      match valT c.M.tab st.D st.I i with
+      match valT c.fl c.M.tab st.D st.I i with
       | .ok v => trace c spot fuel p (st.next is i.res v)
       | .error _ => []
     let into (t : Ir.Target) (p : Prog) : List St :=
@@ -89,25 +89,25 @@ def trace (c : Ctx) (spot : Bid) : Nat → Prog → St → List St
     match need c p st with
     | .bad _ => []
     | .step k st' => trace c spot fuel k st'
-    | .want w t z k =>
+    | .want q w t z k =>
       match st.is with
       | i :: is =>
         match i.op with
-        | .call _ => trace c spot fuel k (st.skip w t z)
+        | .call _ => trace c spot fuel k (st.skip q w t z)
         | _ =>
-          match valT c.M.tab st.D st.I i with
-          | .ok v => if T.beq t v then trace c spot fuel k (st.hit w t z is i.res) else trace c spot fuel p (st.next is i.res v)
+          match valT c.fl c.M.tab st.D st.I i with
+          | .ok v => if T.beq t v then trace c spot fuel k (st.hit q w t z is i.res) else trace c spot fuel p (st.next is i.res v)
           | .error _ => []
       | [] =>
         match st.t with
         | .br t => into t p
-        | _ => trace c spot fuel k (st.skip w t z)
+        | _ => trace c spot fuel k (st.skip q w t z)
     | .rest =>
       match st.is with
       | i :: is =>
         match i.op, p with
-        | .call _, .callT w _ _ k => trace c spot fuel k (st.ans w is i.res)
-        | .call _, .callP w _ _ k => trace c spot fuel k (st.ans w is i.res)
+        | .call _, .callT w g _ k => trace c spot fuel k (st.ans (ansC c g) w is i.res)
+        | .call _, .callP w g _ k => trace c spot fuel k (st.ans (ansC c g) w is i.res)
         | _, _ => step st i is
       | [] =>
         match st.t with
@@ -162,7 +162,7 @@ def whereCell (seen : Vid → Bool) (ents : List St) (k : Nat) : Cl :=
         | some (v, _) => .at v
         | none => .off
 
-def Cert.find (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List Prog) (callees : List FnId) : Except Why Cert := do
+def Cert.find (fl : Bool) (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List Prog) (callees : List FnId) : Except Why Cert := do
   if u.size % 4 != 0 || u.size > 256 then throw (.size u.size)
   let fuel := 100000
   let params := u.heads.map (·.params)
@@ -175,17 +175,19 @@ def Cert.find (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List Prog) (callees 
   let cyc (b : Bid) : Bool := reaches b b
   let live (b : Bid) : Bool := b == 0 || reaches 0 b
   let head := ids.find? fun b => cyc b && ids.any fun a => live a && !cyc a && (ss.getD a []).contains b
-  let joins := ids.filter fun b => b != 0 && live b && !cyc b && ((bs[b]?.map fun x => !x.params.isEmpty).getD false) && ids.all fun a => !(cyc a && reaches a b)
+  let joins := ids.filter fun b => b != 0 && live b && !cyc b && ids.all fun a => !(cyc a && reaches a b)
   let withPc := params.length > 2
   let decl := declared params withPc
   let ent := decl.filter (written withPc (ps.take 1))
-  let kind (p : Place) : Nat := match p with
+  let kind (p : Place) (k : Ir.Key) : Bool := match p with
     | .par h j => match (params[h]?.getD [])[j]? with
-      | some w => (un w).id
-      | none => 9
-    | _ => K.u32.id
+      | some w => keyIs .bits w k || (fl && keyIs .dbl w k)
+      | none => false
+    | _ => keyIs .bits .w k
   let fits (b : Bid) : Bool := match bs[b]? with
-    | some x => ((x.params.drop (x.params.length - ent.length)).map fun p => (kOf M.tab (some p.2)).map K.id) == ent.map fun p => some (kind p)
+    | some x =>
+      let xs := if ent.isEmpty then x.params else x.params.drop (x.params.length - ent.length)
+      xs.length == ent.length && (xs.zip ent).all fun (x, p) => kind p (M.tab.types.key x.2)
     | none => false
   let joins := joins.filter fits
   let join := joins.find? fun b => joins.all fun a => a == b || reaches a b
@@ -206,21 +208,22 @@ def Cert.find (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List Prog) (callees 
   let at' := (← zip false (if inn.isEmpty then none else head) inn) ++ (← zip (n != 0) (if inn.length - cells.length == decl.length then none else join) ent)
   let get (p : Place) : Option Vid := (at'.find? (·.1 == p)).map (·.2)
   let zs ← if n == 0 then pure [] else do
-    let c := ctxOf M f u ⟨callees, params.drop 1 |>.map fun _ => ⟨spot, [], []⟩, fuel⟩
+    let c := ctxOf fl M f u ⟨callees, params.drop 1 |>.map fun _ => ⟨spot, [], []⟩, fuel⟩
     let some b := bs[0]? | throw .types
     let ws := params.headD []
-    let I := bindT b.params (ws.zipIdx.map fun (w, j) => mv w j) .nil
+    let I := bindT b.params (ws.zipIdx.map fun (w, j) => mvC ((argK fl u.sig).getD j .bits) w j) .nil
     let ents := trace c spot fuel (ps.headD (.ret (.lit 0)))
-      ⟨ws.length, parsAt 0 ws, .nil, I, List.replicate n (some (zero .u32)), b.insts.toList, b.term, []⟩
+      ⟨ws.length, parsAt (fun j => (argK fl u.sig).getD j .bits) 0 ws, .nil, I, List.replicate n (some (zero .u32)), b.insts.toList, b.term, []⟩
     let region := (ids.filter fun b => b == spot || reaches spot b).flatMap fun b => match bs[b]? with
       | some x => usedBy x
       | none => []
     pure <| (List.range n).map fun k => match get (.cell k) with
       | some v => Cl.at v
       | none => if put k && head.isSome then .off else whereCell (fun v => region.contains v) ents k
+  let dbls := bs.toList.flatMap fun x => x.params.filterMap fun p => if isF64 (M.tab.types.key p.2) then some p.1 else none
   let sites ← (params.zipIdx.drop 1).mapM fun (ws, h) => do
     let locs ← (List.range ws.length).mapM fun j => match get (.par h j) with
-      | some v => .ok (v, Loc.par j)
+      | some v => .ok (v, if dbls.contains v then Loc.dbl j else Loc.par j)
       | none => .error (Why.jump h)
     let pc := if withPc then (get .pc).toList.map fun v => (v, Loc.lit .u32 (Int.ofNat h)) else []
     return ⟨spot, locs ++ pc, zs⟩

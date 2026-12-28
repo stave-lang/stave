@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+import os, struct, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(HERE, '..', '..', 'A64Run'), os.path.join(HERE, '..', '..', 'A64Stave')]
+import lift, objects
+
+ADRP, ADD, LDST64, LDST128, CALL = 275, 277, 286, 299, 283
+RET, LDR_D1, LDR_D2, LDR_X1, LDR_Q1, ADD_X0 = 0xd65f03c0, 0xfd400001, 0xfd400002, 0xf9400001, 0x3dc00001, 0x91000000
+PAGE0, PAGE1 = 0x90000000, 0x90000001
+LOCAL, GLOBAL, WEAK, UNIQUE = 0, 1, 2, 10
+RO, RW = 2, 3
+
+
+def table(names):
+    out, at = b'\0', {'': 0}
+    for n in names:
+        if n not in at:
+            at[n] = len(out)
+            out += n.encode() + b'\0'
+    return out, at
+
+
+def elf(words, data, relocs, symbols, moved=()):
+    syms = [('', 0, 0, 0, 0), ('f', 0x12, 1, 0, 4 * len(words))] + symbols
+    rel = b''.join(struct.pack('<QQq', 4 * i, (s + 2) << 32 | k, a) for i, k, s, a in relocs)
+    late = b''.join(struct.pack('<QQq', o, 1 << 32 | 257, 0) for o in moved)
+    names, at = table([s[0] for s in syms])
+    tab = b''.join(struct.pack('<IBBHQQ', at[n], i, 0, x, v, z) for n, i, x, v, z in syms)
+    secs = [('', 0, 0, b'', 0, 0, 0, 0), ('.text', 1, 6, struct.pack(f'<{len(words)}I', *words), 0, 0, 4, 0)]
+    secs += [(n, 1, fl, b, 0, 0, al, 0) for n, fl, b, al in data]
+    n = len(secs)
+    secs += [('.rela.text', 4, 0, rel, n + 1, 1, 8, 24), ('.symtab', 2, 0, tab, n + 2, 1, 8, 24), ('.strtab', 3, 0, names, 0, 0, 1, 0)]
+    if moved:
+        secs.append(('.rela.rodata', 4, 0, late, n + 1, 2, 8, 24))
+    heads, hat = table([s[0] for s in secs] + ['.shstrtab'])
+    secs.append(('.shstrtab', 3, 0, heads, 0, 0, 1, 0))
+    body, rows = b'', b''
+    for name, kind, flags, b, link, info, align, ent in secs:
+        body += b'\0' * (-len(body) % 16)
+        rows += struct.pack('<IIQQQQIIQQ', hat[name], kind, flags, 0, 64 + len(body), len(b), link, info, align, ent)
+        body += b
+    head = b'\x7fELF\x02\x01\x01' + b'\0' * 9 + struct.pack('<HHIQQQIHHHHHH', 1, 183, 1, 0, 0, 64 + len(body), 0, 64, 0, 0, 64, len(secs), len(secs) - 1)
+    return head + body + rows
+
+
+HALF, TWO = struct.pack('<d', 0.5), struct.pack('<d', -2.0)
+ROD = [('.rodata.cst8', RO, HALF + TWO, 8)]
+SEC = [('', 3, 2, 0, 0)]
+ONE = [PAGE0, LDR_D1, RET]
+
+
+def pair(add=0, late=None, second=LDST64):
+    return [(0, ADRP, 0, add), (1, second, 0, add if late is None else late)]
+
+
+def named(bind, section, kind=1):
+    return [('k', bind << 4 | kind, section, 0, 8)]
+
+
+CASES = {
+    'first': (elf(ONE, ROD, pair(), SEC), ['%page:0:0', '%ldrd:1:0:0', 'd65f03c0', '=3fe0000000000000']),
+    'second': (elf(ONE, ROD, pair(8), SEC), ['%page:0:0', '%ldrd:1:0:0', 'd65f03c0', '=c000000000000000']),
+    'both': (elf([PAGE0, PAGE1, LDR_D1, LDR_D2 | 1 << 5, RET], ROD, [(0, ADRP, 0, 0), (1, ADRP, 0, 8), (2, LDST64, 0, 0), (3, LDST64, 0, 8)], SEC),
+             ['%page:0:0', '%page:1:1', '%ldrd:1:0:0', '%ldrd:2:1:1', 'd65f03c0', '=3fe0000000000000', '=c000000000000000']),
+    'shared': (elf([PAGE0, LDR_D1, LDR_D2, RET], ROD, [*pair(), (2, LDST64, 0, 0)], SEC),
+               ['%page:0:0', '%ldrd:1:0:0', '%ldrd:2:0:0', 'd65f03c0', '=3fe0000000000000']),
+    'other pair': (elf(ONE, ROD, pair(0, 8), SEC), ['%page:0:0', '%ldrd:1:0:1', 'd65f03c0', '=3fe0000000000000', '=c000000000000000']),
+    'global': (elf(ONE, ROD, pair(), named(GLOBAL, 2)), ['%page:0:0', '%ldrd:1:0:0', 'd65f03c0', '=3fe0000000000000']),
+    'writable': (elf(ONE, [('.data', RW, HALF, 8)], pair(), SEC), ['!write:.data'] * 2 + ['d65f03c0']),
+    'relro': (elf(ONE, [('.data.rel.ro', RW, HALF, 8)], pair(), SEC), ['!write:.data.rel.ro'] * 2 + ['d65f03c0']),
+    'address': (elf(ONE, ROD, pair(), SEC, [0]), ['!moved:.rodata.cst8'] * 2 + ['d65f03c0']),
+    'address half': (elf(ONE, ROD, pair(), SEC, [4]), ['!moved:.rodata.cst8'] * 2 + ['d65f03c0']),
+    'address beside': (elf(ONE, ROD, pair(), SEC, [8]), ['%page:0:0', '%ldrd:1:0:0', 'd65f03c0', '=3fe0000000000000']),
+    'weak': (elf(ONE, ROD, pair(), named(WEAK, 2)), ['!other:k'] * 2 + ['d65f03c0']),
+    'unique': (elf(ONE, ROD, pair(), named(UNIQUE, 2)), ['!other:k'] * 2 + ['d65f03c0']),
+    'two undefined': (elf([PAGE0, LDR_D1, PAGE1, LDR_D2 | 1 << 5, RET], ROD, [*pair(), (2, ADRP, 1, 0), (3, LDST64, 1, 0)], [('k', GLOBAL << 4, 0, 0, 0), ('q', GLOBAL << 4, 0, 0, 0)]),
+                      ['!other:k'] * 2 + ['!other:q'] * 2 + ['d65f03c0']),
+    'undefined': (elf(ONE, ROD, pair(), named(GLOBAL, 0, 0)), ['!other:k'] * 2 + ['d65f03c0']),
+    'common': (elf(ONE, ROD, pair(), named(GLOBAL, 0xfff2)), ['!other:k'] * 2 + ['d65f03c0']),
+    'past the end': (elf(ONE, ROD, pair(16), SEC), ['!wide:.rodata.cst8+0x10'] * 2 + ['d65f03c0']),
+    'before the start': (elf(ONE, ROD, pair(-8), SEC), ['!wide:.rodata.cst8+-0x8'] * 2 + ['d65f03c0']),
+    'misaligned': (elf(ONE, ROD, pair(4), SEC), ['!wide:.rodata.cst8+0x4'] * 2 + ['d65f03c0']),
+    'loose section': (elf(ONE, [('.rodata', RO, HALF, 4)], pair(), SEC), ['!wide:.rodata'] * 2 + ['d65f03c0']),
+    'general register': (elf([PAGE0, LDR_X1, RET], ROD, pair(), SEC), ['!wide:.rodata.cst8'] * 2 + ['d65f03c0']),
+    'sixteen bytes': (elf([PAGE0, LDR_Q1, RET], ROD, pair(second=LDST128), SEC), ['!wide:.rodata.cst8'] * 2 + ['d65f03c0']),
+    'table': (elf([PAGE0, ADD_X0, LDR_D1, RET], ROD, pair(second=ADD), SEC), ['!table:.rodata.cst8'] * 2 + ['fd400001', 'd65f03c0']),
+}
+
+
+def main():
+    bad = 0
+    with tempfile.TemporaryDirectory() as d:
+        for name, (image, want) in CASES.items():
+            path = os.path.join(d, 'a.o')
+            with open(path, 'wb') as f:
+                f.write(image)
+            one = lift.slots(lift.Obj(path), 'f')[0]
+            program = objects.Program([path], objects.Types(None))
+            two = program.slots(program.pick('f', path))[0]
+            if one != want or two != want:
+                bad += 1
+                print(f'{name}: wanted {want}, lift.py {one}, objects.py {two}')
+    print(f'{len(CASES)} objects, {bad} wrong')
+    raise SystemExit(1 if bad else 0)
+
+
+if __name__ == '__main__':
+    main()

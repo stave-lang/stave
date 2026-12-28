@@ -1,4 +1,4 @@
-import A64Run.Lift
+import A64Run.Slots
 
 set_option autoImplicit false
 
@@ -50,18 +50,24 @@ def Stop.text : Stop → String
   | .vector pc w => s!"word {hexW w} {place pc} stores a vector register: only a constant into the function's own stack frame is lifted"
   | .badHead pc h => s!"the values at the jump {place pc} do not fit block {h}"
   | .badCall pc => s!"call {place pc}: an argument without a known value, or a callee that does not fit the frame"
+  | .badData pc => s!"load of a constant {place pc}: its address does not come from one adrp of the same constant on every way to this place"
   | .outside pc => s!"the code runs past its end {place pc}"
   | .fuel => "too many blocks"
 
 def Stop.pc : Stop → Nat
   | .unmodeled pc _ | .unsupported pc _ | .unknownValue pc _ | .badFlags pc | .badFrame pc | .badReturn pc _ | .badTarget pc _
-  | .vector pc _ | .dmem pc _ | .float pc _ | .badHead pc _ | .badCall pc | .outside pc => pc
+  | .vector pc _ | .dmem pc _ | .float pc _ | .badHead pc _ | .badCall pc | .badData pc | .outside pc => pc
   | .fuel => 0
 
 def oddText (t : String) : String :=
   match t.splitOn ":" with
   | ["!tail", n] => s!"a jump to {n}: a tail call, or a part that the compiler put elsewhere"
   | ["!data", n] => s!"the address of {n}: data outside the function"
+  | ["!table", n] => s!"the address of {n} is computed (add): a table, a string or an array; only single 8-byte constants that go into a d register are read"
+  | ["!wide", n] => s!"{n} is not one 8-byte constant that lies on a multiple of 8 inside its section and is loaded into a d register: no other data outside the function is read"
+  | ["!write", n] => s!"{n} is in a writable section: its bytes can change"
+  | ["!moved", n] => s!"the bytes of {n} hold an address that the linker fills in"
+  | ["!other", n] => s!"{n} is defined in another file, or can be replaced by one"
   | ["!call"] => "a call to a place without a function symbol"
   | _ => s!"relocation {(t.drop 1).toString}"
 

@@ -15,6 +15,7 @@ structure Item where
   src : Print.Src
   total : Bool
   notes : List String
+  loose : List Bool
 
 def hexNat? (s : String) : Option Nat :=
   if s.isEmpty then none
@@ -25,10 +26,17 @@ def hexNat? (s : String) : Option Nat :=
 def width? : String → Option Width
   | "w" => some .w
   | "x" => some .x
+  | "d" => some .x
   | _ => none
 
-def slot? (s : String) : Option Slot :=
-  if s.startsWith "@" then ((s.drop 1).toString.toNat?).map .call
+def placesOf (l : List String) : List Nat :=
+  if l.contains "d" then
+    (l.foldl (fun (o, x, d) a => if a == "d" then (o ++ [d], x, d + 1) else (o ++ [x], x + 1, d)) (([] : List Nat), 0, 64)).1
+  else []
+
+def slot? (s : String) : Option A64Run.Slot :=
+  if let some d := dataSlot? s then some d
+  else if s.startsWith "@" then ((s.drop 1).toString.toNat?).map .call
   else ((hexNat? s).filter (· < 2 ^ 32)).map fun n => .word (BitVec.ofNat 32 n)
 
 def cyclic (ps : List Prog) : Bool := Id.run do
@@ -49,8 +57,8 @@ def wideRet (B : List (Nat × Nat)) : Prog → Bool
   | .load w _ k => wideRet (B ++ [(0, full w)]) k
   | .store _ _ _ _ k => wideRet B k
 
-def cuts (code : List Slot) (args : List Width) (cs : List Callee) : Bool :=
-  match Plan.plan code args .x cs with
+def cuts (code : List A64Run.Slot) (args : List Width) (cs : List Callee) (locs : List Nat) (data : List (BitVec 64)) : Bool :=
+  match Plan.plan code args .x cs (locs := locs) (data := data) with
   | .ok l => (l.bodies.zip (l.u.heads.map (·.params))).any fun (p, ws) => wideRet (ws.map fun w => (0, full w)) p
   | .error _ => false
 
@@ -61,7 +69,10 @@ def readFn (done : List Item) (bad : List (String × String)) : List String → 
       .error s!"name {text} is already the name of {d.src.name}"
     let some n := argc.toNat? | .error "bad request"
     let some args := (rest.take n).mapM width? | .error "bad argument type"
+    let locs := placesOf (rest.take n)
+    let fret := ret == "d"
     let some ret := width? ret | .error "bad result type"
+    if (locs.any fun k => k = 8 ∨ k = 72) ∨ (locs = [] ∧ args.length > 8) then .error "arguments on the stack"
     let rest := rest.drop n
     let some cc := (rest.headD "").toNat? | .error "bad request"
     let callees := (rest.drop 1).take cc
@@ -71,14 +82,14 @@ def readFn (done : List Item) (bad : List (String × String)) : List String → 
       | none => .error (match bad.find? (·.1 == g) with
         | some (_, w) => s!"callee {g} is refused: {w}"
         | none => s!"callee {g} is refused")
-    let some code := raw.mapM slot? | .error (oddsText raw)
+    let some code := (raw.filter (!isDatum ·)).mapM slot? | .error (oddsText raw)
     let cs := ds.map fun d => ⟨d.src.u.sig, d.total⟩
-    match Plan.plan code args ret cs with
+    match Plan.plan code args ret cs (locs := locs) (fret := fret) (data := dataOf raw) with
     | .error e => .error e.text
     | .ok l =>
-      let notes := (if ret == .w && cuts code args cs then ["result cut to 32 bits"] else []) ++
+      let notes := (if ret == .w && cuts code args cs locs (dataOf raw) then ["result cut to 32 bits"] else []) ++
         (if l.bodies.any indexed then [s!"its local arrays share {l.u.size} bytes in the model and in the text: an index past the end of one that stays inside them is not refused, see --safety"] else [])
-      return ⟨⟨name, callees, l.u, l.bodies⟩, l.total && !cyclic l.bodies, notes⟩
+      return ⟨⟨name, callees, l.u, l.bodies, ds.map (·.loose)⟩, l.total && !cyclic l.bodies, notes, []⟩
   | _ => .error "bad request"
 
 end A64Stave.PrintMain
@@ -97,8 +108,8 @@ def main (argv : List String) : IO UInt32 := do
     match (l.splitOn " ").filter (· ≠ "") with
     | "fn" :: rest =>
       let name := rest.headD "?"
-      match (do let i ← readFn done whys rest; let t ← A64Stave.Print.function i.src abi; return (i, t)) with
-      | .ok (i, _) =>
+      match (do let i ← readFn done whys rest; let t ← A64Stave.Print.functionWith i.src abi; return { i with loose := t.2 }) with
+      | .ok i =>
         done := i :: done
         good := i.src :: good
         err.putStrLn s!"{name} printed heads {i.src.ps.length} calls {i.src.callees.length} frame {i.src.u.size} total {i.total} exact {i.src.u.sig.exact}"

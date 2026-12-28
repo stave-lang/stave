@@ -1,4 +1,4 @@
-import A64Run.Loop
+import A64Stave.FloatOp
 import IrCode.Rules
 import IrCode.Words
 
@@ -67,6 +67,13 @@ inductive T where
   | sel (c a b : T)
   | wide (k l : K) (a b : T)
   | hi (k : K) (a b : T)
+  | flit (n : Nat)
+  | dbl (i : Nat)
+  | raw (a : T)
+  | ofB (a : T)
+  | fop (i : FI) (a b c : T)
+  | vs (t : Nat) (k : Bool) (a : T)
+  | vb (t u : Nat) (k : Bool) (a : T)
   deriving Repr
 
 def wid : Width → Nat
@@ -87,6 +94,13 @@ def T.beq : T → T → Bool
   | .sel c a b, .sel c' a' b' => T.beq c c' && (T.beq a a' && T.beq b b')
   | .wide k l a b, .wide k' l' a' b' => Nat.beq k.id k'.id && (Nat.beq l.id l'.id && (T.beq a a' && T.beq b b'))
   | .hi k a b, .hi k' a' b' => Nat.beq k.id k'.id && (T.beq a a' && T.beq b b')
+  | .flit n, .flit n' => Nat.beq n n'
+  | .dbl i, .dbl i' => Nat.beq i i'
+  | .raw a, .raw a' => T.beq a a'
+  | .ofB a, .ofB a' => T.beq a a'
+  | .fop i a b c, .fop i' a' b' c' => Nat.beq i.id i'.id && (T.beq a a' && (T.beq b b' && T.beq c c'))
+  | .vs t k a, .vs t' k' a' => Nat.beq t t' && ((k == k') && T.beq a a')
+  | .vb t u k a, .vb t' u' k' a' => Nat.beq t t' && (Nat.beq u u' && ((k == k') && T.beq a a'))
   | _, _ => false
 
 inductive Tr (α : Type) where
@@ -108,6 +122,8 @@ def Tr.push {α : Type} : Nat → Tr α → Nat → α → Tr α
 def T.hash : Nat → T → Nat
   | _, .lit k z => z.natAbs * 5 + k.id
   | _, .var w i => i * 2 + wid w
+  | _, .flit n => n % 8191
+  | _, .dbl i => i * 2 + 1
   | 0, _ => 1
   | n + 1, .tot o k a b => (T.hash n a * 7 + T.hash n b * 3 + o.id) * 5 + k.id
   | n + 1, .cast k a => T.hash n a * 11 + k.id
@@ -115,6 +131,11 @@ def T.hash : Nat → T → Nat
   | n + 1, .sel c a b => T.hash n c * 17 + T.hash n a * 5 + T.hash n b
   | n + 1, .wide k _ a b => T.hash n a * 19 + T.hash n b * 3 + k.id
   | n + 1, .hi k a b => T.hash n a * 23 + T.hash n b * 3 + k.id
+  | n + 1, .raw a => T.hash n a * 29
+  | n + 1, .ofB a => T.hash n a * 31
+  | n + 1, .fop i a b _ => (T.hash n a * 7 + T.hash n b * 3) * 19 + i.id
+  | n + 1, .vs _ _ a => T.hash n a * 37
+  | n + 1, .vb _ _ _ a => T.hash n a * 41
 
 abbrev Defs := Tr (T × T)
 abbrev IEnv := Tr (Nat × Option T)
@@ -169,6 +190,9 @@ def MEnv.put (S : MEnv) (s : Slot) : MEnv := Tr.push depth S s.i s
 def T.atom : T → Bool
   | .lit _ _ => true
   | .var _ _ => true
+  | .flit _ => true
+  | .dbl _ => true
+  | .raw a => T.atom a
   | _ => false
 
 def foldEq : T → T
@@ -290,6 +314,125 @@ def xC (S : MEnv) (D : Defs) : Cnd → Option T
   | .not c => (xC S D c).map fun c => bin D .not .bool c (zero .u64)
   | .and a b => (xC S D a).bind fun a => (xC S D b).map fun b => bin D .and .bool a b
   | .or a b => (xC S D a).bind fun a => (xC S D b).map fun b => bin D .or .bool a b
+
+def nilT : T := .lit .bool 0
+
+def f1 (D : Defs) (i : FI) (a : T) : T := fold D (.fop i a nilT nilT)
+def f2 (D : Defs) (i : FI) (a b : T) : T := fold D (.fop i a b nilT)
+def f3 (D : Defs) (i : FI) (a b c : T) : T := fold D (.fop i a b c)
+
+def isF : T → Bool
+  | .dbl _ => true
+  | .flit n => Nat.blt n 0x10000000000000000
+  | .ofB _ => true
+  | .fop i _ _ _ => isF64 i.out
+  | .sel _ a b => isF a && isF b
+  | _ => false
+
+def litF : T → Option T
+  | .lit .u64 (.ofNat n) => bif Nat.blt n 0x10000000000000000 then some (.flit n) else none
+  | _ => none
+
+def signOf (o : O) (k : K) : T → Option FI
+  | .lit .u64 (.ofNat n) =>
+    bif Nat.beq o.id O.xor.id && (Nat.beq k.id K.u64.id && Nat.beq n 0x8000000000000000) then some .neg
+    else bif Nat.beq o.id O.and.id && (Nat.beq k.id K.u64.id && Nat.beq n 0x7fffffffffffffff) then some .abs
+    else none
+  | _ => none
+
+def coreF : T → Option T
+  | .raw f => bif isF f then some f else none
+  | .lit .u64 (.ofNat n) => bif Nat.blt n 0x10000000000000000 then some (.flit n) else none
+  | _ => none
+
+def halfF : T → T → Option T
+  | .cast .u32 x, b => match b with
+    | .cast .u32 (.tot .shr .u64 y (.lit .u64 (.ofNat 32))) => bif T.beq x y then coreF x else none
+    | _ => none
+  | .lit .u32 (.ofNat a), b => match b with
+    | .lit .u32 (.ofNat b) => bif Nat.blt a 0x100000000 && Nat.blt b 0x100000000 then some (.flit (b * 0x100000000 + a)) else none
+    | _ => none
+  | .sel c a b, t => match t with
+    | .sel d p q => bif T.beq c d then (halfF a p).bind fun x => (halfF b q).map fun y => .sel c x y else none
+    | _ => none
+  | _, _ => none
+
+def pairF : T → Option T
+  | .tot .or .u64 (.cast .u64 a) (.tot .shl .u64 (.cast .u64 b) (.lit .u64 (.ofNat 32))) => halfF a b
+  | _ => none
+
+def asF (D : Defs) : T → Option T
+  | .raw a => bif isF a then some a else none
+  | .tot o k a b => match signOf o k b with
+    | some i => (asF D a).map fun a => f1 D i a
+    | none => (pairF (.tot o k a b)).map (fold D)
+  | .sel c a b => match asF D a, asF D b with
+    | some x, some y => some (fold D (.sel c x y))
+    | some x, none => (litF b).map fun y => fold D (.sel c x y)
+    | none, some y => (litF a).map fun x => fold D (.sel c x y)
+    | none, none => none
+  | _ => none
+
+def argF (D : Defs) (t : T) : T :=
+  match asF D t with
+  | some f => f
+  | none => match litF t with
+    | some f => f
+    | none => fold D (.ofB t)
+
+def toC (fl : Bool) (D : Defs) (c : Cls) (t : T) : T :=
+  match fl, c with
+  | true, .dbl => argF D t
+  | _, _ => t
+
+def rawT (a : T) : T :=
+  match a with
+  | .flit n => .lit .u64 (.ofNat n)
+  | a => .raw a
+
+def infT : T → T
+  | .fop .div (.flit a) (.flit b) c =>
+    bif Nat.beq b 0 then
+      bif Nat.beq a 0x3ff0000000000000 then .flit 0x7ff0000000000000
+      else bif Nat.beq a 0xbff0000000000000 then .flit 0xfff0000000000000
+      else .fop .div (.flit a) (.flit b) c
+    else .fop .div (.flit a) (.flit b) c
+  | t => t
+
+def mvC : Cls → Width → Nat → T
+  | .dbl, .x, i => .dbl (Nat.add i 64)
+  | _, w, i => mv w i
+
+def slC : Cls → Width → Nat → T
+  | .dbl, .x, i => .raw (.dbl (Nat.add i 64))
+  | _, w, i => mv w i
+
+def cmpE (D : Defs) (a b : T) : T :=
+  fold D (.sel (f2 D .lt a b) (lit .u32 0) (fold D (.sel (f2 D .eq a b) (lit .u32 1) (fold D (.sel (f2 D .gt a b) (lit .u32 2) (lit .u32 3))))))
+
+def onW (a : Width × T) (r : Cls × T) : Option (Cls × T) :=
+  match a.1 with
+  | .w => some r
+  | .x => none
+
+def fopE (D : Defs) (w : Width) (g : Nat) (as : List (Width × T)) : Option (Cls × T) :=
+  match w, as, g with
+  | .x, [a, b], 0 => some (.dbl, f2 D .add (argF D a.2) (argF D b.2))
+  | .x, [a, b], 1 => some (.dbl, f2 D .sub (argF D a.2) (argF D b.2))
+  | .x, [a, b], 2 => some (.dbl, f2 D .mul (argF D a.2) (argF D b.2))
+  | .x, [a, b], 3 => some (.dbl, f2 D .div (argF D a.2) (argF D b.2))
+  | .x, [a, b], 4 => some (.dbl, f1 D .neg (f2 D .mul (argF D a.2) (argF D b.2)))
+  | .x, [a, b, c], 5 => some (.dbl, f3 D .fma (argF D b.2) (argF D c.2) (argF D a.2))
+  | .x, [a], 6 => onW a (.dbl, f1 D .exact (signed D .w a.2))
+  | .x, [a], 7 => onW a (.dbl, f1 D .exact a.2)
+  | .x, [a], 8 => some (.dbl, f1 D .round (signed D .x a.2))
+  | .x, [a], 9 => some (.dbl, f1 D .round a.2)
+  | .x, [a], 10 => some (.bits, fold D (.cast .u64 (f1 D (.sat true .x) (argF D a.2))))
+  | .x, [a], 11 => some (.bits, f1 D (.sat false .x) (argF D a.2))
+  | .w, [a], 0 => some (.bits, fold D (.cast .u32 (f1 D (.sat true .w) (argF D a.2))))
+  | .w, [a], 1 => some (.bits, f1 D (.sat false .w) (argF D a.2))
+  | .w, [a, b], 2 => some (.bits, cmpE D (argF D a.2) (argF D b.2))
+  | _, _, _ => none
 
 def xR (S : MEnv) (D : Defs) : Rhs → Width → Option T
   | .val e, w => xE S D e w

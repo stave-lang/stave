@@ -8,6 +8,7 @@ import objects
 
 MAIN = '''import std.env;
 import std.io;
+import std.mem;
 import std.num;
 import {name}.ops;
 
@@ -23,6 +24,10 @@ fn word(i: usize) -> u64 {{
 
 fn half(i: usize) -> u32 {{
     return word(i) as% u32;
+}}
+
+fn real(i: usize) -> f64 {{
+    return mem.f64_from_bits(word(i));
 }}
 
 fn run(which: u64, i: usize) -> u64 {{
@@ -52,19 +57,22 @@ def functions(text):
 
 
 def entry(name, args, ret):
-    if {*args, ret} <= {'u32', 'u64'}:
+    same = ('u32', 'u64', 'f64')
+    if {*args, ret} <= {*same}:
         return ''
     word = {'w': 'u32', 'x': 'u64'}
-    call = ', '.join(f'p{i}' if t in ('u32', 'u64') else f'(p{i} as% {word[objects.KIND[t]]})' for i, t in enumerate(args))
-    value = f'{name}({call})' + ('' if ret in ('u32', 'u64') else f' as% {ret}')
+    call = ', '.join(f'p{i}' if t in same else f'(p{i} as% {word[objects.KIND[t]]})' for i, t in enumerate(args))
+    value = f'{name}({call})' + ('' if ret in same else f' as% {ret}')
     return f'pub fn {name}_typed({", ".join(f"p{i}: {t}" for i, t in enumerate(args))}) -> {ret} {{\n    return {value};\n}}\n'
 
 
 def driver(name, text):
     arms = ''
     for k, (f, args, ret) in enumerate(functions(text)):
-        call = ', '.join(({'u64': 'word', 'u32': 'half'}.get(t, '(word') + f'(i + {j}usize)' + ('' if t in ('u64', 'u32') else f' as% {t})')) for j, t in enumerate(args))
-        arms += f'    if which == {k}u64 {{\n        return ops.{f}({call})' + {'u64': '', 'u32': ' as u64'}.get(ret, ' as% u64') + ';\n    }\n'
+        read = {'u64': 'word', 'u32': 'half', 'f64': 'real'}
+        call = ', '.join(read.get(t, '(word') + f'(i + {j}usize)' + ('' if t in read else f' as% {t})') for j, t in enumerate(args))
+        value = f'mem.f64_bits(ops.{f}({call}))' if ret == 'f64' else f'ops.{f}({call})' + {'u64': '', 'u32': ' as u64'}.get(ret, ' as% u64')
+        arms += f'    if which == {k}u64 {{\n        return {value};\n    }}\n'
     return MAIN.format(name=name, arms=arms)
 
 

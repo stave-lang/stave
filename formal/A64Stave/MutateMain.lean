@@ -22,10 +22,20 @@ def mOp : Op → Option Op
   | .total .le => some (.total .lt)
   | .total .gt => some (.total .ge)
   | .total .ge => some (.total .gt)
+  | .arith .add => some (.arith .sub)
+  | .arith .sub => some (.arith .add)
+  | .arith .mul => some (.arith .div)
+  | .arith .div => some (.arith .mul)
+  | .arith .neg => some (.flt .abs)
+  | .flt .abs => some (.arith .neg)
+  | .cast .exact => some (.cast .round)
+  | .cast .round => some (.cast .exact)
+  | .cast .sat => some (.cast .wrap)
   | _ => none
 
 def mOpnd : Opnd → List Opnd
   | .int z t => [.int (z + 1) t]
+  | .float w n => [.float w (n + 1), .float w (n ^^^ 0x8000000000000000)]
   | .val (v + 1) => [.val v]
   | _ => []
 
@@ -176,6 +186,7 @@ def main (a : List String) : IO UInt32 := do
     let mut ir : Tally := {}
     let mut model : Tally := {}
     let mut fns := 0
+    let mut skipped := 0
     for (n, r) in liftAll ls.flatten do
       let .ok i := r | continue
       let u := i.d.lifted.u
@@ -187,7 +198,26 @@ def main (a : List String) : IO UInt32 := do
       let ps := i.d.lifted.bodies
       let some f := idOf M (pre ++ irName n) | continue
       let gs := i.callees.filterMap fun c => idOf M (pre ++ irName c)
-      let .ok c := Cert.find M f u ps gs | continue
+      if isF [] i then
+        if !i.callees.isEmpty then
+          skipped := skipped + 1
+          continue
+        let .ok (c, k) := findF M f u ps gs [] | continue
+        fns := fns + 1
+        let test (M : Ir.Module) (ps : List A64Run.Prog) : Except Why Unit := do
+          let _ ← runK true M f u ps c
+          if markOk u ps gs.length k.callees k.loose k.heads then .ok () else .error (.nan "")
+        for (t, bi, b, M') in mModule M f do
+          let r := test M' ps
+          ir := ir.add t r
+          if let .ok _ := r then
+            if let some a := M.block? f bi then IO.println s!"  ir {n} b{bi} {t}: {diffOf a b}"
+        for (t, h, q, ps') in mProgs ps do
+          let r := test M ps'
+          model := model.add t r
+          if let .ok _ := r then IO.println s!"  model {n} head {h} {t}: {(repr (ps[h]?)).pretty 100000} -> {(repr q).pretty 100000}"
+        continue
+      let .ok c := Cert.find false M f u ps gs | continue
       let .ok _ := run M f u ps c | continue
       fns := fns + 1
       for (k, bi, b, M') in mModule M f do
@@ -199,7 +229,7 @@ def main (a : List String) : IO UInt32 := do
         let r := run M f u ps' c
         model := model.add k r
         if let .ok _ := r then IO.println s!"  model {n} head {h} {k}: {(repr (ps[h]?)).pretty 100000} -> {(repr q).pretty 100000}"
-    IO.println s!"{step}: {fns} functions"
+    IO.println s!"{step}: {fns} functions, {skipped} with floats and a callee not tried"
     IO.println (ir.show "ir")
     IO.println (model.show "model")
     return 0

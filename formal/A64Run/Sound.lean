@@ -249,6 +249,7 @@ theorem lowOf_ok {ρ : Env} {rv : RV} {v v' : BitVec 128} (h : v'.setWidth 64 = 
   | init k => exact h.trans hv
   | frame k => trivial
   | ptr k s e => trivial
+  | page i => trivial
   | junk => trivial
 
 theorem fres_ok {ρ : Env} {n : Nat} {t : State} {w : Width} {r : BitVec w.bits} {v : BitVec 128}
@@ -260,9 +261,9 @@ theorem fres_ok {ρ : Env} {n : Nat} {t : State} {w : Width} {r : BitVec w.bits}
     exact h
 
 theorem callI_ok (hu : Setup img base callee u C s0) {k : Nat → St → Res} (hk : Cont u base C s0 k)
-    {ρ : Env} {st : St} {m : Mem} {s : State} {pc g : Nat} {p : Prog}
+    {ρ : Env} {st : St} {m : Mem} {s : State} {pc g : Nat} {p : Prog} {data : Nat → BitVec 64}
     (h : callI u pc st g (k (pc + 1)) = .ok p) (hr : Rel u s0 ρ st m s) (hpc : s.pc = pcOf base pc)
-    (hslot : SlotAt img callee (pcOf base pc) (.call g)) : Out u base C s0 1 ρ st.n m p s := by
+    (hslot : SlotAt img callee data (pcOf base pc) (.call g)) : Out u base C s0 1 ρ st.n m p s := by
   have hcore := hr.core ρ (Agree.refl _ _)
   have hal : s.pc.toNat % 4 = 0 := by rw [hpc]; exact pc_aligned hu.al pc
   obtain ⟨w, imm, h1, h2, h3⟩ := hslot
@@ -446,6 +447,96 @@ theorem callI_ok (hu : Setup img base callee u C s0) {k : Nat → St → Res} (h
           simp only [Prog.run, onTop_eq]
     · cases h
 
+theorem page_ok (hu : Setup img base callee u C s0) {k : Nat → St → Res} (hk : Cont u base C s0 k)
+    {ρ : Env} {st : St} {m : Mem} {s : State} {pc key : Nat} {rd : Reg} {p : Prog} {data : Nat → BitVec 64}
+    (h : k (pc + 1) { st with regs := putR st.regs rd.toNat (.page pc) } = .ok p) (hr : Rel u s0 ρ st m s)
+    (hpc : s.pc = pcOf base pc) (hslot : SlotAt img callee data (pcOf base pc) (.page rd key)) : Out u base C s0 1 ρ st.n m p s := by
+  have hal : s.pc.toNat % 4 = 0 := by rw [hpc]; exact pc_aligned hu.al pc
+  obtain ⟨w, imm, h1, h2, _⟩ := hslot
+  have hload := word_loaded h1 (loaded hu (hr.core ρ (Agree.refl _ _)))
+  rw [← hpc] at hload
+  have hval : pageAt s0 pc = pageOf s.pc + (imm.signExtend 64 <<< 12) := by
+    unfold pageAt
+    rw [hu.entry, word_loaded h1 hu.code, Option.bind_some, h2, hpc]
+  refine goes_ok hk (next1_word hal hload h2) (write_pc _ _ _ _) hpc
+    ⟨_, ρ, p, m, h, ⟨fun ρ' hρ => ?_, hr.zone.of_mem (write_mem _ _ _ _)⟩, fun _ _ => rfl⟩
+  have hcore := hr.core ρ' hρ
+  refine hcore.of_same ?_ ?_ (hcore.vec.put (write_vregs _ _ _ _) _ _) ((write_sp _ _ _ _).trans hcore.sp) hcore.spLe
+    (write_mem _ _ _ _) rfl
+  · exact regs_put hcore.regs (fun _ => hval.symm) (fun k => gpr_write _ _ _ _ _)
+  · show FlagsNz _ _ (s.writeGpr _ _ _).nzcv
+    rw [write_nzcv]
+    exact hcore.fl
+
+theorem page_low (a : BitVec 64) : pageOf a + (a &&& 0xfff#64) = a := by
+  unfold pageOf
+  rw [BitVec.add_eq_or_of_and_eq_zero]
+  · rw [← BitVec.and_or_distrib_left]
+    show a &&& BitVec.allOnes 64 = a
+    exact BitVec.and_allOnes
+  · rw [BitVec.and_assoc, ← BitVec.and_assoc (~~~0xfff#64), BitVec.and_comm (~~~0xfff#64), BitVec.and_assoc a]
+    simp
+
+theorem dataI_ok (hu : Setup img base callee u C s0) {data : Nat → BitVec 64} (hpl : Placed img base u.code callee data)
+    (hval : Holds img u.data data) {k : Nat → St → Res} (hk : Cont u base C s0 k)
+    {ρ : Env} {st : St} {m : Mem} {s : State} {pc key : Nat} {rt rn : Reg} {p : Prog}
+    (h : dataI u pc st rt rn key (k (pc + 1)) = .ok p) (hr : Rel u s0 ρ st m s) (hpc : s.pc = pcOf base pc)
+    (hslot : SlotAt img callee data (pcOf base pc) (.loadD rt rn key)) : Out u base C s0 1 ρ st.n m p s := by
+  have hcore := hr.core ρ (Agree.refl _ _)
+  have hal : s.pc.toNat % 4 = 0 := by rw [hpc]; exact pc_aligned hu.al pc
+  obtain ⟨w, imm, h1, h2, h3, h4⟩ := hslot
+  have hload := word_loaded h1 (loaded hu hcore)
+  rw [← hpc] at hload
+  unfold dataI at h
+  split at h
+  · rename_i i v hreg hv
+    split at h
+    · rename_i hc
+      obtain ⟨hkey, hrn⟩ := hc
+      have hrn' : rn.toNat < 31 := by
+        have h5 : rn.toNat ≠ 31 := fun c => hrn (BitVec.eq_of_toNat_eq c)
+        have := rn.isLt
+        omega
+      have hpage : pageAt s0 i = pageOf (data key) := by
+        unfold pageKey at hkey
+        split at hkey
+        · rename_i rd k' hs
+          cases hkey
+          obtain ⟨w', imm', g1, g2, g3⟩ := hpl i _ hs
+          unfold pageAt
+          rw [hu.entry, word_loaded g1 hu.code, Option.bind_some, g2]
+          exact g3
+        · cases hkey
+      have hbase : s.readGprSp rn .x = pageOf (data key) := by
+        have h5 := hcore.regs rn.toNat hrn'
+        rw [hreg] at h5
+        rw [← hpage, ← (show gpr s rn.toNat = pageAt s0 i from h5)]
+        unfold State.readGprSp gpr
+        rw [dite_eq_left hrn', dite_eq_left hrn']
+        rfl
+      have hread : readMem s .x (data key) = some v := by
+        have h5 := ld64_shift img s 0#64 (data key) v (hval key v hv)
+          (fun x b hx => by rw [BitVec.zero_add]; exact loaded hu hcore x b hx)
+        rwa [BitVec.zero_add] at h5
+      have hne : (rn == Reg.sp) = false := beq_eq_false_iff_ne.2 hrn
+      have haddr : evalAddr s .x (.unsignedOff rn imm) = .ok (data key, none) := by
+        simp only [evalAddr, hne, Bool.and_false, Bool.false_and, Bool.false_eq_true, ite_false, hbase]
+        rw [show imm.setWidth 64 <<< MemWidth.scale .x = data key &&& 0xfff#64 from h4, page_low]
+      have hexec : execDM s (.ldr rt (.unsignedOff rn imm)) = some (advance (putD s rt v)) := by
+        simp only [execDM, haddr, hread, Option.map_some]
+        rfl
+      have hlit (ρ' : Env) : VOk ρ' s0 (.full (.lit v.toNat)) (v.setWidth 128) := by
+        show v.setWidth 128 = BitVec.ofNat 128 v.toNat
+        apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+      have hrel : Rel u s0 ρ { st with regs := putR st.regs (vkey rt) (.full (.lit v.toNat)) } m (putD s rt v) :=
+        ⟨fun ρ' hρ => dreg_write (hr.core ρ' hρ) rt (hlit ρ') st.n, hr.zone.of_mem rfl⟩
+      refine Out.after (a := 1) (next1_dm hal hload h2 h3 hexec) (hk (pc + 1) _ p ρ m _ h (hrel.pc _) ?_) fun _ => rfl
+      show s.pc + 4#64 = _
+      rw [hpc, pc_next]
+    · cases h
+  · cases h
+
 theorem lift_ok (hu : Setup img base callee u C s0) (f : Nat) : ∀ (first : Bool) (pc : Nat) (st : St) (p : Prog) (ρ : Env) (m : Mem)
     (s : State), lift u (jumpTo u.heads) f first pc st = .ok p → Rel u s0 ρ st m s → s.pc = pcOf base pc →
     Out u base C s0 (if first = true then 1 else 0) ρ st.n m p s := by
@@ -459,6 +550,7 @@ theorem lift_ok (hu : Setup img base callee u C s0) (f : Nat) : ∀ (first : Boo
       · exact .inr h1
     have hk : Cont u base C s0 (lift u (jumpTo u.heads) f false) := fun pc st p ρ m s h hr hpc => ih false pc st p ρ m s h hr hpc
     have hcore := hr.core ρ (Agree.refl _ _)
+    obtain ⟨data, hpl, hval⟩ := hu.placed
     unfold lift at h
     split at h
     · rename_i j hj
@@ -473,10 +565,14 @@ theorem lift_ok (hu : Setup img base callee u C s0) (f : Nat) : ∀ (first : Boo
     · split at h
       · cases h
       · rename_i g hg
-        exact weak (callI_ok hu hk h hr hpc (hu.placed pc _ hg))
+        exact weak (callI_ok hu hk h hr hpc (hpl pc _ hg))
+      · rename_i rd k' hg
+        exact weak (page_ok hu hk h hr hpc (hpl pc _ hg))
+      · rename_i rt rn k' hg
+        exact weak (dataI_ok hu hpl hval hk h hr hpc (hpl pc _ hg))
       · rename_i w hw
         have hal : s.pc.toNat % 4 = 0 := by rw [hpc]; exact pc_aligned hu.al pc
-        have hload := word_loaded (show wordAt img (pcOf base pc) = some w from hu.placed pc _ hw) (loaded hu hcore)
+        have hload := word_loaded (show wordAt img (pcOf base pc) = some w from hpl pc _ hw) (loaded hu hcore)
         rw [← hpc] at hload
         split at h
         · rename_i hd

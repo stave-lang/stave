@@ -1,4 +1,5 @@
 import A64Stave.Frame
+import A64Stave.FloatTerm
 import A64Stave.Check
 
 set_option autoImplicit false
@@ -21,10 +22,10 @@ theorem kOf_eq {B : Tables} {t : Option Ir.Ty} {k : K} (h : kOf B t = some k) : 
   | none => cases h
   | some t => exact K.of_eq h
 
-def IOk (V : Env) (e : Names) (I : IEnv) : Prop := ∀ v t, IEnv.get I v = some t → e.val v = t.den V
+def IOk (V : VE) (e : Names) (I : IEnv) : Prop := ∀ v t, IEnv.get I v = some t → e.val v = t.den V
 
 section
-variable {F : Ir.Fixed} {B : Tables} {V : Env} {e : Names} {I : IEnv} (hI : IOk V e I)
+variable {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I : IEnv} (hI : IOk V e I)
 include hI
 
 theorem opndT_ok {o : Opnd} {t : T} (h : opndT B I o = some t) : e.opnd F B o = t.den V := by
@@ -36,6 +37,7 @@ theorem opndT_ok {o : Opnd} {t : T} (h : opndT B I o = some t) : e.opnd F B o = 
     show (B.types.key _).val _ = _
     rw [K.of_eq h1]
     exact (lit_den _ _).symm
+  · cases h; rfl
   · cases h
 
 theorem opndsT_ok : ∀ {os : List Opnd} {ts : List T}, opndsT B I os = some ts → os.map (e.opnd F B) = ts.map (T.den V)
@@ -72,7 +74,7 @@ end
 
 section
 
-theorem IOk.bindO {F : Ir.Fixed} {B : Tables} {V : Env} {e₀ : Names} {J : IEnv} (hJ : IOk V e₀ J) :
+theorem IOk.bindO {F : Ir.Fixed} {B : Tables} {V : VE} {e₀ : Names} {J : IEnv} (hJ : IOk V e₀ J) :
     ∀ {ps : List (Vid × Ir.Ty)} {os : List Opnd} {e : Names} {I : IEnv}, IOk V e I →
       IOk V (Names.bind ps (os.map (e₀.opnd F B)) e) (bindO B J ps os I)
   | [], _, _, _, h => h
@@ -82,7 +84,7 @@ theorem IOk.bindO {F : Ir.Fixed} {B : Tables} {V : Env} {e₀ : Names} {J : IEnv
 end
 
 section
-variable {V : Env}
+variable {V : VE}
 
 theorem ranged_un {w : Width} {a : T} (h : ranged (un w) a = true) : ∃ y : BitVec w.bits, a.den V = U y := by
   unfold ranged at h
@@ -292,13 +294,249 @@ theorem act_get0 {F : Ir.Fixed} {B : Tables} {m : Ir.Mem} {fill : Ir.Raw} {ty : 
   rw [h]
   rfl
 
-theorem valT_ok {F : Ir.Fixed} {B : Tables} {V : Env} {e : Names} {I : IEnv} {D : Defs} (hI : IOk V e I) (hD : DefsOk V D)
-    {i : Inst} {t : T} (h : valT B D I i = .ok t) (m : Ir.Mem) (fill : Ir.Raw) :
+theorem isI64_eq {k : Ir.Key} (h : isI64 k = true) : k = kI := by
+  unfold isI64 at h
+  split at h
+  · rfl
+  · cases h
+
+theorem isU64_eq {k : Ir.Key} (h : isU64 k = true) : k = .int false .w64 := by
+  unfold isU64 at h
+  split at h
+  · rfl
+  · cases h
+
+theorem plain_int {k : Ir.Key} (h : isI64 k.plain = true) : k.val 0 = .int 0 := by
+  cases k <;> first | rfl | exact absurd h (by decide) | (cases h)
+
+structure FI.Fits (op : Ir.Op) (k : Ir.Key) (ks : List Ir.Key) (i : FI) : Prop where
+  op : op = i.op
+  keys : k :: ks = i.keys
+  len : ks.length = i.arity
+
+theorem FI.of_ok {op : Ir.Op} {k : Ir.Key} {ks : List Ir.Key} {i : FI} (h : FI.of op k ks = some i) : FI.Fits op k ks i := by
+  unfold FI.of at h
+  split at h
+  · obtain ⟨q, e⟩ := bif_some h
+    clear h
+    rw [Bool.and_eq_true] at q
+    cases e; cases isF64_eq q.1; cases isF64_eq q.2; exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨q, e⟩ := bif_some h
+    clear h
+    simp only [Bool.and_eq_true] at q
+    cases e; cases isF64_eq q.1; cases isF64_eq q.2.1; cases isF64_eq q.2.2; exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨q, e⟩ := bif_some h
+    clear h
+    simp only [Bool.and_eq_true] at q
+    cases e; cases isF64_eq q.1; cases isF64_eq q.2.1; cases isF64_eq q.2.2; exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨q, e⟩ := bif_some h
+    clear h
+    simp only [Bool.and_eq_true] at q
+    cases e; cases isF64_eq q.1; cases isF64_eq q.2.1; cases isF64_eq q.2.2; exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨q, e⟩ := bif_some h
+    clear h
+    simp only [Bool.and_eq_true] at q
+    cases e; cases isF64_eq q.1; cases isF64_eq q.2.1; cases isF64_eq q.2.2; exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨q, e⟩ := bif_some h
+    clear h
+    rw [Bool.and_eq_true] at q
+    cases e; cases isF64_eq q.1; cases isF64_eq q.2; exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨q, e⟩ := bif_some h
+    clear h
+    simp only [Bool.and_eq_true] at q
+    cases e; cases isF64_eq q.1; cases isF64_eq q.2.1; cases isF64_eq q.2.2.1; cases isF64_eq q.2.2.2; exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨q, e⟩ := bif_some h
+    clear h
+    rw [Bool.and_eq_true] at q
+    cases isF64_eq q.1; cases isF64_eq q.2
+    split at e <;> cases e <;> exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨q, e⟩ := bif_some h
+    clear h
+    rw [Bool.and_eq_true] at q
+    cases e; cases isF64_eq q.1; cases isI64_eq q.2; exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨q, e⟩ := bif_some h
+    clear h
+    rw [Bool.and_eq_true] at q
+    cases e; cases isF64_eq q.1; cases isI64_eq q.2; exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨q, e⟩ := bif_some h
+    clear h
+    cases isF64_eq q
+    split at e <;> cases e <;> exact ⟨rfl, rfl, rfl⟩
+  · cases h
+
+theorem load_read {B : Ir.Types} {t : Ir.Ty} {i : FI} (h : B.key t = i.out) (r : Ir.Raw) : B.load t r = readK i.out r := by
+  show Ir.Types.decode B (B.keys.size + 1) t r 0 = _
+  unfold Ir.Types.decode
+  rw [h]
+  cases i <;> try rfl
+  rename_i s w
+  cases w <;> rfl
+
+theorem act_lanes {F : Ir.Fixed} {B : Tables} {m : Ir.Mem} {fill : Ir.Raw} {op : Ir.Op} {ty : Option Ir.Ty} {tys : List (Option Ir.Ty)} {as : List Val}
+    (h : exactOp B op ty tys = false) (ht : op.mayTrap = false) : Ir.act F B m fill op ty tys as =
+      .val (some (B.types.load (ty.getD 0) (F.pure op (B.types.key (ty.getD 0) :: (Ir.Code.keys B tys).map Ir.Key.plain) as))) m := by
+  have hp : B.types.param op (ty.getD 0) (Ir.Code.keys B tys) = true := by
+    unfold exactOp at h
+    rw [Bool.not_eq_false'] at h
+    exact h
+  refine (ite_eq_left hp).trans ?_
+  unfold Ir.Fixed.lanes
+  dsimp only
+  rw [ht]
+  rfl
+
+theorem load_vec {B : Ir.Types} {t u n : Nat} (h : B.key t = .vec u n) (hs : (B.lay t).size = 16) (r : Ir.Raw) : B.load t r = .bits (r.at 0 16) := by
+  show Ir.Types.decode B (B.keys.size + 1) t r 0 = _
+  unfold Ir.Types.decode
+  rw [h]
+  dsimp only
+  rw [hs]
+
+theorem vec2_ok {B : Tables} {t u : Nat} (h : vec2 B t = some u) : B.types.key t = .vec u 2 ∧ (B.types.lay t).size = 16 := by
+  unfold vec2 at h
+  split at h
+  · rename_i u' n hk
+    obtain ⟨q, e⟩ := bif_some h
+    clear h
+    rw [Bool.and_eq_true] at q
+    cases e
+    cases Nat.eq_of_beq_eq_true q.1
+    exact ⟨hk, Nat.eq_of_beq_eq_true q.2⟩
+  · cases h
+
+theorem valV_ok {B : Tables} {V : VE} {e : Names} {I : IEnv} {D : Defs} (hD : DefsOk V D) (hI : IOk V e I) (hO : FloatsOk B.types V.F) {i : Inst} {t : T}
+    (hx : exactOp B i.op i.ty i.tys = false) (h : valV B D I i = some t) (m : Ir.Mem) (fill : Ir.Raw) :
+    i.op ≠ .slot ∧ Ir.act V.F B m fill i.op i.ty i.tys (i.args.map (e.opnd V.F B)) = .val (some (t.den V)) m := by
+  obtain ⟨res, op, ty, args, tys, site⟩ := i
+  unfold valV at h
+  split at h
+  · rename_i s a h1 h2 h3
+    dsimp only at h1 h2 h3 hx h ⊢
+    subst h1 h2 h3
+    simp only [Option.bind_eq_some_iff] at h
+    obtain ⟨p, h4, u, h5, h6⟩ := h
+    obtain ⟨k1, k2⟩ := vec2_ok h5
+    refine ⟨nofun, ?_⟩
+    rw [act_lanes hx rfl, load_vec k1 k2, List.map_cons, List.map_nil, opndT_ok hI h4, k1]
+    cases hf : isF64 (B.types.key s) <;> rw [hf] at h6
+    · obtain ⟨h7, h8⟩ := bif_some h6
+      cases h8
+      show Ir.Act.val (some (.bits ((V.F.pure _ [_, (B.types.key s).plain] _).at 0 16))) m = _
+      rw [isU64_eq h7]
+      rfl
+    · cases h6
+      show Ir.Act.val (some (.bits ((V.F.pure _ [_, (B.types.key s).plain] _).at 0 16))) m = _
+      rw [isF64_eq hf]
+      rfl
+  · rename_i s a h1 h2 h3
+    dsimp only at h1 h2 h3 hx h ⊢
+    subst h1 h2 h3
+    split at h
+    · rename_i t0 k p u t' h4 h5 h6
+      obtain ⟨h7, h8⟩ := bif_some h
+      cases h8
+      cases Nat.eq_of_beq_eq_true h7
+      obtain ⟨k1, k2⟩ := vec2_ok h5
+      obtain ⟨k3, k4⟩ := vec2_ok h6
+      refine ⟨nofun, ?_⟩
+      rw [act_lanes hx rfl, load_vec k1 k2, List.map_cons, List.map_nil, opndT_ok hI h4, k1]
+      show Ir.Act.val (some (.bits ((V.F.pure _ [_, (B.types.key s).plain] _).at 0 16))) m = _
+      rw [k3]
+      rfl
+    · cases h
+  · rename_i s j a j' h1 h2 h3
+    dsimp only at h1 h2 h3 hx h ⊢
+    subst h1 h2 h3
+    split at h
+    · rename_i t0 u p u' h4 h5
+      obtain ⟨h7, h8⟩ := bif_some h
+      cases h8
+      simp only [Bool.and_eq_true] at h7
+      obtain ⟨c1, c2, c3, c4, c5, c6, c7⟩ := h7
+      cases Nat.eq_of_beq_eq_true c1
+      obtain ⟨k1, _⟩ := vec2_ok h5
+      obtain ⟨x, hx'⟩ := isF_ok (V := V) c2
+      refine ⟨nofun, ?_⟩
+      have hl : ∀ r, B.types.load (ty.getD 0) r = U (dOut r) := fun r => (load_read (i := .sat false .x) (isU64_eq c3) r).trans (read_ux r)
+      rw [act_lanes hx rfl, hl, List.map_cons, List.map_cons, List.map_nil, opndT_ok hI h4]
+      show Ir.Act.val (some (U (dOut (V.F.pure _ [B.types.key (ty.getD 0), (B.types.key s).plain, (B.types.key j).plain] [_, (B.types.key j').val 0])))) m = _
+      rw [isU64_eq c3, k1, isI64_eq c6, plain_int c7]
+      show Ir.Act.val (some (U (dOut (V.F.pure _ _ [.bits ((V.F.pure _ _ [.bits ((V.F.pure _ _ [p.den V]).at 0 16)]).at 0 16), _])))) m = .val (some ((rawT p).den V)) m
+      rw [rawT_ok _ c2, show (T.raw p).den V = U (unF (p.den V)) from rfl, hx', unF_F64]
+      exact congrArg (fun v => Ir.Act.val (some (U v)) m) (hO.bitsTo t0 u (isF64_eq c5) (isU64_eq c4) x)
+    · rename_i t0 u p u' h4 h5
+      obtain ⟨h7, h8⟩ := bif_some h
+      cases h8
+      simp only [Bool.and_eq_true] at h7
+      obtain ⟨c1, c2, c3, c4, c5, c6, c7⟩ := h7
+      cases Nat.eq_of_beq_eq_true c1
+      obtain ⟨k1, _⟩ := vec2_ok h5
+      obtain ⟨x, hx'⟩ := ranged_un (V := V) (w := .x) c2
+      refine ⟨nofun, ?_⟩
+      have hl : ∀ r, B.types.load (ty.getD 0) r = F64 (dOut r) := fun r => (load_read (i := .add) (isF64_eq c3) r).trans (bits_F64 r)
+      rw [act_lanes hx rfl, hl, List.map_cons, List.map_cons, List.map_nil, opndT_ok hI h4]
+      show Ir.Act.val (some (F64 (dOut (V.F.pure _ [B.types.key (ty.getD 0), (B.types.key s).plain, (B.types.key j).plain] [_, (B.types.key j').val 0])))) m = _
+      rw [isF64_eq c3, k1, isI64_eq c6, plain_int c7]
+      show Ir.Act.val (some (F64 (dOut (V.F.pure _ _ [.bits ((V.F.pure _ _ [.bits ((V.F.pure _ _ [p.den V]).at 0 16)]).at 0 16), _])))) m =
+        .val (some ((argF D p).den V)) m
+      rw [hx', argF_ok hD hO hx']
+      exact congrArg (fun v => Ir.Act.val (some (F64 v)) m) (hO.bitsOf u t0 (isF64_eq c4) (isU64_eq c5) x)
+    · cases h
+  · cases h
+
+theorem valF_ok {fl : Bool} {B : Tables} {V : VE} {e : Names} {I : IEnv} {D : Defs} (hI : IOk V e I) (hD : DefsOk V D)
+    (hO : fl = true → FloatsOk B.types V.F) {i : Inst} {t : T} (hx : exactOp B i.op i.ty i.tys = false) (h : valF fl B D I i = .ok t)
+    (m : Ir.Mem) (fill : Ir.Raw) :
+    i.op ≠ .slot ∧ Ir.act V.F B m fill i.op i.ty i.tys (i.args.map (e.opnd V.F B)) = .val (some (t.den V)) m := by
+  unfold valF at h
+  split at h
+  · rename_i f hf
+    obtain ⟨h1, h2, h3⟩ := FI.of_ok hf
+    split at h
+    · rename_i ts ht
+      cases hl : Nat.beq ts.length f.arity <;> rw [hl] at h <;> cases h
+      have hl := Nat.eq_of_beq_eq_true hl
+      have ho : B.types.key (i.ty.getD 0) = f.out := by
+        unfold FI.out
+        rw [← h2]
+        rfl
+      have hm : i.op.mayTrap = false := by rw [h1]; cases f <;> rfl
+      refine ⟨by rw [h1]; cases f <;> nofun, ?_⟩
+      have hi (t : T) : (inf fl t).den V = t.den V := by
+        cases fl with
+        | false => rfl
+        | true => exact infT_ok (hO rfl) t
+      rw [act_lanes hx hm, load_read ho, hi, fold_ok hD, h2, opndsT_ok hI ht]
+      show Ir.Act.val (some (readK f.out (V.F.pure i.op f.keys (ts.map (T.den V))))) m =
+        .val (some (readK f.out (V.F.pure f.op f.keys (List.take f.arity [_, _, _])))) m
+      rw [h1]
+      congr 4
+      have ha : f.arity = 1 ∨ f.arity = 2 ∨ f.arity = 3 := by cases f <;> simp [FI.arity]
+      rcases ha with ha | ha | ha <;> rw [ha] at hl ⊢
+      · match ts, hl with
+        | [a], _ => rfl
+      · match ts, hl with
+        | [a, b], _ => rfl
+      · match ts, hl with
+        | [a, b, c], _ => rfl
+    · cases h
+  · split at h
+    · rename_i u hu
+      cases h
+      obtain ⟨h1, h2⟩ := bif_some hu
+      have h3 := valV_ok hD hI (hO h1) hx h2 m fill
+      rw [fold_ok hD]
+      exact h3
+    · cases h
+
+theorem valT_ok {fl : Bool} {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I : IEnv} {D : Defs} (hF : V.F = F) (hI : IOk V e I) (hD : DefsOk V D)
+    (hO : fl = true → FloatsOk B.types V.F) {i : Inst} {t : T} (h : valT fl B D I i = .ok t) (m : Ir.Mem) (fill : Ir.Raw) :
     i.op ≠ .slot ∧ Ir.act F B m fill i.op i.ty i.tys (i.args.map (e.opnd F B)) = .val (some (t.den V)) m := by
+  subst hF
   obtain ⟨res, op, ty, args, tys, site⟩ := i
   unfold valT at h
   cases he : exactOp B op ty tys with
-  | false => rw [he] at h; cases h
+  | false => rw [he] at h; exact valF_ok hI hD hO he h m fill
   | true =>
     rw [he] at h
     dsimp only [Bool.cond_true] at h

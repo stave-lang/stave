@@ -115,7 +115,7 @@ private theorem glue32 (v : BitVec 64) :
       show 8 * 3 + (i - 24) = i by omega]
     simp [show ¬ i < 24 by omega, show i - 24 < 32 by omega]
 
-private theorem glue64 (v : BitVec 64) :
+theorem glue64 (v : BitVec 64) :
     (((v >>> 32).setWidth 32).setWidth 64 <<< 32) ||| (v.setWidth 32).setWidth 64 = v := by
   apply BitVec.eq_of_getLsbD_eq
   intro i hi

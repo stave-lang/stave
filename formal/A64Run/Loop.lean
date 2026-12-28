@@ -148,10 +148,10 @@ theorem entry_at {img : Mem} {base : BitVec 64} {u : Fn} {ps : List Prog} {s0 : 
     simp
 
 theorem mk_setup {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : Fn} {ps : List Prog} {C : Calls} {s0 : State}
-    (hc : u.check ps = true) (hpl : Placed img base u.code callee) (hcal : CalleesOk img callee u C)
+    (hc : u.check ps = true) (hpl : ∃ data, Placed img base u.code callee data ∧ Holds img u.data data) (hcal : CalleesOk img callee u C)
     (hf : FloatOk C) (hp : Pre img base u.sig.depth s0) : Setup img base callee u C s0 := by
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := shape_ok (check_ok hc).1
-  exact ⟨hpl, hp.code, hp.apart, hp.pcAligned, h6, h8, hcal, ⟨hp.spAligned, hp.stack, h4, h3, h5, h7⟩, hf⟩
+  exact ⟨hpl, hp.pc, hp.code, hp.apart, hp.pcAligned, h6, h8, hcal, ⟨hp.spAligned, hp.stack, h4, h3, h5, h7⟩, hf⟩
 
 theorem head_out {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : Fn} {ps : List Prog} {C : Calls} {s0 : State}
     (hu : Setup img base callee u C s0) (hc : u.check ps = true) {h : Nat} {as : List Val} {m : Mem} {s : State}
@@ -214,7 +214,8 @@ theorem none_forever {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64}
 
 theorem meets_ok {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : Fn} {ps : List Prog} {C : Calls}
     {F : Blocks u.sig.ret} (hc : u.check ps = true) (he : Eqs u ps C F) (hl : Least u ps C F)
-    (hpl : Placed img base u.code callee) (hcal : CalleesOk img callee u C) (hf : FloatOk C) :
+    (hpl : ∃ data, Placed img base u.code callee data ∧ Holds img u.data data) (hcal : CalleesOk img callee u C)
+    (hf : FloatOk C) :
     Meets img base u.sig fun as => F 0 as noMem := by
   intro s as hp hw ha
   have hu := mk_setup hc hpl hcal hf hp

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import json, re, subprocess, sys
 
-KIND = {s + str(n): n for s in 'ui' for n in (8, 16, 32, 64)}
+KIND = {s + str(n): n for s in 'ui' for n in (8, 16, 32, 64)} | {'f64': 64}
 
 
 def main():

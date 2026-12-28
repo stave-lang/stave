@@ -6,10 +6,11 @@ FORMAL = os.path.dirname(HERE)
 BIN = os.path.join(FORMAL, '.lake', 'build', 'bin')
 AXIOMS = {'propext', 'Classical.choice', 'Quot.sound'}
 SAFETY = ['function', 'address', 'kind', 'verdict', 'theorem', 'detail']
+FLOATS = 'under the hypothesis FloatsOk (the float operations of the IR follow the rules of the language) and with FPCR = 0 in the old code'
 COLUMNS = ['function', 'lifted', 'printed', 'compiled', 'accepted', 'joined', 'kernel', 'old', 'new', 'reason', 'note']
 MARK = '// not proved: '
 WHOLE, PART = 500, 250
-NOT_LIFTER = ('float operations', 'division', 'frame', 'shift', 'name', 'offset', 'recursion')
+NOT_LIFTER = ('float operation', 'the result depends on the bits of a NaN', 'division', 'frame', 'shift', 'name', 'offset', 'recursion')
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
 import objects
@@ -24,7 +25,9 @@ A function that was refused stays in ops.stv, below a line that begins with "// 
 The table of --safety speaks about the machine words, not about the C source. A fault that the compiler folded or removed is not in it:
 a / b == 0 becomes a compare, an unused division disappears, x / -1 becomes a negation. "proved" is said of the words alone.
 An index past the end of a local array is reported when it leaves the frame area of the function. Inside it the rows "crosses" and "beside" list what
-can reach another place that the code uses; padding is not seen.'''
+can reach another place that the code uses; padding is not seen.
+Functions with f64: the theorem has one hypothesis more, FloatsOk: the float operations of the IR follow the rules of the language. Nobody proves it of the compiler.
+A NaN that an operation makes may come back with other bits. The old code runs with FPCR = 0 in the model: a caller in another rounding mode is outside.'''
 
 REMOTE = '''set -e
 base="$HOME/{dir}"
@@ -177,6 +180,7 @@ def join_step(a, ir, order, names, tag):
     path = os.path.join(a.out, a.name + tag + '.lean')
     with open(path, 'w') as f:
         f.write(r.stdout)
+    a.floats |= set(re.findall(r'(?m)^theorem (old_\w+)\.joined [^\n]*A64Stave\.FloatsOk', r.stdout))
     return path, accepted, refused
 
 
@@ -256,7 +260,7 @@ def prove(a, ir, order, names, tag, row, files, notes):
     for n in accepted:
         if row[n]['joined'] in ('both', 'model named'):
             continue
-        row[n].update(joined=joined.get(n, 'no'), kernel=f'{seconds[n]:.2f}', reason=why.get(n, ''), note='; '.join([*notes.get(n, []), *(d[n] for d in (a.typed_ok, a.typed_no) if n in d), *warned[n]]))
+        row[n].update(joined=joined.get(n, 'no'), kernel=f'{seconds[n]:.2f}', reason=why.get(n, ''), note='; '.join([*notes.get(n, []), *([FLOATS] if n in joined and accepted[n] in a.floats else []), *(d[n] for d in (a.typed_ok, a.typed_no) if n in d), *warned[n]]))
     return [n for n in accepted if late and n not in joined] if len(names) > 1 else []
 
 
@@ -355,7 +359,7 @@ def main():
     ap = argparse.ArgumentParser(description=ABOUT, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('object')
     ap.add_argument('symbols', nargs='*')
-    ap.add_argument('--all', action='store_true', help='every function of the object file; one without an integer signature gets a row that says so')
+    ap.add_argument('--all', action='store_true', help='every function of the object file; one with a type that is not lifted gets a row that says so')
     ap.add_argument('--sigs', help='functions.json with argument and result types; "object" in an entry tells functions of one name apart')
     ap.add_argument('--args', help='argument types of the symbols, for example u32,u64')
     ap.add_argument('--ret', help='result type of the symbols')
@@ -381,7 +385,7 @@ def main():
     if not re.fullmatch(r'[a-z][a-z0-9_]*', a.name):
         ap.error('--name: a small letter, then small letters, digits, _')
     a.out, a.text = os.path.abspath(a.out), None
-    a.entries, a.typed_ok, a.typed_no = {}, {}, {}
+    a.entries, a.typed_ok, a.typed_no, a.floats = {}, {}, {}, set()
     if a.ops:
         with open(a.ops) as f:
             a.text = f.read()

@@ -12,7 +12,8 @@ def FloatOk (C : Calls) : Prop :=
   ∀ (w : Width) (k : Nat) (as : List Val), C.t w (k + fbase) as = fopT w (k + fbase) as
 
 structure Setup (img : Mem) (base : BitVec 64) (callee : Nat → BitVec 64) (u : Fn) (C : Calls) (s0 : State) : Prop where
-  placed : Placed img base u.code callee
+  placed : ∃ data, Placed img base u.code callee data ∧ Holds img u.data data
+  entry : s0.pc = base
   code : ∀ a b, img a = some b → s0.mem a = some b
   apart : ∀ a b, img a = some b → ¬ InStack s0.sp u.sig.depth a
   al : base.toNat % 4 = 0
@@ -141,6 +142,9 @@ theorem okRV_ok {ρ ρ' : Env} {as : List (Width × E)} {s0 : State} {bt : BitVe
   unfold okRV at h
   split at h
   · trivial
+  · rw [beq_iff_eq] at h
+    subst h
+    exact hv
   · rw [beq_iff_eq] at h
     subst h
     exact hv

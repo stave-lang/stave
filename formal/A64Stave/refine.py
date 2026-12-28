@@ -141,6 +141,9 @@ def main():
     _, order, refused = printer.collect([a.object, *a.more], symbols, False, a.sigs, a.args, a.ret)
     for s, why in refused.items():
         print(f'{s} refused: {why}', file=sys.stderr)
+    real = [n for n, v in order.items() if 'd' in (*v[1][0], v[1][1])]
+    if real:
+        raise SystemExit(f'{real[0]} refused: f64 arguments and results are for chain.py, a proof against your own Stave text takes integers only')
     req = os.path.join(a.out, a.name + '.requests')
     with open(req, 'w') as f:
         f.write(''.join(l + '\n' for l in objects.request(order)))

@@ -122,6 +122,7 @@ theorem rvOf_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (
       cases w
       · trivial
       · exact hx.trans hv
+    | page i => cases w <;> trivial
     | junk => cases w <;> trivial
 
 theorem rvE_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {w : Width} {rv : RV} {e : E} {x : BitVec 64}

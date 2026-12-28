@@ -43,7 +43,7 @@ def Opnd.said : Opnd → Except String String
   | .str s => .ok s!".str {s}"
   | .fn f => .ok s!".fn {f}"
   | .ty t => .ok s!".ty {t}"
-  | .float _ _ => .error "a float"
+  | .float w n => .ok s!".float {FltW.said w} {n}"
 
 def Op.said (o : Op) : Except String String :=
   let short := fun (x : String) => match x.splitOn "." with | [] => x | xs => xs.getLastD ""
@@ -51,6 +51,10 @@ def Op.said (o : Op) : Except String String :=
   | .arith o => .ok s!".arith .{short (reprStr o)}"
   | .total o => .ok s!".total .{short (reprStr o)}"
   | .cast c => .ok s!".cast .{short (reprStr c)}"
+  | .flt o => .ok s!".flt .{short (reprStr o)}"
+  | .lane .vecSplat => .ok ".lane .vecSplat"
+  | .lane .vecBitcast => .ok ".lane .vecBitcast"
+  | .lane .vecExtract => .ok ".lane .vecExtract"
   | .panic k => .ok s!".panic .{short (reprStr k)}"
   | .enumMake v => .ok s!".enumMake {v}"
   | .enumGet v f => .ok s!".enumGet {v} {f}"

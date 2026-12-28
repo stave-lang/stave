@@ -1061,10 +1061,11 @@ are split over several Lean files (`--split`). `functions.json` names the C type
 - `--safety` writes `port.safety.tsv` and `port.safety.lean`: one row for each place that can stop the model (access outside the function's own frame area,
   read of a byte nobody wrote, loop without end) or that hides what Stave traps (divisor 0, `MIN / -1`, shift amount not below the width, `brk`),
   with a proof for all inputs, an input that shows it, or `unknown`. An index that can go from one local array to the next (`crosses`), or to a place that the code
-  also uses with a constant offset (`beside`), has a row too. Rows `hint` (`wrap`, `arrays`) are no verdict.
+  also uses with a constant offset (`beside`), has a row too. Rows `hint` (`wrap`, `arrays`, `fdiv`, `to_int`) are no verdict: the last two say what a float division by zero
+  and a float to integer conversion out of range give. Neither traps.
 - `A64Stave/refine.py` is for clean Stave written by hand: it states that its IR gives the result of the model `old_f`, and joins that to the old bytes. The proof is
   yours; `Refine*.lean` has the rules and tactics, `Test/RefineCorpus.lean` and `Test/RefineOwn.lean` 21 examples.
-- `A64Run/lift.py` stops at the model and its theorem `f.correct`. Functions with scalar `f64` end here: there is no Stave text for them yet.
+- `A64Run/lift.py` stops at the model and its theorem `f.correct`. It writes no Stave text.
 
 ### What is proved
 
@@ -1081,6 +1082,11 @@ are split over several Lean files (`--split`). `functions.json` names the C type
 
 The heads, the printed text, the certificates and the inputs are found by programs that nobody has to trust: a wrong one is refused.
 
+Functions with `f64`, in their own code or in a callee, get `old_f.joined` and `old_f.bytes_ir` with one hypothesis more, `FloatsOk` (`A64Stave/FloatVal.lean`). It has a line for each
+`f64` operation of the IR, and a theorem assumes all of them, also those that the function does not use: `+ - * /` and `fma` give the result of the ARM model, or some quiet NaN where that is a
+NaN; compares, conversions from and to integers, negation, `abs` and the copy of the bits between `f64` and `u64` give exactly the result of the ARM model.
+The results of the function are then equal bits, or both a quiet NaN (`Near64`). No theorem says which NaN comes back.
+
 ### What is not proved
 
 - The ARM model is trusted: `A64`, and in addition `A64Run/VecM.lean` (vector constants and their stores) and `A64Run/FloatM.lean` (scalar
@@ -1088,6 +1094,11 @@ The heads, the printed text, the certificates and the inputs are found by progra
   and `scripts/a64fp/memory.sh` compare model and rules with the CPU of an AArch64 Linux machine; `scripts/a64fp/plant.sh` plants faults that the comparison must find.
 - `FPCR` is 0 for the whole run; that is part of the machine definition and does not stand in the statements. The exception flags in `FPSR` are not described. The model `Arm64`
   lets a program write the bits 0 to 2 of `FPCR` (`FEAT_AFP`) and gives them no effect.
+- `FloatsOk` is an assumption about the compiler, taken from the rules of the language; `floats_possible` only shows that it can be met. The theorems hold for the IR text made for
+  `aarch64-linux`. Nothing is claimed for x86-64: `a64join` refuses a function with floats when the IR is made for another target. A caller that runs with another rounding mode is outside.
+- A function whose result or branch depends on the bits of a NaN from an operation is refused. Also refused by the checker, and then marked `not proved`: `f64` cells of a local array with a
+  computed index, halves of a double kept in the frame across a loop head, and a loop whose IR block has fewer parameters than the model has loop variables. `old_f.live` and `--typed` are for
+  integer functions only.
 - The upper halves of the vector registers, and `v0` to `v7` and `v16` to `v31` beside the result, are not mentioned.
 - For a function with a local array the theorems speak only of inputs for which the model gives a result, unless `--safety` proved `never_none`.
   `never_none` and `bytes_ir` stand in two files.
@@ -1100,7 +1111,11 @@ The heads, the printed text, the certificates and the inputs are found by progra
 - `--safety`: the mark at each instruction that hides a trap comes from the list `sites` in `A64Safe/Quest.lean`; that the list is complete is not a theorem.
   The lifter refuses `brk`; the tool reads it as a jump to itself, so those rows speak of changed words. Rows `end` and `brk` with an input are answers of the program.
 - The way from Stave source to IR and from IR to machine code, the reader and printer of the IR, the ELF reader in `lift.py` and `objects.py`.
-- Refused, with the reason: data outside the function (`adrp`), calls to code without a symbol, tail calls, recursion, structs and pointers as
+- Constants outside the function: `adrp` and `ldr d` of one 8-byte constant are lifted. The constant is in `f.data`, and `f.Loaded` says that memory holds it at an
+  address that these two words name. `lift.py` and `objects.py` take the bytes from the object file. They refuse a constant in a writable section, one that the linker
+  writes (relocation) and one that another file can replace. That the program does not write to these bytes later is in `Pre`: they are there at each call. A linker that rewrites the
+  two words (`--fix-cortex-a53-843419` can) makes a program for which `f.Loaded` does not hold.
+- Refused, with the reason: other data outside the function (tables, strings, 4 and 16 byte constants, constants in general registers), calls to code without a symbol, tail calls, recursion, structs and pointers as
   parameters, arguments on the stack, `f32` and `f16`, `clz`, `rev`, `rbit`, byte and halfword loads and stores, vectors beyond a constant that is stored to the own frame.
 - The commands `lift_check`, `stave_check` and the tests with planted faults read definitions with `evalConst`, which is `unsafe`. It only chooses the
   terms; the kernel checks them. Some functions of the planner, the printers and the
@@ -1111,6 +1126,7 @@ The heads, the printed text, the certificates and the inputs are found by progra
 - `A64Run/Spec.lean`: the machine run, start and end states, `Returns`, `Forever`, `Meets`. `A64Run/Expr.lean`: the language of the models.
 - `A64Run/Lift.lean`: the symbolic run and `Fn.check`. Rules in files of their own: `Sign.lean` (bit fields, signed products), `FloatE.lean` (scalar floats).
 - `A64Run/{ValI,Forms,SignSound,FloatSound}.lean`: value rules. `A64Run/{MemI,PtrI,VecI,FloatMem}.lean`: the own stack frame. `A64Run/{Block,Sound,Loop}.lean`: blocks, calls, the whole function.
+- `A64Run/Slots.lean`: the text form of a word whose immediate the linker fills in: `%page:RD:K`, `%ldrd:RT:RN:K` and the constants `=HEX`. `scripts/a64run/constants.py` tests the reader.
 - `A64Run/{Plan,Print,Emit,Why}.lean`: finds heads and frame, prints the model, names the reason of a refusal; not trusted. `A64Run/Check.lean`: the command `lift_check`.
 - `A64Stave/{Check,Sound,Statement,Join}.lean`: the checker of the IR and its theorem. `A64Stave/{Find,Print,Loose}.lean`: certificate and Stave text; not trusted. `A64Stave/Typed.lean`: the typed entry.
 - `A64Stave/Test/`: functions from bytes to IR, and planted faults in words, heads, IR and model that must be refused.

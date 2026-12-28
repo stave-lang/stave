@@ -9,12 +9,18 @@ open A64
 
 abbrev ev64 (ρ : Env) (e : E) : BitVec 64 := e.ev ρ .x
 
+def pageAt (s0 : State) (i : Nat) : BitVec 64 :=
+  match (s0.readU32 (pcOf s0.pc i)).bind decode with
+  | some (.adrp _ imm) => pageOf (pcOf s0.pc i) + (imm.signExtend 64 <<< 12)
+  | _ => 0#64
+
 def RVok (ρ : Env) (s0 : State) (bt : BitVec 64) : RV → BitVec 64 → Prop
   | .full e, v => v = e.ev ρ .x ∧ v.setWidth 32 = e.ev ρ .w
   | .low e, v => v.setWidth 32 = e.ev ρ .w
   | .init r, v => v = keyReg s0 r
   | .frame k, v => v = bt + BitVec.ofNat 64 k
   | .ptr k s e, v => v = bt + BitVec.ofNat 64 k + ev64 ρ e <<< s
+  | .page i, v => v = pageAt s0 i
   | .junk, _ => True
 
 def RegsOk (ρ : Env) (s0 : State) (bt : BitVec 64) (regs : List (Nat × RV)) (s : State) : Prop :=
@@ -96,6 +102,7 @@ theorem rdE_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (h
     | init k => rw [hg] at h; cases w <;> cases h
     | frame k => rw [hg] at h; cases w <;> cases h
     | ptr k p e => rw [hg] at h; cases w <;> cases h
+    | page i => rw [hg] at h; cases w <;> cases h
     | junk => rw [hg] at h; cases w <;> cases h
 
 theorem rdD_ok {ρ : Env} {s0 : State} {st : St} {s : State} (hv : VecOk ρ s0 st.regs s) {r : Reg} {e : E}

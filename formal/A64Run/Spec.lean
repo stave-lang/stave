@@ -51,21 +51,39 @@ def low64 (s : State) (r : Nat) : BitVec 64 := (vreg s (BitVec.ofNat 5 r)).setWi
 
 def keyReg (s : State) (k : Nat) : BitVec 64 := if k < 64 then gpr s k else low64 s (k - 64)
 
+def dwordAt (m : Mem) (a : BitVec 64) : Option (BitVec 64) :=
+  State.readU64 { State.empty with mem := m } a
+
 inductive Slot where
   | word (w : BitVec 32)
   | call (k : Nat)
+  | page (rd : Reg) (k : Nat)
+  | loadD (rt rn : Reg) (k : Nat)
   deriving DecidableEq, Repr
 
 def pcOf (base : BitVec 64) (i : Nat) : BitVec 64 :=
   base + BitVec.ofNat 64 (4 * i)
 
-def SlotAt (img : Mem) (callee : Nat → BitVec 64) (a : BitVec 64) : Slot → Prop
+def pageOf (a : BitVec 64) : BitVec 64 := a &&& ~~~0xfff#64
+
+def SlotAt (img : Mem) (callee data : Nat → BitVec 64) (a : BitVec 64) : Slot → Prop
   | .word w => wordAt img a = some w
   | .call k => ∃ w imm, wordAt img a = some w ∧ decode w = some (.bl imm) ∧
       a + (imm.signExtend 64 <<< 2) = callee k
+  | .page rd k => ∃ w imm, wordAt img a = some w ∧ decode w = some (.adrp rd imm) ∧
+      pageOf a + (imm.signExtend 64 <<< 12) = pageOf (data k)
+  | .loadD rt rn k => ∃ w imm, wordAt img a = some w ∧ decode w = none ∧
+      decodeDM w = some (.ldr rt (.unsignedOff rn imm)) ∧ imm.setWidth 64 <<< 3 = data k &&& 0xfff#64
 
-def Placed (img : Mem) (base : BitVec 64) (code : List Slot) (callee : Nat → BitVec 64) : Prop :=
-  ∀ i sl, code[i]? = some sl → SlotAt img callee (pcOf base i) sl
+def Placed (img : Mem) (base : BitVec 64) (code : List Slot) (callee : Nat → BitVec 64)
+    (data : Nat → BitVec 64 := fun _ => 0#64) : Prop :=
+  ∀ i sl, code[i]? = some sl → SlotAt img callee data (pcOf base i) sl
+
+def Holds (img : Mem) (vals : List (BitVec 64)) (data : Nat → BitVec 64) : Prop :=
+  ∀ k v, vals[k]? = some v → dwordAt img (data k) = some v
+
+theorem holds_nil {img : Mem} {data : Nat → BitVec 64} : Holds img [] data :=
+  fun _ _ h => by cases h
 
 def bottom (sp : BitVec 64) (depth : Nat) : BitVec 64 :=
   sp - BitVec.ofNat 64 depth
