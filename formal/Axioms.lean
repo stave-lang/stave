@@ -247,8 +247,16 @@ def requiredTheorems : List Name :=
    `A64Safe.finishes,
    `A64Safe.strict_ok,
    `A64Safe.total_of,
+   `Ir.Code.run_gt_int,
+   `Ir.Code.run_le_int,
+   `Ir.Code.do_sub_u32,
+   `Ir.Code.Embed.spec,
+   `Ir.Code.Embed.callee,
    `StdNumProof.abs_diff_i32_spec,
    `StdNumProof.abs_diff_u64_gives,
+   `StdCmpSpec.windowFitU64_iff,
+   `StdCallProof.abs_diff_u64_callee,
+   `StdCallProof.is_ascii_digit_callee,
    `IrFormProof.is_alpha_spec,
    `IrFormProof.is_word_byte_gives]
 

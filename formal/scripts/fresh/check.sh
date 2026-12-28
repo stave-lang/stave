@@ -43,3 +43,4 @@ printf 'import Proofs\n\n#print axioms Pkg.one_spec\n' > "$WORK/Axioms.lean"
 cd "$WORK"
 lake build
 echo "fresh: ok: a package with its own Extracted, Specs, Proofs and Axioms builds"
+sh "$FORMAL/scripts/fresh/audit_check.sh" "$FORMAL" "$FORMAL/.lake/build/bin/iraudit"
