@@ -1,0 +1,15 @@
+fn add_wrap(a: u64, b: u64) -> u64 { return a +% b; }
+fn add_checked(a: i32, b: i32) -> i32 { return a + b; }
+fn mixed(a: u32, b: u32) -> u32 { return (a ^ b) *% 2654435761 +% (a >> 3); }
+fn pick(a: i64, b: i64) -> i64 { return if a < b then b else a; }
+
+fn main() -> i32 {
+    let mut x: u64 = 1;
+    let mut i: u32 = 0;
+    while i < 10 {
+        x = add_wrap(x, x);
+        i = mixed(i, 0) % 7 + i + 1;
+    }
+    if pick(3, 4) != 4 { return 1; }
+    return add_checked((x % 5) as% i32, 1);
+}

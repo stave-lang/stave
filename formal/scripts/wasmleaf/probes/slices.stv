@@ -1,0 +1,30 @@
+fn sum(xs: &[u32]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..xs.len() { s += xs[i] as u64; }
+    return s;
+}
+
+fn fill(xs: &mut [u32], k: u32) {
+    let mut i: usize = 0;
+    while i < xs.len() {
+        xs[i] = k +% (i as% u32);
+        i += 1;
+    }
+}
+
+fn find(xs: &[u32], v: u32) -> usize {
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if xs[i] == v { return i; }
+        i += 1;
+    }
+    return i;
+}
+
+fn main() -> i32 {
+    let mut a = [0u32; 16];
+    fill(&mut a, 7);
+    if sum(&a) != 232 { return 1; }
+    if find(&a, 9) != 2 { return 2; }
+    return 0;
+}

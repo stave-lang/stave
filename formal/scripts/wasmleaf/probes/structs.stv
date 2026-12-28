@@ -1,0 +1,14 @@
+struct Vec3 { x: i64, y: i64, z: i64 }
+
+fn add(a: Vec3, b: Vec3) -> Vec3 { return Vec3.{ x: a.x +% b.x, y: a.y +% b.y, z: a.z +% b.z }; }
+fn dot(a: &Vec3, b: &Vec3) -> i64 { return a.x *% b.x +% a.y *% b.y +% a.z *% b.z; }
+
+fn main() -> i32 {
+    let a = Vec3.{ x: 1, y: 2, z: 3 };
+    let b = Vec3.{ x: 4, y: 5, z: 6 };
+    let d = dot(&a, &b);
+    let c = add(a, b);
+    if d != 32 { return 1; }
+    if c.x + c.y + c.z != 21 { return 2; }
+    return 0;
+}
