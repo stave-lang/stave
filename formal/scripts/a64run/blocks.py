@@ -5,7 +5,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STAVE = os.path.join(HERE, '..', '..', 'A64Stave')
 sys.dont_write_bytecode = True
 sys.path[:0] = [STAVE, os.path.join(STAVE, '..', 'A64Run')]
-import chain, objects, outside, safety
+import chain, constants, objects, outside, safety
 
 TOOL = '''#!{python}
 import os, sys, time
@@ -129,6 +129,36 @@ def quiet_one(folder, calls, **more):
     return {t[0]: (t[2], t[3], t[5]) for t in table}, groups, job.broken, (log.count('run'), log.count('lean'))
 
 
+def typed(top):
+    a = Args()
+    a.out, a.typed, a.abi, a.text, a.split, a.no_lean, a.tool_limit = os.path.join(top, 'typed'), True, 'stave', None, 0, False, 5
+    a.entries, a.typed_ok, a.typed_no, a.floats, a.failed = {}, {}, {}, set(), []
+    os.mkdir(a.out)
+    order = {n: (objects.Def('', n, 1, 0, 4, 1), (['w'], 'w'), ['d65f03c0'], [], t) for n, t in
+             {'add': (['i8'], 'i8'), 'add_typed': (['u32'], 'u32'), 'sub': (['i16'], 'i16'), 'odd': (['i16'], 'i16')}.items()}
+    text = ''.join(f'pub fn {n}(a: u32) -> u32 {{\n    return a;\n}}\n' for n in order)
+
+    def build(a, pkg):
+        with open(os.path.join(a.out, a.name + '.program'), 'wb') as f:
+            f.write(constants.elf([constants.RET], constants.ROD, [], []))
+        return 'x.ir'
+
+    def prove(a, ir, order, names, tag, row, files, notes):
+        a.typed_ok['sub'], a.typed_no['odd'] = 'typed entry add', 'no typed entry: a reason'
+        for n in names:
+            row[n].update(accepted='yes', joined='both', note='; '.join(dict.fromkeys([*notes.get(n, []), *(d[n] for d in (a.typed_ok, a.typed_no) if n in d)])))
+        return []
+    old = chain.printer.write_stave, chain.build_step, chain.prove
+    try:
+        chain.printer.write_stave = lambda *_: subprocess.CompletedProcess([], 0, text, ''.join(f'{n} printed 1\n' for n in order))
+        chain.build_step, chain.prove = build, prove
+        with open(os.devnull, 'w') as sink, contextlib.redirect_stderr(sink):
+            row = chain.steps(a, order, {})
+    finally:
+        chain.printer.write_stave, chain.build_step, chain.prove = old
+    return {n: (r['joined'], r.get('typed'), '; '.join(w for w in r['note'].split('; ') if 'typed entry' in w), chain.unjoined(r)) for n, r in row.items()}
+
+
 def main():
     wrong = 0
 
@@ -234,6 +264,8 @@ def main():
         same('merge pointer no length', len(merged_nolen), 2)
         merged_unknown = safety.merge_outside([['gone', '', 'model', 'unknown', '', 'not lifted: +12']], [['gone', '', 'outside', 'unknown', '', 'no answer in 2 s']])
         same('merge no answer', [t[5] for t in merged_unknown], ['not lifted: +12', 'no answer in 2 s'])
+        same('typed entries', typed(top), {'add': ('both', 'no', 'no typed entry, the name add_typed is taken', True), 'add_typed': ('both', None, '', False),
+             'odd': ('both', 'no', 'no typed entry: a reason', True), 'sub': ('both', None, 'typed entry add', False)})
     names = {'f_1', 'g.isra.0'}
     for text, want in [('callee f_1 is not lifted', 'callee F is not lifted'), ('f_1: no signature', 'no signature'), ('shift amount; arguments 64, 5', 'shift amount'),
                        ('not lifted: the jump at +0x1c leaves', 'not lifted: the jump at N leaves'), ('divisor 0, ARM gives 0', 'divisor 0, ARM gives 0'),

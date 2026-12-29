@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, struct, sys, tempfile
+import json, os, struct, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, '..', '..', 'A64Run'), os.path.join(HERE, '..', '..', 'A64Stave')]
@@ -127,6 +127,44 @@ LENT = {
 }
 
 
+BL = 0x94000000
+CALLS = ([BL, RET, RET], ROD, [(0, CALL, 0, 0)])
+MARKS = [('g', GLOBAL << 4, 1, 8, 0), ('here', LOCAL << 4, 1, 8, 0), ('f_too', GLOBAL << 4, 1, 0, 0), ('v', GLOBAL << 4, 2, 0, 0), ('end', GLOBAL << 4, 1, 12, 0), ('far', GLOBAL << 4, 0, 0, 0)]
+
+
+def every(folder, *images):
+    paths = []
+    for k, image in enumerate(images):
+        paths.append(os.path.join(folder, f'm{k}.o'))
+        with open(paths[-1], 'wb') as f:
+            f.write(image)
+    sigs = os.path.join(folder, 'sigs.json')
+    with open(sigs, 'w') as f:
+        json.dump([{'name': n, 'object': os.path.basename(p), 'args': ['u32'], 'ret': 'u32'} for n in ('f', 'k') for p in paths], f)
+    return objects.collect(paths[:1], paths[1:], [], True, sigs, None, None)
+
+
+def whole(folder):
+    def body(bind):
+        return elf(*CALLS, [('k', bind << 4 | 2, 1, 8, 4)])
+
+    def linked(*images):
+        program, _, order, refused = every(folder, *images)
+        return program.loose(order), sorted(refused)
+    other = elf([RET], ROD, [], [('k', GLOBAL << 4 | 2, 1, 0, 4)])
+    program, wanted, order, refused = every(folder, elf([RET, RET, RET], ROD, [], MARKS))
+    try:
+        program.pick('g', next(iter(program.objects)))
+        asked = ''
+    except objects.Refused as e:
+        asked = str(e)
+    yield 'labels', (sorted(wanted), sorted(order), refused), (['f', 'g'], ['f'], {'g': objects.untyped('g')})
+    yield 'label by name', asked, objects.untyped('g')
+    yield 'weak callee', linked(body(WEAK)), ({'f': ['k']}, [])
+    yield 'strong callee', linked(body(GLOBAL)), ({}, [])
+    yield 'weak callee, strong elsewhere', linked(body(WEAK), other), ({}, [])
+
+
 def main():
     bad = 0
     with tempfile.TemporaryDirectory() as d:
@@ -140,7 +178,12 @@ def main():
             if one != want or two != want:
                 bad += 1
                 print(f'{name}: wanted {want}, lift.py {one}, objects.py {two}')
-    print(f'{len(CASES) + len(LENT)} objects, {bad} wrong')
+        more = list(whole(d))
+        for name, got, want in more:
+            if got != want:
+                bad += 1
+                print(f'{name}: wanted {want}, got {got}')
+    print(f'{len(CASES) + len(LENT) + len(more)} objects, {bad} wrong')
     raise SystemExit(1 if bad else 0)
 
 

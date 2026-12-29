@@ -550,4 +550,24 @@ theorem field_ok.outside (img : Mem) (base : BitVec 64) (callee : Nat → BitVec
   exact A64Safe.fine_plain_fields field_ok.checked rfl rfl ⟨data, hl, hd⟩ hp rfl ha hM hst rfl hB
     (fun p hp => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hp; subst hp; exact hf0) k
 
+theorem turned_step {a0 a1 x0 x8 x9 : BitVec 64} (hb0 : a0.toNat + a1.toNat < 2 ^ 64)
+    (h : a1.toNat = (x8 - a0).toNat + (x9 - a0).toNat ∧ (x8 - a0).toNat + 1 ≤ a1.toNat ∧ (x9 - a0).toNat + 1 ≤ a1.toNat ∧ True) :
+    (((x8) - a0).toNat + 1 ≤ a1.toNat ∨ False) ∧ (∀ v3 : BitVec 32, v3.toNat < 256 →
+    (((x9 + 0xffffffffffffffff#64) - a0).toNat + 1 ≤ a1.toNat ∨ False) ∧ (∀ v4 : BitVec 32, v4.toNat < 256 →
+    (((x9 + 0xffffffffffffffff#64) - a0).toNat + 1 ≤ a1.toNat ∨ False) ∧ ((((x8) - a0).toNat + 1 ≤ a1.toNat ∨ False) ∧
+    (∀ v5 : BitVec 64, v5 = (x8 + 0xffffffffffffffff#64) → ∀ v6 : BitVec 64, v6 = (x9 + 1#64) →
+    (((x9).toNat < (v5).toNat → a1.toNat = ((v5) - a0).toNat + ((v6) - a0).toNat ∧ ((v5) - a0).toNat + 1 ≤ a1.toNat ∧ ((v6) - a0).toNat + 1 ≤ a1.toNat ∧ True) ∧
+    (¬ ((x9).toNat < (v5).toNat) → True)))))) := by
+  obtain ⟨h0, h1, h2, _⟩ := h
+  first
+  |
+    out_ptr x8 a0
+    out_ptr x9 a0
+    out_vc
+  |
+    out_off x0 a0
+    out_off x8 a0
+    out_off x9 a0
+    out_vo
+
 end A64Safe.OutTest

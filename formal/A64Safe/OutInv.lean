@@ -201,10 +201,18 @@ def goMoves (hv : Bool) : List Move → Nat → Env → ProvEnv → Mach → R (
   | .fop w g as :: t, n, ρ, pe, q =>
     goMoves hv t (n + 1) (ρ.set n (Val.mk w (fopT w g (argVals ρ as)))) (pe.set n .plain) q
 
+structure Slip where
+  st : Bool
+  off : BitVec 64
+  n : Nat
+  deriving Inhabited
+
+def Slip.away (p : Slip) (size : Nat) : Bool := p.off.toNat + p.n > size
+
 inductive Exit1 where
   | ret (r : Nat)
   | jump (h : Nat) (as : List Val) (ps : List Prov := [])
-  | stuck
+  | stuck (at_ : Option Slip)
   deriving Inhabited
 
 def goBody (hv : Bool) (rw : Width) : Prog → Nat → Env → ProvEnv → Mach → R (Exit1 × Mach)
@@ -218,7 +226,7 @@ def goBody (hv : Bool) (rw : Width) : Prog → Nat → Env → ProvEnv → Mach 
     goBody hv rw k (n + 1) (ρ.set n (Val.mk w v)) (pe.set n .plain) q
   | .callP w g as k, n, ρ, pe, q => do
     if g < outBase then
-      if hv then goBody hv rw k (n + 1) (ρ.set n (Val.mk w (BitVec.ofNat w.bits (← anyVal w.bits)))) (pe.set n .plain) q else return (.stuck, q)
+      if hv then goBody hv rw k (n + 1) (ρ.set n (Val.mk w (BitVec.ofNat w.bits (← anyVal w.bits)))) (pe.set n .plain) q else return (.stuck none, q)
     else
       match as with
       | [(_, a), (_, .lit pc)] =>
@@ -229,7 +237,7 @@ def goBody (hv : Bool) (rw : Width) : Prog → Nat → Env → ProvEnv → Mach 
         let vp := provLoad q l a
         goBody hv rw k (n + 1) (ρ.set n (Val.mk w (of64 w v))) (pe.set n vp)
           { q with tr := q.tr.push ⟨pc, a, l.mw.bytes, false, ap⟩ }
-      | _ => return (.stuck, q)
+      | _ => return (.stuck none, q)
   | .load w off k, n, ρ, pe, q => do
     let v ← match hv, ldW q.z (off.ev ρ .x) w with
       | false, some v => pure (some v)
@@ -237,11 +245,11 @@ def goBody (hv : Bool) (rw : Width) : Prog → Nat → Env → ProvEnv → Mach 
       | true, _ => pure (some (BitVec.ofNat w.bits (← anyVal w.bits)))
     match v with
     | some v => goBody hv rw k (n + 1) (ρ.set n (Val.mk w v)) (pe.set n .deep) q
-    | none => return (.stuck, q)
+    | none => return (.stuck (some ⟨false, off.ev ρ .x, bytesOf w⟩), q)
   | .store w size off v k, n, ρ, pe, q =>
     match hv, stW size q.z (off.ev ρ .x) w (v.ev ρ w) with
     | false, some z => goBody hv rw k n ρ pe { q with z := z }
-    | false, none => return (.stuck, q)
+    | false, none => return (.stuck (some ⟨true, off.ev ρ .x, bytesOf w⟩), q)
     | true, _ => goBody hv rw k n ρ pe q
 
 def goBlk (hv : Bool) (rw : Width) (b : Blk) (as : List Val) (q : Mach) (ps : List Prov := []) : R (Exit1 × Mach) := do
@@ -327,6 +335,7 @@ structure Seen where
   far : Array (Nat × Nat × Int × Int) := #[]
   over : Array (Nat × Int) := #[]
   stuck : Nat := 0
+  slip : Option (Cx × Slip × UInt64) := none
   loops : Nat := 0
   runs : Nat := 0
 
@@ -369,6 +378,12 @@ def note (s : Seen) (c : Cx) (e : Ev) : Seen :=
   | some k => { s with far := s.far.modify k fun (pc, i, lo, h) => (pc, i, min lo d, max h hi) }
   | none => { s with far := s.far.push (e.pc, i, d, hi) }
 
+def worse (size : Nat) (a b : Option (Cx × Slip × UInt64)) : Option (Cx × Slip × UInt64) :=
+  match a, b with
+  | some x, some y => if !x.2.1.away size && y.2.1.away size then b else a
+  | some _, none => a
+  | none, _ => b
+
 def drive (l : OLifted) (args : List Arg) (lvls : List Nat) (tries steps : Nat) : R Seen := do
   let mut s : Seen := { heads := (l.blocks.map fun _ => #[]).toArray, met := (l.blocks.map fun _ => 0).toArray }
   let bs := l.blocks.toArray
@@ -401,8 +416,8 @@ def drive (l : OLifted) (args : List Arg) (lvls : List Nat) (tries steps : Nat) 
         q := q'
         match x with
         | .ret _ => break
-        | .stuck =>
-          s := { s with stuck := s.stuck + 1 }
+        | .stuck p =>
+          s := { s with stuck := s.stuck + 1, slip := worse l.o.u.size s.slip (p.map fun p => (c, p, seed)) }
           break
         | .jump h' as' ps' =>
           h := h'

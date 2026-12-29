@@ -40,7 +40,7 @@ structure Code where
   name : String
   u : Fn
   ps : List Prog
-  calls : Calls
+  calls : Hunt.Asked
   cs : List (Option (List Width × Width))
   ds : List (String × Far)
   asm : Asm := {}
@@ -60,7 +60,7 @@ def marksOf (c : Code) (listed : List Place) : Marks :=
   let qs := ql.toArray
   let keep := Hunt.steers ql (c.u.heads.map fun h => h.params.length)
   .mk fun as =>
-    let (e, l, _) := Hunt.run c.calls touch c.u.sig.ret 0 qs keep [] 4000 0 0 as #[] [] (0, [])
+    let (e, l, _) := Hunt.run c.calls touch c.u.sig.ret 0 qs keep [] Hunt.calleeRounds 0 0 as #[] [] (0, [])
     let l := match e with
       | .stop y pc => code y pc :: l
       | .round => endCode :: l

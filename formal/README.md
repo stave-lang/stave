@@ -1491,7 +1491,7 @@ are split over several Lean files (`--split`). `functions.json` names the C type
 information of the object, and `DIR/port.sigs.json` lists what was read there; `--sigs` wins. A type without a rule (`pointer to u32`, `struct pair`, `f32`) is named as the reason. A function that
 the compiler made from another one (`f.isra.0`, `f.part.0`) gets the result type of that one, and its arguments are the registers that its code reads. More options:
 
-- `--typed` adds an entry `NAME_typed` with the signed and narrow C types, which casts and calls the function on register words.
+- `--typed` adds an entry `NAME_typed` with the signed and narrow C types, which casts and calls the function on register words. When such an entry cannot be made, the note says why, and the exit code is not 0.
 - `--safety` writes `port.safety.tsv` and `port.safety.lean`: one row for each place that can stop the model (access outside the function's own frame area,
   read of a byte nobody wrote, loop without end) or that hides what Stave traps (divisor 0, `MIN / -1`, shift amount not below the width, `brk`),
   with a proof for all inputs, an input that shows it, or `unknown`. Two more rows speak about the borders between local arrays, which are not in the binary and are guessed from the bytes that
@@ -1499,9 +1499,10 @@ the compiler made from another one (`f.isra.0`, `f.part.0`) gets the result type
   names) or `unknown`, with arguments that go past the border when some were found; never `input`, because right code can have the same instructions. `beside`: the index reaches a place that
   other instructions use with a constant offset or begin at, or a store goes one element past what is ever read there, with the verdict `if_one_array`: for all inputs it stays in the bytes that the row names, and that is no error only if those bytes are one array. A row `end`
   that is `unknown` with arguments means that no end was found in 20,000 rounds and no state was seen twice; the loop may only be long. A row `callee` with an address of another function says whether a call from here reaches that listed
-  place: `proved` for the arguments that are passed here, `input`, or `unknown`. Rows `hint` (`wrap`, `arrays`, `fdiv`, `to_int`) are no verdict: the last two say what a float division by zero
+  place: `proved` for the arguments that are passed here, `input`, or `unknown`. Rows `hint` (`wrap`, `arrays`, `weak`, `fdiv`, `to_int`) are no verdict: the last two say what a float division by zero
   and a float to integer conversion out of range give. Neither traps.
 - The search for an input counts its work in loop rounds, not in seconds, so the same request gives the same table on each machine. When the limit was reached, each `unknown` row says so.
+- `--all` takes the symbols that are marked as functions. A global label in a code section without that mark, as in hand-written assembly without `.type`, gets a row that refuses it.
 - A folder in place of `OLD.o` with `--all` means every function of every `.o` file in it. More than 500 functions are worked on in blocks (`--block`, 60 functions with their callees),
   `--jobs` of them side by side. A block that fails or is late does not stop the others, and a run that was stopped goes on where it was when it is started again: a result counts
   as long as the words, the callees, the tools and the options are the same. `--only-safety` makes the table of `--safety` alone and needs no compiler.
@@ -1562,11 +1563,14 @@ variable into the next is not seen. `GUESS` is 1 when no symbol covers the addre
 - Row `outside`: `open` when `NAME.lean` holds the theorem `NAME.outside`. With `check=SECONDS` as second argument, under `lake env`, the program gives the files to Lean and writes `proved`
   when Lean accepts the theorem with the three axioms, `unknown` when it refuses or does not answer in that time; `NAME.more`, when it exists, is a second try with more relations.
   The row names what the theorem assumes. `input` when an input leaves the buffer: the theorem is `NAME.leaves`, or the row says that there is none. `unknown` in all other cases, with the reason.
+- The theorem says nothing about a run that leaves the function's own frame area, or that reads there a byte which nobody wrote. So a function that uses a local array (loads and stores that are no
+  fixed stack cells) has at best `unknown` with the name of the accepted theorem: the buffers are proved, the own frame is not. An input whose run leaves the own frame area gives
+  a row `outside` with `input` and `NAME.leaves`, a read of an unwritten byte a row `unwritten` with `input` and no theorem.
 
 Hypotheses of `NAME.outside`, all in the statement: the frame is mapped and apart from the code (`Pre`); the lent memory is mapped, apart from the frame and from the code (`Lends`), and contains the
 buffers (`Covers`), the objects of the program among them (`GMapOk` ties their addresses to the instructions); no buffer goes past the end of the address space; a pointer named in a field is there at the start (`dwordAt`) and, when the function
 stores, its buffer is apart from its slot. Buffers may overlap each other. For each unknown callee `Strange` says that it returns, keeps `x19` to `x30`, `sp`, the low halves of
-`v8` to `v15`, the bytes of the caller's frame, the code and what is mapped. It may change all other memory and registers. The row of such a function names the callee and this assumption. A function
+`v8` to `v15`, the bytes of the caller's frame, the code and what is mapped (so a use after `free` does not show). It may change all other memory and registers. The row of such a function names the callee and this assumption. A function
 that gives a callee an address of its own frame is refused.
 
 - Nothing says that such a function ends. The model has a number of rounds, and the theorem holds for each number.
@@ -1602,6 +1606,11 @@ that gives a callee an address of its own frame is refused.
   begins at that array: the slots below are values of the model and no bytes, and the model gives no result for an index that would reach them.
 - `--safety` speaks about the machine words, not about the C source. What the compiler folded or removed is not in the table: `a / b == 0` becomes a compare, `a << 32` a
   constant, `a / -1` a negation, a variable that was never set disappears. Not every wrap of `+ - *` has a hint.
+  The other way round, a row can be no fault of the C program: `a << (n & 31)` and `n < 32 ? a >> n : 0` compile to a shift without the mask or before the compare, because the machine cuts the amount itself.
+  Such a row `shift` has an input, and the C program is right. So the number of functions with an input is not a number of bugs.
+- `--safety` runs a callee for at most 4,000 rounds of its loops while it looks for an input of the caller. When that is not enough, the row `callee` is `unknown` and says so.
+- A theorem about a function that calls another one of the given objects assumes that the body from there is in the program. When that callee is a weak symbol, another object can replace it at link time;
+  the row `weak` (a `hint`) and the note of the joined function name it. A definition that is not weak comes before a weak one when the given objects have both.
 - `--safety` computes a float operation only on constants. Of any other float result it knows the width, and of a compare that it is one of four values, so a shift
   amount or an index that comes from a float often stays `unknown`.
 - `--safety`: the mark at each instruction that hides a trap comes from the list `sites` in `A64Safe/Quest.lean`; that the list is complete is not a theorem.

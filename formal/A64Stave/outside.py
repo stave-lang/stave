@@ -5,6 +5,7 @@ import objects, safety
 
 SIZE = {'bool': 1, 'u8': 1, 'i8': 1, 'u16': 2, 'i16': 2, 'u32': 4, 'i32': 4, 'f32': 4, 'u64': 8, 'i64': 8, 'f64': 8}
 ONCE = ', once Lean accepts the theorem'
+OPEN = {'open': 'proved', 'part': 'unknown'}
 
 
 def _ptr_spec(t):
@@ -126,16 +127,16 @@ class Outside:
         rows = [[n, *l.split('\t')[1:]] for l in r.stdout.split('\n') if l.startswith(old + '\t')]
         for t in rows:
             t[1] = t[1].split(',')[0]
-            if not t[4] and t[3] != 'open':
+            if not t[4] and t[3] not in OPEN:
                 continue
             why = 'not checked by Lean'
             if not self.a.no_lean:
                 why, slow = self.check(folder, old, t[4])
                 late |= slow
             t[4] = '' if why else t[4].partition('.')[2]
-            if t[3] == 'open' and not why:
-                t[3], t[5] = 'proved', t[5].replace(ONCE, '')
-            elif why and self.a.no_lean and t[3] == 'open':
+            if t[3] in OPEN and not why:
+                t[3], t[5] = OPEN[t[3]], t[5].replace(ONCE, '')
+            elif why and self.a.no_lean and t[3] in OPEN:
                 t[3], t[5] = 'unknown', why
             elif why and not self.a.no_lean:
                 t[3], t[5] = 'unknown', f'Lean: {why}' + (f'; {t[5]}' if t[3] == 'input' else '')

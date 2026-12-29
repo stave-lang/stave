@@ -30,9 +30,11 @@ stop the others. NAME.summary.tsv counts the functions and the reasons.
 Exit code: 0 everything is proved, 1 not everything is proved (always with --no-lean), 2 a step failed.
 Types: --sigs or --args and --ret; without them the debug information of the object. A type without a rule is named as the reason. The column "source"
 comes from the debug information too. No theorem depends on it, and it is empty in a stripped file.
-With --safety "everything is proved" means that each row of each function, callees too, has the verdict "proved"; rows "hint" are no verdict.
+With --safety "everything is proved" means that each row of each function, callees too, has the verdict "proved"; rows "hint" are no verdict. With --typed a missing entry with the C types counts as not proved.
 The table of --safety speaks about the machine words, not about the C source. A fault that the compiler folded or removed is not in it:
 a / b == 0 becomes a compare, an unused division disappears, x / -1 becomes a negation. "proved" is said of the words alone.
+The other way round a row can be no fault of the C code: a << (n & 31) becomes one shift without the mask, because the machine cuts the amount itself,
+and gets a row "shift" with an input. The number of functions with an input is not a number of bugs.
 An index past the end of a local array is reported when it leaves the frame area of the function. Inside it the rows "crosses" and "beside" list what
 can reach another place that the code uses; padding is not seen. The borders between arrays are not in the binary: "crosses" rests on a guessed one, so it
 is "proved" or "unknown", never "input", and its text names the border.
@@ -90,7 +92,8 @@ def print_step(a, pkg, order, refused):
             name, (args, ret) = names.get(n, n.replace('.', '_')), order[n][4]
             more = printer.entry(name, args, ret)
             if more and re.search(rf'\bfn {name}_typed\(', text):
-                notes.setdefault(n, []).append(f'no typed entry, the name {name}_typed is taken')
+                a.typed_no[n] = f'no typed entry, the name {name}_typed is taken'
+                notes.setdefault(n, []).append(a.typed_no[n])
             elif more:
                 text += '\n' + more
                 a.entries[n] = (name + '_typed', args, ret)
@@ -271,7 +274,7 @@ def prove(a, ir, order, names, tag, row, files, notes):
     for n in accepted:
         if row[n]['joined'] in GOOD:
             continue
-        row[n].update(joined=joined.get(n, 'no'), kernel=f'{seconds[n]:.2f}', reason=why.get(n, ''), note='; '.join([*notes.get(n, []), *([FLOATS] if n in joined and accepted[n] in a.floats else []), *(d[n] for d in (a.typed_ok, a.typed_no) if n in d), *warned[n]]))
+        row[n].update(joined=joined.get(n, 'no'), kernel=f'{seconds[n]:.2f}', reason=why.get(n, ''), note='; '.join(dict.fromkeys([*notes.get(n, []), *([FLOATS] if n in joined and accepted[n] in a.floats else []), *(d[n] for d in (a.typed_ok, a.typed_no) if n in d), *warned[n]])))
     return [n for n in accepted if late and n not in joined] if len(names) > 1 else []
 
 
@@ -344,7 +347,11 @@ def library():
     return safety.digest(*out)
 
 
-def safety_step(a, order, refused, where, more):
+def weak_text(names):
+    return f'rests on the body of {", ".join(names)} in the given objects; the symbol is weak, so another object can replace it at link time'
+
+
+def safety_step(a, order, refused, where, more, loose={}):
     job = safety.Safety(a, order, os.path.join(BIN, 'a64safe'), library(), run_lean)
     job.search()
     keys = None if a.no_lean else job.check()
@@ -353,6 +360,7 @@ def safety_step(a, order, refused, where, more):
     failed_safe = {t[0]: t[5] for t in table if t[2] == 'model'}
     rows, bad = more(failed_safe)
     table = safety.merge_outside(table, rows)
+    table += [[n, '', 'weak', 'hint', '', weak_text(l)] for n, l in loose.items() if n not in failed_safe]
     for t in table:
         t.append(where(t[0], int(t[1].removeprefix('+'), 16) if t[1] else 0))
     rows = os.path.join(a.out, a.name + '.safety.tsv')
@@ -397,6 +405,8 @@ def steps(a, order, refused):
         for k, n in enumerate(dict.fromkeys(left)):
             if row[n]['joined'] == 'no':
                 prove(a, ir, order, needs(order, [n]), f'_one{k}', row, files, notes)
+        for n in a.typed_no:
+            row[n]['typed'] = 'no'
         for n in printed:
             if row[n]['accepted'] == 'yes' and symbols[n] in new:
                 row[n]['new'] = new[symbols[n]].size // 4
@@ -475,6 +485,10 @@ def in_blocks(a, order):
     return row, broken
 
 
+def unjoined(row):
+    return row['joined'] not in GOOD or row.get('typed') == 'no'
+
+
 def joined_summary(row, names, sizes):
     known = set(row)
     good = [n for n in names if row[n]['joined'] in GOOD]
@@ -484,6 +498,8 @@ def joined_summary(row, names, sizes):
         if n not in good:
             why.setdefault(safety.plain(row[n]['reason'] or 'not checked by Lean', known), []).append(n)
     lines.append(['not joined', len(names) - len(good), '', '', '', ''])
+    if bare := [n for n in names if row[n].get('typed') == 'no']:
+        lines.append(['no typed entry', len(bare), '', '', 'the notes say why', min(bare, key=lambda n: (sizes.get(n, 1 << 30), n))])
     return lines + [['why not joined', len(l), '', '', w, min(l, key=lambda n: (sizes.get(n, 1 << 30), n))] for w, l in sorted(why.items(), key=lambda x: (-len(x[1]), x[0]))]
 
 
@@ -538,7 +554,7 @@ def main():
         f.write(''.join(l + '\n' for l in objects.request(order)))
     with open(os.path.join(a.out, a.name + '.sigs.json'), 'w') as f:
         json.dump({'functions': [{'name': d.name, 'object': os.path.basename(d.path), 'args': list(args), 'ret': ret} for d, args, ret in program.said.values()]}, f, indent=1)
-    every = list(dict.fromkeys([*wanted, *order, *refused]))
+    every, loose = list(dict.fromkeys([*wanted, *order, *refused])), program.loose(order)
     sizes = {n: order[n][0].size for n in order}
     lines, broken, left = [], [], False
 
@@ -553,18 +569,18 @@ def main():
             row, broken = in_blocks(a, order)
         for n in every:
             x = row.setdefault(n, dict.fromkeys(COLUMNS[1:], '-') | dict(lifted='no', reason=refused.get(n, 'not found'), note=''))
-            x['note'] = '; '.join(w for w in (program.notes.get(n, ''), x['note']) if w)
+            x['note'] = '; '.join(w for w in (program.notes.get(n, ''), x['note'], weak_text(loose[n]) if n in loose else '') if w)
             x['source'] = where(n)
         text = '\n'.join('\t'.join([n, *(str(row[n][h]) for h in COLUMNS[1:])]) for n in every)
         with open(os.path.join(a.out, a.name + '.tsv'), 'w') as f:
             f.write('\t'.join(COLUMNS) + '\n' + text + '\n')
         print('\t'.join(COLUMNS) + '\n' + text)
-        left = any(row[n]['joined'] not in GOOD for n in wanted)
+        left = any(unjoined(row[n]) for n in wanted)
         lines += joined_summary(row, every, sizes)
     if a.safety or a.only_safety:
         who = {**{n: order[n][0] for n in order}, **wanted}
         rest = {n: w for n, w in refused.items() if n not in order}
-        table, bad = safety_step(a, order, refused, where, lambda failed: outside.run(a, program, who, {**rest, **failed}, os.path.join(BIN, 'a64outside'), library, run_lean))
+        table, bad = safety_step(a, order, refused, where, lambda failed: outside.run(a, program, who, {**rest, **failed}, os.path.join(BIN, 'a64outside'), library, run_lean), loose)
         broken += bad
         more, groups = safety.summary(table, every, sizes)
         left |= len(groups['all proved']) < len(every)

@@ -17,7 +17,7 @@ structure Item where
   brks : List Nat
   never : Bool
   quiet : Bool
-  calls : Calls
+  calls : Hunt.Asked
   args : List Width
   far : Reach.Far := {}
   pac : Bool := false
@@ -126,16 +126,20 @@ structure Row where
   thm : String
   detail : String
 
-def callsOf (cs : List Item) : Calls :=
+def callsOf (cs : List Item) : Hunt.Asked :=
   let arr := cs.toArray
-  let qs := arr.map fun i => (quests i.d.lifted.u i.d.lifted.bodies).toArray
-  let runs (w : Width) (g : Nat) (as : List Val) : Option (BitVec w.bits) :=
-    match arr[g]? with
-    | none => none
-    | some i => match Hunt.run i.calls (fun _ _ => []) i.d.lifted.u.sig.ret 0 (qs.getD g #[]) #[] [] 4000 0 0 as #[] [] (0, []) with
-      | (.ret r, _) => some (BitVec.ofNat w.bits r)
-      | _ => none
-  ⟨fun w g as => if fbase ≤ g then fopT w g as else (runs w g as).getD 0, runs⟩
+  let qs := arr.map fun i => let l := quests i.d.lifted.u i.d.lifted.bodies
+    (l.toArray, Hunt.steers l (i.d.lifted.u.heads.map fun h => h.params.length))
+  let runs (w : Width) (g : Nat) (as : List Val) : Hunt.Reply w :=
+    match arr[g]?, qs[g]? with
+    | none, _ | _, none => .stop
+    | some i, some (q, keep) => match Hunt.run i.calls (fun _ _ => []) i.d.lifted.u.sig.ret 0 q keep [] Hunt.calleeRounds 0 0 as #[] [] (0, []) with
+      | (.ret r, _) => .val (BitVec.ofNat w.bits r)
+      | (.long, _) | (.late _, _) => .late
+      | _ => .stop
+  ⟨fun w g as => if fbase ≤ g then fopT w g as else match runs w g as with
+    | .val v => v
+    | _ => 0, runs⟩
 
 def read (done : List (String × Item)) : List String → Except String Item
   | name :: ret :: argc :: rest => do
@@ -163,25 +167,24 @@ def read (done : List (String × Item)) : List String → Except String Item
       if l.bodies.any A64Run.Plan.hasRoCall || (!l.u.blobs.isEmpty && !callees.isEmpty) then
         .error "dynamic read-only table"
       else
-        let baseC := callsOf ds
-        let cs := if blobs.isEmpty then baseC else roCalls blobs baseC
+        let cs := if blobs.isEmpty then callsOf ds else .of (roCalls blobs)
         .ok ⟨⟨name, l, isTotal l⟩, callees, brks, false, true, cs, args, {}, hasPac code || ds.any (·.pac)⟩
   | _ => .error "bad request"
 
-def saidAt (p : Reach.Place) : String :=
-  if p.2 == Reach.endCode then s!"loop without end in {p.1}" else s!"{p.1} {hex (4 * pcOf p.2)} {tag (whyOf p.2)}"
+def saidAt (traps : String → Bool) (p : Reach.Place) : String :=
+  if p.2 == Reach.endCode then (if traps p.1 then s!"a brk or a loop without end in {p.1}" else s!"loop without end in {p.1}") else s!"{p.1} {hex (4 * pcOf p.2)} {tag (whyOf p.2)}"
 
-def farRows (ds : List (String × Item)) (hit : Nat → Option Hunt.Hit) (tried : Nat) (open_ : List Reach.Place) (thm : String) : List (Reach.Place × Row) :=
+def farRows (traps : String → Bool) (ds : List (String × Item)) (hit : Nat → Option Hunt.Hit) (tried : Nat) (open_ : List Reach.Place) (thm : String) : List (Reach.Place × Row) :=
   let fs := ds.map fun (n, d) => (n, d.far)
   let one := (Reach.farsOf fs).zipIdx.map fun (p, k) =>
     let via := (fs.filter fun (_, d) => d.listed.contains p).map (·.1)
     let text := s!"the call of {", ".intercalate via}"
     (p, match hit (Reach.farBase + k) with
       | some x => (if p.2 != Reach.endCode && whyOf p.2 == .cross then
-          ⟨"", "callee", "unknown", "", s!"{text} reaches {saidAt p}, an error only if the border named there is right; arguments {valText x.as}"⟩
-        else ⟨"", "callee", "input", "", s!"{text} reaches {saidAt p}; arguments {valText x.as}"⟩ : Row)
-      | none => if open_.contains p then ⟨"", "callee", "unknown", "", s!"no proof that {text} never reaches {saidAt p}, and no input found in {tried} tries"⟩
-        else ⟨"", "callee", "proved", s!"within_{(via.headD "").map fun x => if x == '.' then '_' else x}", s!"for all inputs: {text} passes arguments with which {saidAt p} is not reached"⟩)
+          ⟨"", "callee", "unknown", "", s!"{text} reaches {saidAt traps p}, an error only if the border named there is right; arguments {valText x.as}"⟩
+        else ⟨"", "callee", "input", "", s!"{text} reaches {saidAt traps p}; arguments {valText x.as}"⟩ : Row)
+      | none => if open_.contains p then ⟨"", "callee", "unknown", "", s!"no proof that {text} never reaches {saidAt traps p}, and no input found in {tried} tries"⟩
+        else ⟨"", "callee", "proved", s!"within_{(via.headD "").map fun x => if x == '.' then '_' else x}", s!"for all inputs: {text} passes arguments with which {saidAt traps p} is not reached"⟩)
   one ++ (fs.filter fun (_, d) => d.supposed).map fun (n, _) => (("", 0), ⟨"", "callee", "if_one_array", thm, s!"{n} has rows that are no error only if an area of its frame is one array"⟩)
 
 def hexes (l : List Nat) : String := ", ".intercalate ((l.eraseDups.mergeSort).map fun pc => hex (4 * pc))
@@ -196,6 +199,9 @@ def cutText (c : Border.Cut) (past : String) : String :=
   let below := if c.below.isEmpty then "" else s!"; the index at {hexes c.below} ends right before it"
   let from_ := if c.from_.isEmpty then "" else s!"; the index at {hexes c.from_} begins there"
   s!"the index goes past byte {c.at_} of the frame area, where one array may end and the next begin. This border is a guess, the binary does not say where arrays end: an error if it is right, none if both sides are one array; {past}{below}{from_}"
+
+def lateText (as : List Val) : String :=
+  s!"; with the arguments {valText as} the callee still runs after {Hunt.calleeRounds} rounds, it may be endless or only long"
 
 structure Result where
   item : Item
@@ -268,7 +274,7 @@ def study (done : List (String × Item)) (i : Item) (tries : Nat) : Result := Id
         | none => ⟨at_, tag y, "unknown", "", cutText e s!"no proof that the index stays on one side, and no input found in {h.tried} tries that goes past it"⟩
       else match hit c with
         | some x => ⟨at_, tag y, "input", if shown i f.cfg x then thmOf c else "", s!"{said y}; arguments {valText x.as}{if x.used then "" else "; the answer for these arguments is the same with another result there"}"⟩
-        | none => ⟨at_, tag y, "unknown", "", s!"no proof, and no input found in {h.tried} tries"⟩
+        | none => ⟨at_, tag y, "unknown", "", s!"no proof, and no input found in {h.tried} tries{match (if y == .callee then h.late.lookup spot else none) with | some as => lateText as | none => ""}"⟩
     rows := rows ++ [r]
   for b in i.brks do
     let r : Row := match bh.find? (·.2 == b) with
@@ -280,7 +286,7 @@ def study (done : List (String × Item)) (i : Item) (tries : Nat) : Result := Id
     rows := rows ++ [r]
   let missing := (Reach.farsOf fars).zipIdx.filterMap fun (p, k) => if (hit (Reach.farBase + k)).isSome then none else some p
   let (steps, still) := if ok && Reach.passed f.cfg then Reach.outward me f.asm missing "within_" else ([], missing)
-  let farther := farRows (i.callees.zip ds) hit h.tried still all_
+  let farther := farRows (fun n => (done.lookup n).any (!·.brks.isEmpty)) (i.callees.zip ds) hit h.tried still all_
   rows := rows ++ farther.map (·.2)
   if !i.d.total then
     let r : Row :=
@@ -288,7 +294,7 @@ def study (done : List (String × Item)) (i : Item) (tries : Nat) : Result := Id
       else match h.round, h.long with
         | some (as, n), _ => ⟨"", "end", "input", "", s!"runs without end, the values that steer it are the same again within {n} rounds; arguments {valText as}"⟩
         | none, some as => ⟨"", "end", "unknown", "", s!"no end found and no proof of one: with the arguments {valText as} the loop still runs after 20000 rounds, and no state was seen twice; it may be endless or only long"⟩
-        | none, none => ⟨"", "end", "unknown", "", if bh.isEmpty then s!"no proof that it ends; {h.tried} inputs end" else "a run that reaches brk has no end in the model, see the row of brk"⟩
+        | none, none => ⟨"", "end", "unknown", "", if let some p := h.late.head? then s!"no proof that it ends{lateText p.2}" else if bh.isEmpty then s!"no proof that it ends; {h.tried} inputs end" else "a run that reaches brk has no end in the model, see the row of brk"⟩
     rows := rows ++ [r]
   if ps.any roams then
     rows := rows ++ [⟨"", "arrays", "hint", "", s!"array lengths are not in the binary: an index past an end that stays inside the {u.size} bytes of the own frame area shows only where a row crosses or beside lists it"⟩]

@@ -288,8 +288,11 @@ macro_rules
 
 macro "out_vc" : tactic => `(tactic| (
   repeat' (first | exact True.intro | apply And.intro | intro _)
-  all_goals (try simp only [A64Safe.ApartFields, List.mem_cons, List.not_mem_nil, or_false] at *)
-  all_goals out_or))
+  all_goals (first
+    | assumption
+    | bv_omega
+    | ((try simp only [A64Safe.ApartFields, List.mem_cons, List.not_mem_nil, or_false] at *)
+       out_or))))
 
 macro "out_same" h:ident : tactic => `(tactic| try (have same := A64Safe.same_of $h; subst same))
 

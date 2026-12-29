@@ -25,10 +25,24 @@ def Ram.store (m : Ram) (size : Nat) (o : BitVec 64) (w : Width) (v : BitVec w.b
   let e := o.toNat + widthBytes w
   if e ≤ size then some ((if m.size < e then m ++ Array.replicate (e - m.size) 256 else m).put o.toNat v.toNat (widthBytes w)) else none
 
+inductive Reply (w : Width) where
+  | val (v : BitVec w.bits)
+  | stop
+  | late
+
+structure Asked where
+  t : (w : Width) → Nat → List Val → BitVec w.bits
+  p : (w : Width) → Nat → List Val → Reply w
+
+def Asked.of (C : Calls) : Asked := ⟨C.t, fun w g as => match C.p w g as with
+  | some v => .val v
+  | none => .stop⟩
+
 inductive Went where
   | ret (r : Nat)
   | jump (h : Nat) (as : List Val) (m : Ram)
   | stop (y : Why) (pc : Nat)
+  | late (pc : Nat)
 
 def bad (ρ : Env) : Note → Bool
   | .wrap .add w a b => (a.ev ρ w).toNat + (b.ev ρ w).toNat ≥ 2 ^ w.bits
@@ -42,7 +56,7 @@ abbrev Touch := Nat → List Val → List Nat
 
 def join (a b : List Nat) : List Nat := a.foldl (fun l x => if l.contains x then l else x :: l) b
 
-def exec (C : Calls) (T : Touch) (rw : Width) (tw : Nat) : Q → Nat → Env → Ram → List Nat → Went × List Nat
+def exec (C : Asked) (T : Touch) (rw : Width) (tw : Nat) : Q → Nat → Env → Ram → List Nat → Went × List Nat
   | .ret e, _, ρ, _, l => (.ret (e.ev ρ rw).toNat, l)
   | .bind w r k, n, ρ, m, l => let on := l.contains (2 ^ 50); let l := if on then l.erase (2 ^ 50) else l
                                let v := Val.mk w (turned on w (r.ev ρ w)); exec C T rw tw k (n + 1) (ρ.set n v) m l
@@ -53,8 +67,9 @@ def exec (C : Calls) (T : Touch) (rw : Width) (tw : Nat) : Q → Nat → Env →
     let vs := argVals ρ as
     let l := join (T g vs) l
     match C.p w g vs with
-    | some v => exec C T rw tw k (n + 1) (ρ.set n (Val.mk w v)) m l
-    | none => (.stop .callee pc, l)
+    | .val v => exec C T rw tw k (n + 1) (ρ.set n (Val.mk w v)) m l
+    | .stop => (.stop .callee pc, l)
+    | .late => (.late pc, l)
   | .load pc w size o k, n, ρ, m, l => match m.load (o.ev ρ .x) w with
     | some v => exec C T rw tw k (n + 1) (ρ.set n (Val.mk w v)) m l
     | none => (.stop (missed size w (o.ev ρ .x)) pc, l)
@@ -124,10 +139,13 @@ inductive End where
   | stop (y : Why) (pc : Nat)
   | long
   | round
+  | late (pc : Nat)
 
 def brkCode (pc : Nat) : Nat := 2 ^ 40 + pc
 
-def run (C : Calls) (T : Touch) (rw : Width) (tw : Nat) (qs : Array Q) (keep : Array (List Nat)) (brks : List (Nat × Nat)) : Nat → Nat → Nat → List Val → Ram → List Nat → Nat × List Val → End × List Nat × Nat
+def calleeRounds : Nat := 4000
+
+def run (C : Asked) (T : Touch) (rw : Width) (tw : Nat) (qs : Array Q) (keep : Array (List Nat)) (brks : List (Nat × Nat)) : Nat → Nat → Nat → List Val → Ram → List Nat → Nat × List Val → End × List Nat × Nat
   | 0, n, _, _, _, l, _ => (.long, l, n)
   | f + 1, n, h, as, m, l, old =>
     match brks.lookup h with
@@ -136,6 +154,7 @@ def run (C : Calls) (T : Touch) (rw : Width) (tw : Nat) (qs : Array Q) (keep : A
     match exec C T rw tw (qs.getD h (.ret (.lit 0))) as.length (envOf as) m l with
     | (.ret r, l) => (.ret r, l, n + 1)
     | (.stop y pc, l) => (.stop y pc, l, n + 1)
+    | (.late pc, l) => (.late pc, l, n + 1)
     | (.jump h' as' m', l) =>
       let ks := keep.getD h' [dark]
       if h' == old.1 && !ks.contains dark && ks.all (fun j => as'[j]? == old.2[j]?) then (.round, l, n + 1)
@@ -236,6 +255,7 @@ structure Hunted where
   hits : List Hit := []
   long : Option (List Val) := none
   round : Option (List Val × Nat) := none
+  late : List (Nat × List Val) := []
   tried : Nat := 0
   cut : Bool := false
 
@@ -354,7 +374,7 @@ def refloat (z : List (Width × Nat)) (seed : Nat) (l : Way) (m : Option Miss) :
     | some m => .miss m
     | none => .lost
 
-def trail (C : Calls) (x : Goal) (seed : Nat) : Q → Nat → Env → Ram → Way → List (Width × Nat) → Seen ⊕ (Nat × List Val × Ram × Way × List (Width × Nat))
+def trail (C : Asked) (x : Goal) (seed : Nat) : Q → Nat → Env → Ram → Way → List (Width × Nat) → Seen ⊕ (Nat × List Val × Ram × Way × List (Width × Nat))
   | .ret _, _, _, _, _, _ => .inl .lost
   | .bind w r k, n, ρ, m, l, z => trail C x seed k (n + 1) (ρ.set n (Val.mk w (r.ev ρ w))) m l z
   | .ite c t f, n, ρ, m, l, z =>
@@ -378,8 +398,8 @@ def trail (C : Calls) (x : Goal) (seed : Nat) : Q → Nat → Env → Ram → Wa
   | .callP _ w g as k, n, ρ, m, l, z =>
     let vs := argVals ρ as
     let next (_ : Unit) := match C.p w g vs with
-      | some v => trail C x seed k (n + 1) (ρ.set n (Val.mk w v)) m l z
-      | none => .inl .lost
+      | .val v => trail C x seed k (n + 1) (ρ.set n (Val.mk w v)) m l z
+      | _ => .inl .lost
     if x.gs.contains g then match x.deep g seed l vs with
       | .lost => if isNowhere k then .inl .lost else next ()
       | s => .inl s
@@ -397,7 +417,7 @@ def trail (C : Calls) (x : Goal) (seed : Nat) : Q → Nat → Env → Ram → Wa
       else trail C x seed k n ρ m l z
     else trail C x seed k n ρ m l z
 
-def follow (C : Calls) (x : Goal) (seed : Nat) (qs : Array Q) : Nat → Nat → List Val → Ram → Way → List (Width × Nat) → Seen × Nat
+def follow (C : Asked) (x : Goal) (seed : Nat) (qs : Array Q) : Nat → Nat → List Val → Ram → Way → List (Width × Nat) → Seen × Nat
   | 0, _, _, _, _, _ => (.lost, 0)
   | f + 1, h, as, m, l, z => match trail C x seed (qs.getD h nowhere) as.length (envOf as) m l z with
     | .inl s => (s, f)
@@ -465,7 +485,7 @@ def keepWay (cap : Nat) (l : Array (List Val × Miss)) (seed : Nat) (as : List V
 
 def rounds : Nat := 400
 
-def chaseWith (cap : Nat) (C : Calls) (x : Goal) (qs : List Q) (first : Nat → List Val) (budget steps : Nat) : Option (List Val) × Nat := Id.run do
+def chaseWith (cap : Nat) (C : Asked) (x : Goal) (qs : List Q) (first : Nat → List Val) (budget steps : Nat) : Option (List Val) × Nat := Id.run do
   let ps := aims x qs
   let look (seed : Nat) (as : List Val) := let (s, f) := follow C x seed ps rounds 0 as #[] {} []; (s, rounds - f)
   let mut ways : Array (List Val × Miss) := #[]
@@ -530,7 +550,7 @@ def chaseWith (cap : Nat) (C : Calls) (x : Goal) (qs : List Q) (first : Nat → 
           | .stuck => pure ()
   return (none, cost)
 
-def chase (C : Calls) (x : Goal) (qs : List Q) (first : Nat → List Val) (budget steps : Nat) : Option (List Val) × Bool :=
+def chase (C : Asked) (x : Goal) (qs : List Q) (first : Nat → List Val) (budget steps : Nat) : Option (List Val) × Bool :=
   let (a, k) := chaseWith 1 C x qs first (budget / 2) (steps / 2)
   if a.isSome then (a, false) else
   let (b, l) := chaseWith 8 C x qs (fun i => first (i + 5000)) (budget / 2) (steps / 2)
@@ -544,7 +564,7 @@ structure Task where
   own : Nat := 0
   steps : Nat := 0
 
-def hunt (C : Calls) (u : Fn) (ps : List Prog) (ks : List Nat) (brks : List (Nat × Nat)) (n fuel : Nat) (task : Task := {}) (asm : Asm := {}) : Hunted := Id.run do
+def hunt (C : Asked) (u : Fn) (ps : List Prog) (ks : List Nat) (brks : List (Nat × Nat)) (n fuel : Nat) (task : Task := {}) (asm : Asm := {}) : Hunted := Id.run do
   let ql := quests u ps asm
   let qs := ql.toArray
   let ws := u.sig.args
@@ -588,10 +608,12 @@ def hunt (C : Calls) (u : Fn) (ps : List Prog) (ks : List Nat) (brks : List (Nat
       match e with
       | .long => if !all.any (fun x => 2 ^ 40 ≤ x && x < 2 ^ 41) then slow := slow + 1; if out.long.isNone && !all.any (fun x => 2 ^ 40 ≤ x && x < 2 ^ 41) then out := { out with long := some as }
       | .round => slow := slow + 1; opened := false; if out.round.isNone then out := { out with round := some (as, v) }
+      | .late pc => if (out.late.lookup pc).isNone then out := { out with late := out.late ++ [(pc, as)] }
       | _ => pure ()
   if n != 0 && !ws.isEmpty then
     let hits := out.hits
-    let missing := task.goals.filter fun x => !hits.any (·.code == x.code)
+    let late := out.late
+    let missing := task.goals.filter fun x => !hits.any (·.code == x.code) && !late.any fun p => code .callee p.1 == x.code
     for x in missing do
       if !out.hits.any (·.code == x.code) then
         let (found, short) := chase C x ql (fun i => input pools ws 11 i) (if x.gs.isEmpty then task.own else task.chased) (task.steps / max 1 missing.length)

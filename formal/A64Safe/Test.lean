@@ -1,6 +1,7 @@
 import A64Safe
 import A64Safe.Main
 import A64Safe.OutTest
+import A64Safe.OutSlip
 import A64Safe.OutRow
 
 set_option autoImplicit false
@@ -129,7 +130,7 @@ def scaled (data : List (BitVec 64)) : Option Fn :=
     .loadD 2 2 1, .word 0x1e622800#32, .word 0xd65f03c0#32] [.w, .x] .x [] (locs := [0, 64]) (fret := true) (data := data)).toOption.map (·.u)
 
 def hits (u : Fn) : List (Nat × Nat × Bool) :=
-  (Hunt.hunt noCalls u (progsOf u) [] [] 0 300).hits.map fun h => (numOf h.code, 4 * pcOf h.code, h.used)
+  (Hunt.hunt (.of noCalls) u (progsOf u) [] [] 0 300).hits.map fun h => (numOf h.code, 4 * pcOf h.code, h.used)
 
 def settled (u : Fn) : Find.Found × Border.Lines := Border.found u (progsOf u) (Find.find u (progsOf u) [])
 
@@ -244,9 +245,11 @@ def tableOf (request : String) : Option (List (String × String)) :=
 #guard tableOf "branch d 3 w d d 0 34000060 1e611800 d65f03c0 1e602820 d65f03c0" == some [("fdiv", "hint")]
 #guard tableOf "single s 2 s s 0 1e211800 d65f03c0" == none
 
-def chain (lines : List String) : List (String × Main.Result) :=
+def chainOf (tries : Nat) (lines : List String) : List (String × Main.Result) :=
   (lines.foldlM (fun done l => let ds := done.map fun (n, r) => (n, r.item)
-    (Main.read ds (l.splitOn " ")).toOption.map fun i => (i.d.name, Main.study ds i 300) :: done) []).getD []
+    (Main.read ds (l.splitOn " ")).toOption.map fun i => (i.d.name, Main.study ds i tries) :: done) []).getD []
+
+def chain : List String → List (String × Main.Result) := chainOf 300
 
 def last (lines : List String) : List (String × String) :=
   ((chain lines).head?.map fun p => (p.2.rows.filter fun r => r.verdict != "hint").map fun r => (r.kind, r.verdict)).getD []
@@ -514,6 +517,51 @@ run_meta do
   let some v := c.value? (allowOpaque := true) | throwError "no proof"
   unless v.getUsedConstants.contains ``A64Safe.certified_of do throwError "one theorem for all blocks"
 
+def told (r : Main.Result) (kind verdict text : String) : Bool :=
+  r.rows.any fun x => x.kind == kind && x.verdict == verdict && (x.detail.splitOn text).length == 2
+
+def root := "root w 1 x 0 aa0003e8 aa1f03e9 12800000 2a0803e8 9b097d2a 91000529 11000400 eb08015f 54ffff83 d65f03c0"
+
+def one_call (name of_ : String) := s!"{name} w 1 x 1 {of_} a9bf7bfd 910003fd @0 11000400 a8c17bfd d65f03c0"
+
+#guard match chainOf 0 [root, one_call "useroot" "root", one_call "usetwo" "useroot"] with
+  | [(_, two), (_, one), (_, me)] =>
+    told me "end" "unknown" "no end found and no proof of one: with the arguments 9223372036854775807 the loop still runs after 20000 rounds, and no state was seen twice; it may be endless or only long" &&
+      [one, two].all fun r => r.rows.all (·.verdict != "input") && told r "callee" "unknown" "with the arguments 9223372036854775807 the callee still runs after 4000 rounds, it may be endless or only long"
+  | _ => false
+
+#guard match chainOf 0 ["spin w 1 x 0 f1001c1f 54000041 14000000 d65f03c0", one_call "usespin" "spin"] with
+  | [(_, up), _] => told up "callee" "input" "callee gives no result; arguments 7" && told up "callee" "input" "reaches loop without end in spin; arguments 7"
+  | _ => false
+
+#guard match chainOf 0 ["trap w 1 x 0 f1001c1f 54000041 d4200020 d65f03c0", one_call "usetrap" "trap"] with
+  | [(_, up), _] => told up "callee" "input" "reaches a brk or a loop without end in trap; arguments 7"
+  | _ => false
+
+def printed : List Cfg := [counted "71001c1f", steps8 "11002129"].filterMap fun l => (chain [l]).head?.map (·.2.cfg)
+
+open Lean Elab Term in
+def reads (text : String) : TermElabM Expr := do
+  let .ok s := Parser.runParserCategory (← getEnv) `term text | throwError "no term"
+  let e ← withoutErrToSorry <| elabTermEnsuringType s (some (mkConst ``Cfg))
+  synthesizeSyntheticMVarsNoPostponing
+  instantiateMVars e
+
+open Lean Elab Term in
+elab "read_back% " k:num : term => do
+  let some c := printed[k.getNat]? | throwError "no certificate"
+  reads (Main.cfgSrc c)
+
+#guard printed.map (fun c => (c.cells.isEmpty, c.room.isEmpty)) == [(false, false), (true, true)]
+#guard [read_back% 0, read_back% 1] == printed
+
+open Lean Elab Term in
+run_elab do
+  let some c := printed[1]? | throwError "no certificate"
+  let text := (Main.cfgSrc c).replace s!", {c.cut}, [], []⟩" s!", {c.cut}⟩"
+  if text == Main.cfgSrc c then throwError "the last two fields are not at the end"
+  if ← (do discard (reads text); return true) <|> pure false then throwError "a certificate without its last two fields is read"
+
 section rows
 
 open A64Safe.OutRow
@@ -526,6 +574,9 @@ def pair (rest : String) : String := s!"fn pair w 0 0 %page:0:0 %addlo:0:0:0 b94
 
 def walk (rest : String) : String :=
   s!"fn walk w 0 0 %page:0:0 %addlo:0:0:0 %page:1:1 %addlo:1:1:1 52800002 b8404403 0b030042 eb01001f 54ffffa1 2a0203e0 d65f03c0 $8 $4 #0:0:0 #1:1:0{rest}"
+
+#guard says "fn uaf w 2 p4@1 w 1 !free a9be7bfd a9014ff4 910003fd 2a0103f4 aa0003f3 @0 34000074 b9400260 14000002 2a1f03e0 a9414ff4 a8c27bfd d65f03c0"
+  "assumes of free: it returns, keeps x19-x30, sp, d8-d15, the caller's frame and the code, and leaves everything mapped, so a use after free does not show"
 
 #guard says under "+0x4\toutside\tinput" && says under "at a0 + 17179869180 with a0 -> 0 bytes, a1 = 0"
 #guard says (pair "") "outside\tinput" && says (pair "") "at g0 + 4 with g0 -> 4 bytes"
