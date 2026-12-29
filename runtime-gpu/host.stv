@@ -1,31 +1,48 @@
-pub const BUSY: u32 = 0;
-pub const TAKEN: u32 = 1;
-pub const POISONED: u32 = 2;
+import runtime.atomic;
+import runtime.word;
+
 pub const ONCE_POISONED: u32 = 4;
 
-pub unsafe("w is a 4-byte aligned lock word (initially 0) that outlives every holder and waiter")
-fn lock(w: *mut u32) -> bool {
+pub view struct Held {
+    w: &word.Word32,
+    here: [*const u8; 0],
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        atomic.unlock_word(self.w);
+    }
+}
+
+pub trait Refuse {
+    fn refuse(self) -> never;
+}
+
+pub fn lock<P: Refuse>(w: &word.Word32, p: P) -> Held from w {
+    atomic.lock_word(w);
+    return Held.{ w: w, here: [] };
+}
+
+pub fn try_lock(w: &word.Word32) -> Option<Held> from w {
+    return if atomic.try_lock_word(w) then Option.Some(Held.{ w: w, here: [] }) else Option.None;
+}
+
+pub fn is_poisoned(w: &word.Word32) -> bool {
     return false;
 }
 
-pub unsafe("w is a 4-byte aligned lock word that outlives every holder and waiter")
-fn try_lock(w: *mut u32) -> u32 {
-    return BUSY;
+pub view struct Running {
+    w: &word.Word32,
+    here: [*const u8; 0],
 }
 
-pub unsafe("w is a lock word held by this call")
-fn unlock(w: *mut u32) {}
+pub fn once_begin(w: &word.Word32) -> Option<Running> from w {
+    if w.cas(0, 1) != 0 { return Option.None; }
+    return Option.Some(Running.{ w: w, here: [] });
+}
 
-pub unsafe("w is the state word of a Once that this call moved from 0 to 1")
-fn once_begin(w: *mut u32) {}
-
-pub unsafe("w is the word this call gave to once_begin last")
-fn once_end(w: *mut u32) {}
-
-pub unsafe("w is a 4-byte aligned word that outlives every waiter")
-fn sleep(w: *mut u32, expected: u32) -> bool {
+pub fn sleep(w: &word.Word32, expected: u32) -> bool {
     return false;
 }
 
-pub unsafe("w is a 4-byte aligned word that outlives every waiter")
-fn wake_all(w: *mut u32) {}
+pub fn wake_all(w: &word.Word32) {}

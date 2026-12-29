@@ -1,13 +1,15 @@
 // runtime.gpu_driver: lazy dynamic loader for the CUDA driver API (`libcuda.so.1`).
 //
-// Loaded lazily under a process-wide futex lock on dynamic x86-64 builds; never linked via
-// DT_NEEDED so binaries start when no CUDA driver is installed. Every driver entry point uses the
-// `_v2` 64-bit names `cuda.h` maps to (`cuMemAlloc_v2`, `cuMemFree_v2`, `cuMemcpy*`, etc.).
+// Never linked via DT_NEEDED so binaries start when no CUDA driver is installed. Every driver entry
+// point uses the `_v2` 64-bit names `cuda.h` maps to (`cuMemAlloc_v2`, `cuMemFree_v2`, `cuMemcpy*`,
+// etc.).
 
 import arch.dl;
-import runtime.atomic;
-import runtime.panic;
+import runtime.lock;
 import runtime.state;
+import std.atomic;
+import std.bytes;
+import std.cell;
 
 extern "stave-intrinsic" {
     fn link_dynamic() -> usize;
@@ -58,105 +60,138 @@ const STATE_PROBE: u32 = 1;
 const STATE_OK: u32 = 2;
 const STATE_ERR: u32 = 3;
 
-const MAX_CTX_SLOTS: usize = 32;
+pub struct DeviceMem {
+    dptr: u64,
+    bytes: usize,
+}
 
-struct DriverState {
-    lock: u32,
-    state: u32,
+impl DeviceMem {
+    pub fn none() -> DeviceMem {
+        return DeviceMem.{ dptr: 0, bytes: 0 };
+    }
+
+    pub fn dptr(&self) -> u64 {
+        return self.dptr;
+    }
+
+    pub fn len(&self) -> usize {
+        return self.bytes;
+    }
+}
+
+struct DriverTable {
+    state: atomic.U32,
+    cu_init: atomic.Usize,
+    cu_driver_get_version: atomic.Usize,
+    cu_device_get_count: atomic.Usize,
+    cu_device_get: atomic.Usize,
+    cu_device_get_name: atomic.Usize,
+    cu_device_get_attribute: atomic.Usize,
+    cu_device_primary_ctx_retain: atomic.Usize,
+    cu_device_primary_ctx_release_v2: atomic.Usize,
+    cu_ctx_set_current: atomic.Usize,
+    cu_mem_alloc_v2: atomic.Usize,
+    cu_mem_free_v2: atomic.Usize,
+    cu_memcpy_htod_v2: atomic.Usize,
+    cu_memcpy_dtoh_v2: atomic.Usize,
+    cu_memcpy_htod_async_v2: atomic.Usize,
+    cu_memcpy_dtoh_async_v2: atomic.Usize,
+    cu_memset_d8_v2: atomic.Usize,
+    cu_stream_create: atomic.Usize,
+    cu_stream_destroy_v2: atomic.Usize,
+    cu_stream_synchronize: atomic.Usize,
+    cu_module_load_data_ex: atomic.Usize,
+    cu_module_unload: atomic.Usize,
+    cu_module_get_function: atomic.Usize,
+    cu_launch_kernel: atomic.Usize,
+    cu_get_error_name: atomic.Usize,
+    cu_get_error_string: atomic.Usize,
+}
+
+struct Loader {
     lib: usize,
     err_len: usize,
     err_buf: [u8; 256],
-    next_ctx_id: u64,
-    slot_refs: [u32; MAX_CTX_SLOTS],
-    slot_ctx_id: [u64; MAX_CTX_SLOTS],
-    unslotted_refs: u32,
-    cu_init: usize,
-    cu_driver_get_version: usize,
-    cu_device_get_count: usize,
-    cu_device_get: usize,
-    cu_device_get_name: usize,
-    cu_device_get_attribute: usize,
-    cu_device_primary_ctx_retain: usize,
-    cu_device_primary_ctx_release_v2: usize,
-    cu_ctx_set_current: usize,
-    cu_mem_alloc_v2: usize,
-    cu_mem_free_v2: usize,
-    cu_memcpy_htod_v2: usize,
-    cu_memcpy_dtoh_v2: usize,
-    cu_memcpy_htod_async_v2: usize,
-    cu_memcpy_dtoh_async_v2: usize,
-    cu_memset_d8_v2: usize,
-    cu_stream_create: usize,
-    cu_stream_destroy_v2: usize,
-    cu_stream_synchronize: usize,
-    cu_module_load_data_ex: usize,
-    cu_module_unload: usize,
-    cu_module_get_function: usize,
-    cu_launch_kernel: usize,
-    cu_get_error_name: usize,
-    cu_get_error_string: usize,
 }
 
-static mut DRIVER: DriverState = DriverState.{
-    lock: 0,
-    state: STATE_UNINIT,
-    lib: 0,
-    err_len: 0,
-    err_buf: [0u8; 256],
-    next_ctx_id: 1,
-    slot_refs: [0u32; MAX_CTX_SLOTS],
-    slot_ctx_id: [0u64; MAX_CTX_SLOTS],
-    unslotted_refs: 0,
-    cu_init: 0,
-    cu_driver_get_version: 0,
-    cu_device_get_count: 0,
-    cu_device_get: 0,
-    cu_device_get_name: 0,
-    cu_device_get_attribute: 0,
-    cu_device_primary_ctx_retain: 0,
-    cu_device_primary_ctx_release_v2: 0,
-    cu_ctx_set_current: 0,
-    cu_mem_alloc_v2: 0,
-    cu_mem_free_v2: 0,
-    cu_memcpy_htod_v2: 0,
-    cu_memcpy_dtoh_v2: 0,
-    cu_memcpy_htod_async_v2: 0,
-    cu_memcpy_dtoh_async_v2: 0,
-    cu_memset_d8_v2: 0,
-    cu_stream_create: 0,
-    cu_stream_destroy_v2: 0,
-    cu_stream_synchronize: 0,
-    cu_module_load_data_ex: 0,
-    cu_module_unload: 0,
-    cu_module_get_function: 0,
-    cu_launch_kernel: 0,
-    cu_get_error_name: 0,
-    cu_get_error_string: 0,
+struct CtxSlot {
+    refs: lock.Locked<u32>,
+    id: atomic.U64,
+}
+
+const IDLE: CtxSlot = CtxSlot.{
+    refs: lock.Locked::<u32>.{ latch: lock.OPEN, v: cell.UnsafeCell::<u32>.new(0) },
+    id: atomic.U64.new(0),
 };
+
+struct Driver {
+    table: DriverTable,
+    loader: lock.Locked<Loader>,
+    next_ctx_id: atomic.U64,
+    unslotted_refs: atomic.U64,
+    slots: [CtxSlot; 32],
+}
+
+static DRIVER: Driver = Driver.{
+    table: DriverTable.{
+        state: atomic.U32.new(STATE_UNINIT),
+        cu_init: atomic.Usize.new(0),
+        cu_driver_get_version: atomic.Usize.new(0),
+        cu_device_get_count: atomic.Usize.new(0),
+        cu_device_get: atomic.Usize.new(0),
+        cu_device_get_name: atomic.Usize.new(0),
+        cu_device_get_attribute: atomic.Usize.new(0),
+        cu_device_primary_ctx_retain: atomic.Usize.new(0),
+        cu_device_primary_ctx_release_v2: atomic.Usize.new(0),
+        cu_ctx_set_current: atomic.Usize.new(0),
+        cu_mem_alloc_v2: atomic.Usize.new(0),
+        cu_mem_free_v2: atomic.Usize.new(0),
+        cu_memcpy_htod_v2: atomic.Usize.new(0),
+        cu_memcpy_dtoh_v2: atomic.Usize.new(0),
+        cu_memcpy_htod_async_v2: atomic.Usize.new(0),
+        cu_memcpy_dtoh_async_v2: atomic.Usize.new(0),
+        cu_memset_d8_v2: atomic.Usize.new(0),
+        cu_stream_create: atomic.Usize.new(0),
+        cu_stream_destroy_v2: atomic.Usize.new(0),
+        cu_stream_synchronize: atomic.Usize.new(0),
+        cu_module_load_data_ex: atomic.Usize.new(0),
+        cu_module_unload: atomic.Usize.new(0),
+        cu_module_get_function: atomic.Usize.new(0),
+        cu_launch_kernel: atomic.Usize.new(0),
+        cu_get_error_name: atomic.Usize.new(0),
+        cu_get_error_string: atomic.Usize.new(0),
+    },
+    loader: lock.Locked::<Loader>.{
+        latch: lock.OPEN,
+        v: cell.UnsafeCell::<Loader>.new(Loader.{ lib: 0, err_len: 0, err_buf: [0u8; 256] }),
+    },
+    next_ctx_id: atomic.U64.new(1),
+    unslotted_refs: atomic.U64.new(0),
+    slots: [
+        IDLE, IDLE, IDLE, IDLE, IDLE, IDLE, IDLE, IDLE,
+        IDLE, IDLE, IDLE, IDLE, IDLE, IDLE, IDLE, IDLE,
+        IDLE, IDLE, IDLE, IDLE, IDLE, IDLE, IDLE, IDLE,
+        IDLE, IDLE, IDLE, IDLE, IDLE, IDLE, IDLE, IDLE,
+    ],
+};
+
+fn entry(slot: &atomic.Usize) -> usize {
+    return if DRIVER.table.state.load() == STATE_OK then slot.load() else 0;
+}
 
 // Returns true iff the current target and binary support dynamic loading of C libraries.
 pub fn dl_supported() -> bool {
     return dl.SUPPORTED && unsafe("link_dynamic has no precondition") link_dynamic() != 0;
 }
 
-// s must end with '\0'.
-fn cstr_addr(s: &str) -> usize {
-    let b = panic.str_bytes(s);
-    if b.len() == 0 {
-        return 0;
-    }
-    return &b[0] as *const u8 as usize;
-}
-
-// Copies up to dst.len() bytes from NUL-terminated C string `src` into `dst`.
-pub unsafe("src is 0 or a valid NUL-terminated C string readable for the copy")
+unsafe("src is 0 or a valid NUL-terminated C string readable for the copy")
 fn copy_cstr(dst: &mut [u8], src: usize) -> usize {
     if src == 0 {
         return 0;
     }
     let mut i: usize = 0;
     while i < dst.len() {
-        let ch = unsafe("src is a valid NUL-terminated C string (caller's obligation)") *((src + i) as *const u8);
+        let ch = unsafe("src is a valid NUL-terminated C string for this copy") *((src + i) as *const u8);
         if ch == 0 {
             break;
         }
@@ -166,151 +201,172 @@ fn copy_cstr(dst: &mut [u8], src: usize) -> usize {
     return i;
 }
 
-unsafe("d is DRIVER and DRIVER.lock is held")
-fn capture_dlerror(d: *mut DriverState, fallback: &str) {
+fn capture_dlerror(d: &mut Loader, fallback: &str) {
     let ep = dl.error();
     let mut n: usize = 0;
-    unsafe("d is DRIVER and DRIVER.lock is held") {
-        if ep != 0 {
-            n = copy_cstr(&mut (*d).err_buf, ep);
-        }
-        if n == 0 {
-            let fb = panic.str_bytes(fallback);
-            let lim = if fb.len() < (*d).err_buf.len() then fb.len() else (*d).err_buf.len();
-            for i in 0..lim {
-                (*d).err_buf[i] = fb[i];
-            }
-            n = lim;
-        }
-        (*d).err_len = n;
+    if ep != 0 {
+        n = unsafe("dlerror returns 0 or a NUL-terminated C string") copy_cstr(&mut d.err_buf, ep);
     }
+    if n == 0 {
+        let fb = bytes.of_str(fallback);
+        let lim = if fb.len() < d.err_buf.len() then fb.len() else d.err_buf.len();
+        for i in 0..lim {
+            d.err_buf[i] = fb[i];
+        }
+        n = lim;
+    }
+    d.err_len = n;
 }
 
-unsafe("d is DRIVER, DRIVER.lock is held, handle is 0 or open dlopen handle, name is NUL-terminated")
-fn bind_sym(d: *mut DriverState, ok: &mut bool, handle: usize, slot: *mut usize, name: &str) {
+unsafe("handle is an open dlopen handle and name is NUL-terminated")
+fn bind_sym(d: &mut Loader, ok: &mut bool, handle: usize, name: &str) -> usize {
     if !*ok {
-        return;
+        return 0;
     }
-    let sym = unsafe("handle and NUL-terminated name are valid for dlsym") dl.sym(handle, cstr_addr(name));
+    let sym = unsafe("handle and NUL-terminated name are valid for dlsym") dl.sym(handle, bytes.addr(bytes.of_str(name)));
     if sym == 0 {
-        unsafe("DRIVER.lock is held") { capture_dlerror(d, "dlsym failed"); }
+        capture_dlerror(d, "dlsym failed");
         *ok = false;
-        return;
+        return 0;
     }
-    unsafe("slot points to a usize field of DRIVER under DRIVER.lock") { *slot = sym; }
+    return sym;
 }
 
-// Resolves only version-query and error-text symbols before binding post-10.x driver entries.
-unsafe("DRIVER.lock is held and dl_supported() is true")
-fn init_probe_locked(d: *mut DriverState) -> bool {
-    unsafe("d is DRIVER and DRIVER.lock is held") {
-        let st = (*d).state;
-        if st == STATE_PROBE || st == STATE_OK {
-            return true;
-        }
-        if st == STATE_ERR {
-            return false;
-        }
+fn init_locked(d: &mut Loader, probe_only: bool) -> bool {
+    let st = DRIVER.table.state.load();
+    if st == STATE_ERR {
+        return false;
+    }
+    if st == STATE_UNINIT {
         let _clear = dl.error();
-        let lib = dl.open(cstr_addr("libcuda.so.1\0"), dl.RTLD_LAZY);
+        let lib = unsafe("dlopen loads libcuda.so.1 with RTLD_LAZY") dl.open(bytes.addr(bytes.of_str("libcuda.so.1\0")), dl.RTLD_LAZY);
         if lib == 0 {
             capture_dlerror(d, "cannot open libcuda.so.1");
-            (*d).state = STATE_ERR;
+            DRIVER.table.state.store(STATE_ERR);
             return false;
         }
         let mut ok = true;
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_driver_get_version as *mut usize, "cuDriverGetVersion\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_get_error_name as *mut usize, "cuGetErrorName\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_get_error_string as *mut usize, "cuGetErrorString\0");
+        let mut s_ver: usize = 0;
+        let mut s_name: usize = 0;
+        let mut s_str: usize = 0;
+        unsafe("lib is open dlopen handle and symbol names are NUL-terminated") {
+            s_ver = bind_sym(d, &mut ok, lib, "cuDriverGetVersion\0");
+            s_name = bind_sym(d, &mut ok, lib, "cuGetErrorName\0");
+            s_str = bind_sym(d, &mut ok, lib, "cuGetErrorString\0");
+        }
         if !ok {
-            (*d).state = STATE_ERR;
+            DRIVER.table.state.store(STATE_ERR);
             return false;
         }
-        (*d).lib = lib;
-        (*d).state = STATE_PROBE;
+        DRIVER.table.cu_driver_get_version.store(s_ver);
+        DRIVER.table.cu_get_error_name.store(s_name);
+        DRIVER.table.cu_get_error_string.store(s_str);
+        d.lib = lib;
+        DRIVER.table.state.store(STATE_PROBE);
+    }
+    if probe_only || st == STATE_OK {
         return true;
     }
-}
-
-unsafe("DRIVER.lock is held and dl_supported() is true")
-fn init_driver_locked(d: *mut DriverState) -> bool {
-    unsafe("d is DRIVER and DRIVER.lock is held") {
-        let st = (*d).state;
-        if st == STATE_OK {
-            return true;
-        }
-        if st == STATE_ERR {
-            return false;
-        }
-        if st == STATE_UNINIT && !init_probe_locked(d) {
-            return false;
-        }
-        let lib = (*d).lib;
-        let mut ok = true;
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_init as *mut usize, "cuInit\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_device_get_count as *mut usize, "cuDeviceGetCount\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_device_get as *mut usize, "cuDeviceGet\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_device_get_name as *mut usize, "cuDeviceGetName\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_device_get_attribute as *mut usize, "cuDeviceGetAttribute\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_device_primary_ctx_retain as *mut usize, "cuDevicePrimaryCtxRetain\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_device_primary_ctx_release_v2 as *mut usize, "cuDevicePrimaryCtxRelease_v2\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_ctx_set_current as *mut usize, "cuCtxSetCurrent\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_mem_alloc_v2 as *mut usize, "cuMemAlloc_v2\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_mem_free_v2 as *mut usize, "cuMemFree_v2\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_memcpy_htod_v2 as *mut usize, "cuMemcpyHtoD_v2\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_memcpy_dtoh_v2 as *mut usize, "cuMemcpyDtoH_v2\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_memcpy_htod_async_v2 as *mut usize, "cuMemcpyHtoDAsync_v2\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_memcpy_dtoh_async_v2 as *mut usize, "cuMemcpyDtoHAsync_v2\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_memset_d8_v2 as *mut usize, "cuMemsetD8_v2\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_stream_create as *mut usize, "cuStreamCreate\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_stream_destroy_v2 as *mut usize, "cuStreamDestroy_v2\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_stream_synchronize as *mut usize, "cuStreamSynchronize\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_module_load_data_ex as *mut usize, "cuModuleLoadDataEx\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_module_unload as *mut usize, "cuModuleUnload\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_module_get_function as *mut usize, "cuModuleGetFunction\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_launch_kernel as *mut usize, "cuLaunchKernel\0");
-        if !ok {
-            (*d).state = STATE_ERR;
-            return false;
-        }
-        (*d).state = STATE_OK;
-        return true;
+    let lib = d.lib;
+    let mut ok = true;
+    let mut s_init: usize = 0;
+    let mut s_cnt: usize = 0;
+    let mut s_get: usize = 0;
+    let mut s_dname: usize = 0;
+    let mut s_attr: usize = 0;
+    let mut s_retain: usize = 0;
+    let mut s_release: usize = 0;
+    let mut s_setctx: usize = 0;
+    let mut s_alloc: usize = 0;
+    let mut s_free: usize = 0;
+    let mut s_htod: usize = 0;
+    let mut s_dtoh: usize = 0;
+    let mut s_htod_a: usize = 0;
+    let mut s_dtoh_a: usize = 0;
+    let mut s_memset: usize = 0;
+    let mut s_sc: usize = 0;
+    let mut s_sd: usize = 0;
+    let mut s_ss: usize = 0;
+    let mut s_mload: usize = 0;
+    let mut s_munload: usize = 0;
+    let mut s_mfn: usize = 0;
+    let mut s_launch: usize = 0;
+    unsafe("lib is open dlopen handle and symbol names are NUL-terminated") {
+        s_init = bind_sym(d, &mut ok, lib, "cuInit\0");
+        s_cnt = bind_sym(d, &mut ok, lib, "cuDeviceGetCount\0");
+        s_get = bind_sym(d, &mut ok, lib, "cuDeviceGet\0");
+        s_dname = bind_sym(d, &mut ok, lib, "cuDeviceGetName\0");
+        s_attr = bind_sym(d, &mut ok, lib, "cuDeviceGetAttribute\0");
+        s_retain = bind_sym(d, &mut ok, lib, "cuDevicePrimaryCtxRetain\0");
+        s_release = bind_sym(d, &mut ok, lib, "cuDevicePrimaryCtxRelease_v2\0");
+        s_setctx = bind_sym(d, &mut ok, lib, "cuCtxSetCurrent\0");
+        s_alloc = bind_sym(d, &mut ok, lib, "cuMemAlloc_v2\0");
+        s_free = bind_sym(d, &mut ok, lib, "cuMemFree_v2\0");
+        s_htod = bind_sym(d, &mut ok, lib, "cuMemcpyHtoD_v2\0");
+        s_dtoh = bind_sym(d, &mut ok, lib, "cuMemcpyDtoH_v2\0");
+        s_htod_a = bind_sym(d, &mut ok, lib, "cuMemcpyHtoDAsync_v2\0");
+        s_dtoh_a = bind_sym(d, &mut ok, lib, "cuMemcpyDtoHAsync_v2\0");
+        s_memset = bind_sym(d, &mut ok, lib, "cuMemsetD8_v2\0");
+        s_sc = bind_sym(d, &mut ok, lib, "cuStreamCreate\0");
+        s_sd = bind_sym(d, &mut ok, lib, "cuStreamDestroy_v2\0");
+        s_ss = bind_sym(d, &mut ok, lib, "cuStreamSynchronize\0");
+        s_mload = bind_sym(d, &mut ok, lib, "cuModuleLoadDataEx\0");
+        s_munload = bind_sym(d, &mut ok, lib, "cuModuleUnload\0");
+        s_mfn = bind_sym(d, &mut ok, lib, "cuModuleGetFunction\0");
+        s_launch = bind_sym(d, &mut ok, lib, "cuLaunchKernel\0");
     }
-}
-
-fn driver_ptr() -> *mut DriverState {
-    return unsafe("DRIVER is a static mut protected by DRIVER.lock") &mut DRIVER as *mut DriverState;
-}
-
-fn set_err_msg(dst: &mut [u8], msg: &str) -> usize {
-    let b = panic.str_bytes(msg);
-    let n = if b.len() < dst.len() then b.len() else dst.len();
-    for i in 0..n {
-        dst[i] = b[i];
+    if !ok {
+        DRIVER.table.state.store(STATE_ERR);
+        return false;
     }
-    return n;
+    DRIVER.table.cu_init.store(s_init);
+    DRIVER.table.cu_device_get_count.store(s_cnt);
+    DRIVER.table.cu_device_get.store(s_get);
+    DRIVER.table.cu_device_get_name.store(s_dname);
+    DRIVER.table.cu_device_get_attribute.store(s_attr);
+    DRIVER.table.cu_device_primary_ctx_retain.store(s_retain);
+    DRIVER.table.cu_device_primary_ctx_release_v2.store(s_release);
+    DRIVER.table.cu_ctx_set_current.store(s_setctx);
+    DRIVER.table.cu_mem_alloc_v2.store(s_alloc);
+    DRIVER.table.cu_mem_free_v2.store(s_free);
+    DRIVER.table.cu_memcpy_htod_v2.store(s_htod);
+    DRIVER.table.cu_memcpy_dtoh_v2.store(s_dtoh);
+    DRIVER.table.cu_memcpy_htod_async_v2.store(s_htod_a);
+    DRIVER.table.cu_memcpy_dtoh_async_v2.store(s_dtoh_a);
+    DRIVER.table.cu_memset_d8_v2.store(s_memset);
+    DRIVER.table.cu_stream_create.store(s_sc);
+    DRIVER.table.cu_stream_destroy_v2.store(s_sd);
+    DRIVER.table.cu_stream_synchronize.store(s_ss);
+    DRIVER.table.cu_module_load_data_ex.store(s_mload);
+    DRIVER.table.cu_module_unload.store(s_munload);
+    DRIVER.table.cu_module_get_function.store(s_mfn);
+    DRIVER.table.cu_launch_kernel.store(s_launch);
+    DRIVER.table.state.store(STATE_OK);
+    return true;
 }
 
 fn load_stage(probe_only: bool, err_buf: &mut [u8], err_len: &mut usize) -> bool {
     if !dl_supported() {
-        *err_len = set_err_msg(err_buf, "dynamic loading is not available on this target");
+        let b = bytes.of_str("dynamic loading is not available on this target");
+        let n = if b.len() < err_buf.len() then b.len() else err_buf.len();
+        for i in 0..n {
+            err_buf[i] = b[i];
+        }
+        *err_len = n;
         return false;
     }
-    let d = driver_ptr();
-    let lp = unsafe("d is static DRIVER; only the lock word address is taken") &mut (*d).lock as *mut u32;
-    unsafe("lp is the futex lock word of DRIVER") { atomic.lock(lp); }
-    let ok = if probe_only then unsafe("DRIVER.lock is held") init_probe_locked(d) else unsafe("DRIVER.lock is held") init_driver_locked(d);
+    let mut g = DRIVER.loader.lock();
+    let d = g.get();
+    let ok = init_locked(d, probe_only);
     if !ok {
-        let n = unsafe("DRIVER.lock is held") (*d).err_len;
-        let lim = if n < err_buf.len() then n else err_buf.len();
+        let lim = if d.err_len < err_buf.len() then d.err_len else err_buf.len();
         for i in 0..lim {
-            err_buf[i] = unsafe("DRIVER.lock is held") (*d).err_buf[i];
+            err_buf[i] = d.err_buf[i];
         }
         *err_len = lim;
     } else {
         *err_len = 0;
     }
-    unsafe("lp is held by this thread") { atomic.unlock(lp); }
     return ok;
 }
 
@@ -326,29 +382,36 @@ pub fn ensure_loaded(err_buf: &mut [u8], err_len: &mut usize) -> bool {
     return load_stage(false, err_buf, err_len);
 }
 
-// ---- CUDA driver API wrappers (all expect ensure_loaded() == true) ----
-
 pub fn init(flags: u32) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("init_driver_locked completed with STATE_OK") (*d).cu_init;
+    let f = entry(&DRIVER.table.cu_init);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     return (unsafe("f is cuInit loaded from libcuda.so.1") ccall1(f, flags as usize)) as% i32;
 }
 
 pub fn driver_get_version(ver_out: &mut i32) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_driver_get_version;
+    let st = DRIVER.table.state.load();
+    let f = if st == STATE_PROBE || st == STATE_OK then DRIVER.table.cu_driver_get_version.load() else 0;
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     return (unsafe("f is cuDriverGetVersion; ver_out is writable") ccall1(f, ver_out as *mut i32 as usize)) as% i32;
 }
 
 pub fn device_get_count(count_out: &mut i32) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_device_get_count;
+    let f = entry(&DRIVER.table.cu_device_get_count);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     return (unsafe("f is cuDeviceGetCount; count_out is writable") ccall1(f, count_out as *mut i32 as usize)) as% i32;
 }
 
 pub fn device_get(dev_out: &mut i32, ordinal: i32) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_device_get;
+    let f = entry(&DRIVER.table.cu_device_get);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     return (unsafe("f is cuDeviceGet; dev_out is writable") ccall2(f, dev_out as *mut i32 as usize, ordinal as isize as% usize)) as% i32;
 }
 
@@ -356,15 +419,19 @@ pub fn device_get_name(buf: &mut [u8], cu_dev: i32) -> i32 {
     if buf.len() == 0 {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_device_get_name;
+    let f = entry(&DRIVER.table.cu_device_get_name);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     let p = &mut buf[0] as *mut u8 as usize;
     return (unsafe("f is cuDeviceGetName; buf has buf.len() writable bytes") ccall3(f, p, buf.len(), cu_dev as isize as% usize)) as% i32;
 }
 
 pub fn device_get_attribute(val_out: &mut i32, attrib: i32, cu_dev: i32) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_device_get_attribute;
+    let f = entry(&DRIVER.table.cu_device_get_attribute);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     return (unsafe("f is cuDeviceGetAttribute; val_out is writable") ccall3(
         f,
         val_out as *mut i32 as usize,
@@ -376,191 +443,275 @@ pub fn device_get_attribute(val_out: &mut i32, attrib: i32, cu_dev: i32) -> i32 
 // Retains the primary context for `cu_dev` and assigns a process-unique generation id so
 // threads skip redundant `cuCtxSetCurrent` calls until the last reference is released.
 pub fn acquire_primary_ctx(cu_dev: i32, ctx_out: &mut usize, ctx_id_out: &mut u64) -> i32 {
-    let d = driver_ptr();
-    let lp = unsafe("d is static DRIVER") &mut (*d).lock as *mut u32;
-    unsafe("lp is the futex lock word of DRIVER") { atomic.lock(lp); }
-    let f = unsafe("DRIVER.lock is held") (*d).cu_device_primary_ctx_retain;
+    let i = cu_dev as isize as% usize;
+    let mut held = if i < DRIVER.slots.len() then Option.Some(DRIVER.slots[i].refs.lock()) else Option.None;
+    let f = entry(&DRIVER.table.cu_device_primary_ctx_retain);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     let mut ctx: usize = 0;
-    let res = (unsafe("f is cuDevicePrimaryCtxRetain; ctx is writable") ccall2(f, &mut ctx as *mut usize as usize, cu_dev as isize as% usize)) as% i32;
+    let res = (unsafe("f is cuDevicePrimaryCtxRetain; ctx is writable") ccall2(f, &mut ctx as *mut usize as usize, i)) as% i32;
     if res != CUDA_SUCCESS {
-        unsafe("lp is held by this thread") { atomic.unlock(lp); }
         return res;
     }
-    let mut id: u64 = 0;
-    if cu_dev >= 0 && (cu_dev as% usize) < MAX_CTX_SLOTS {
-        let idx = cu_dev as% usize;
-        let refs = unsafe("DRIVER.lock is held") (*d).slot_refs[idx];
-        if refs == 0 {
-            id = unsafe("DRIVER.lock is held") (*d).next_ctx_id;
-            unsafe("DRIVER.lock is held") {
-                (*d).next_ctx_id = id + 1;
-                (*d).slot_ctx_id[idx] = id;
+    *ctx_out = ctx;
+    match &mut held {
+        Option.Some(g) => {
+            let refs = g.get();
+            if *refs == 0 {
+                DRIVER.slots[i].id.store(DRIVER.next_ctx_id.fetch_add(1));
             }
-        } else {
-            id = unsafe("DRIVER.lock is held") (*d).slot_ctx_id[idx];
+            *refs = *refs + 1;
+            *ctx_id_out = DRIVER.slots[i].id.load();
         }
-        unsafe("DRIVER.lock is held") { (*d).slot_refs[idx] = refs + 1; }
-    } else {
-        id = unsafe("DRIVER.lock is held") (*d).next_ctx_id;
-        unsafe("DRIVER.lock is held") {
-            (*d).next_ctx_id = id + 1;
-            (*d).unslotted_refs = (*d).unslotted_refs + 1;
+        Option.None => {
+            let _ = DRIVER.unslotted_refs.fetch_add(1);
+            *ctx_id_out = DRIVER.next_ctx_id.fetch_add(1);
         }
     }
-    *ctx_out = ctx;
-    *ctx_id_out = id;
-    unsafe("lp is held by this thread") { atomic.unlock(lp); }
     return CUDA_SUCCESS;
 }
 
 pub fn release_primary_ctx(cu_dev: i32, ctx_id: u64) -> i32 {
     let b = state.block();
-    unsafe("b is this thread's block") {
+    unsafe("thread: b is this thread's block") {
         if (*b).gpu_ctx_id == ctx_id {
             (*b).gpu_ctx_id = 0;
         }
     }
-    let d = driver_ptr();
-    let lp = unsafe("d is static DRIVER") &mut (*d).lock as *mut u32;
-    unsafe("lp is the futex lock word of DRIVER") { atomic.lock(lp); }
-    if cu_dev >= 0 && (cu_dev as% usize) < MAX_CTX_SLOTS {
-        let idx = cu_dev as% usize;
-        let refs = unsafe("DRIVER.lock is held") (*d).slot_refs[idx];
-        if refs > 0 {
-            unsafe("DRIVER.lock is held") {
-                (*d).slot_refs[idx] = refs - 1;
-                if refs == 1 {
-                    (*d).slot_ctx_id[idx] = 0;
+    let i = cu_dev as isize as% usize;
+    let mut held = if i < DRIVER.slots.len() then Option.Some(DRIVER.slots[i].refs.lock()) else Option.None;
+    match &mut held {
+        Option.Some(g) => {
+            let refs = g.get();
+            if *refs > 0 {
+                *refs = *refs - 1;
+                if *refs == 0 {
+                    DRIVER.slots[i].id.store(0);
                 }
             }
         }
-    } else {
-        unsafe("DRIVER.lock is held") {
-            if (*d).unslotted_refs > 0 {
-                (*d).unslotted_refs = (*d).unslotted_refs - 1;
+        Option.None => {
+            if DRIVER.unslotted_refs.load() > 0 {
+                let _ = DRIVER.unslotted_refs.fetch_add(~0u64);
             }
         }
     }
-    let f = unsafe("DRIVER.lock is held") (*d).cu_device_primary_ctx_release_v2;
-    let res = (unsafe("f is cuDevicePrimaryCtxRelease_v2") ccall1(f, cu_dev as isize as% usize)) as% i32;
-    unsafe("lp is held by this thread") { atomic.unlock(lp); }
-    return res;
+    let f = entry(&DRIVER.table.cu_device_primary_ctx_release_v2);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
+    return (unsafe("f is cuDevicePrimaryCtxRelease_v2") ccall1(f, i)) as% i32;
 }
 
 pub fn ctx_is_live(ctx_id: u64) -> bool {
     if ctx_id == 0 {
         return false;
     }
-    let d = driver_ptr();
-    let lp = unsafe("d is static DRIVER") &mut (*d).lock as *mut u32;
-    unsafe("lp is the futex lock word of DRIVER") { atomic.lock(lp); }
-    let mut live = unsafe("DRIVER.lock is held") (*d).unslotted_refs > 0;
-    if !live {
-        for i in 0..MAX_CTX_SLOTS {
-            let sid = unsafe("DRIVER.lock is held") (*d).slot_ctx_id[i];
-            let sref = unsafe("DRIVER.lock is held") (*d).slot_refs[i];
-            if sid == ctx_id && sref > 0 {
-                live = true;
-                break;
-            }
+    if DRIVER.unslotted_refs.load() > 0 {
+        return true;
+    }
+    let slots = &DRIVER.slots;
+    for i in 0..slots.len() {
+        if slots[i].id.load() == ctx_id {
+            return true;
         }
     }
-    unsafe("lp is held by this thread") { atomic.unlock(lp); }
-    return live;
+    return false;
 }
 
 // Makes `ctx` current on the calling CPU thread if it is not already cached on this thread's block.
 pub fn ensure_ctx(ctx: usize, ctx_id: u64) -> i32 {
     let b = state.block();
-    let cur = unsafe("b is this thread's block") (*b).gpu_ctx_id;
+    let cur = unsafe("thread: b is this thread's block") (*b).gpu_ctx_id;
     if cur == ctx_id && ctx_id != 0 {
         return CUDA_SUCCESS;
     }
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_ctx_set_current;
+    let f = entry(&DRIVER.table.cu_ctx_set_current);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     let res = (unsafe("f is cuCtxSetCurrent and ctx is a retained CUcontext") ccall1(f, ctx)) as% i32;
     if res == CUDA_SUCCESS {
-        unsafe("b is this thread's block") { (*b).gpu_ctx_id = ctx_id; }
+        unsafe("thread: b is this thread's block") { (*b).gpu_ctx_id = ctx_id; }
     }
     return res;
 }
 
-pub fn mem_alloc(dptr_out: &mut u64, bytes: usize) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_mem_alloc_v2;
-    return (unsafe("f is cuMemAlloc_v2; dptr_out is writable") ccall2(f, dptr_out as *mut u64 as usize, bytes)) as% i32;
+pub fn mem_alloc(out: &mut DeviceMem, bytes: usize) -> i32 {
+    *out = DeviceMem.none();
+    if bytes == 0 {
+        return CUDA_SUCCESS;
+    }
+    let f = entry(&DRIVER.table.cu_mem_alloc_v2);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
+    let mut dp: u64 = 0;
+    let res = (unsafe("f is cuMemAlloc_v2; dp is writable") ccall2(f, &mut dp as *mut u64 as usize, bytes)) as% i32;
+    if res == CUDA_SUCCESS {
+        *out = DeviceMem.{ dptr: dp, bytes: bytes };
+    }
+    return res;
 }
 
-pub fn mem_free(dptr: u64) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_mem_free_v2;
-    return (unsafe("f is cuMemFree_v2; dptr came from cuMemAlloc_v2") ccall1(f, dptr as usize)) as% i32;
+pub fn mem_free(mem: DeviceMem) -> i32 {
+    if mem.dptr == 0 || mem.bytes == 0 {
+        return CUDA_SUCCESS;
+    }
+    let f = entry(&DRIVER.table.cu_mem_free_v2);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
+    return (unsafe("f is cuMemFree_v2; mem.dptr came from cuMemAlloc_v2") ccall1(f, mem.dptr as usize)) as% i32;
 }
 
-pub fn memcpy_htod(dst_dev: u64, src_host: usize, bytes: usize) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_memcpy_htod_v2;
-    return (unsafe("f is cuMemcpyHtoD_v2; caller guarantees valid pointers and bounds") ccall3(f, dst_dev as usize, src_host, bytes)) as% i32;
+pub fn memcpy_htod<T: Flat>(dst: &mut DeviceMem, src: &[T]) -> i32 {
+    let esz = size_of::<T>();
+    if esz > 0 && src.len() > 0xFFFF_FFFF_FFFF_FFFF / esz {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if src.len() *% esz != dst.bytes {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if dst.bytes == 0 {
+        return CUDA_SUCCESS;
+    }
+    if dst.dptr == 0 || src.len() == 0 {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    let f = entry(&DRIVER.table.cu_memcpy_htod_v2);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
+    let p = &src[0] as *const T as usize;
+    return (unsafe("f is cuMemcpyHtoD_v2; src has dst.bytes readable bytes and dst is allocated") ccall3(f, dst.dptr as usize, p, dst.bytes)) as% i32;
 }
 
-pub fn memcpy_dtoh(dst_host: usize, src_dev: u64, bytes: usize) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_memcpy_dtoh_v2;
-    return (unsafe("f is cuMemcpyDtoH_v2; caller guarantees valid pointers and bounds") ccall3(f, dst_host, src_dev as usize, bytes)) as% i32;
+pub fn memcpy_dtoh<T: Flat>(dst: &mut [T], src: &DeviceMem) -> i32 {
+    let esz = size_of::<T>();
+    if esz > 0 && dst.len() > 0xFFFF_FFFF_FFFF_FFFF / esz {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if dst.len() *% esz != src.bytes {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if src.bytes == 0 {
+        return CUDA_SUCCESS;
+    }
+    if src.dptr == 0 || dst.len() == 0 {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    let f = entry(&DRIVER.table.cu_memcpy_dtoh_v2);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
+    let p = &mut dst[0] as *mut T as usize;
+    return (unsafe("f is cuMemcpyDtoH_v2; dst has src.bytes writable bytes and src is allocated") ccall3(f, p, src.dptr as usize, src.bytes)) as% i32;
 }
 
-pub fn memcpy_htod_async(dst_dev: u64, src_host: usize, bytes: usize, stream: usize) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_memcpy_htod_async_v2;
-    return (unsafe("f is cuMemcpyHtoDAsync_v2; caller guarantees host buffer outlives sync") ccall4(
+pub unsafe("src stays live and unmodified until stream is synchronized")
+fn memcpy_htod_async<T: Flat>(dst: &mut DeviceMem, src: &[T], stream: usize) -> i32 {
+    let esz = size_of::<T>();
+    if esz > 0 && src.len() > 0xFFFF_FFFF_FFFF_FFFF / esz {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if src.len() *% esz != dst.bytes {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if dst.bytes == 0 {
+        return CUDA_SUCCESS;
+    }
+    if dst.dptr == 0 || src.len() == 0 {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    let f = entry(&DRIVER.table.cu_memcpy_htod_async_v2);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
+    let p = &src[0] as *const T as usize;
+    return (unsafe("f is cuMemcpyHtoDAsync_v2; src stays live until stream sync") ccall4(
         f,
-        dst_dev as usize,
-        src_host,
-        bytes,
+        dst.dptr as usize,
+        p,
+        dst.bytes,
         stream,
     )) as% i32;
 }
 
-pub fn memcpy_dtoh_async(dst_host: usize, src_dev: u64, bytes: usize, stream: usize) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_memcpy_dtoh_async_v2;
-    return (unsafe("f is cuMemcpyDtoHAsync_v2; caller guarantees host buffer outlives sync") ccall4(
+pub unsafe("dst stays live and unaliased until stream is synchronized")
+fn memcpy_dtoh_async<T: Flat>(dst: &mut [T], src: &DeviceMem, stream: usize) -> i32 {
+    let esz = size_of::<T>();
+    if esz > 0 && dst.len() > 0xFFFF_FFFF_FFFF_FFFF / esz {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if dst.len() *% esz != src.bytes {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if src.bytes == 0 {
+        return CUDA_SUCCESS;
+    }
+    if src.dptr == 0 || dst.len() == 0 {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    let f = entry(&DRIVER.table.cu_memcpy_dtoh_async_v2);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
+    let p = &mut dst[0] as *mut T as usize;
+    return (unsafe("f is cuMemcpyDtoHAsync_v2; dst stays live until stream sync") ccall4(
         f,
-        dst_host,
-        src_dev as usize,
-        bytes,
+        p,
+        src.dptr as usize,
+        src.bytes,
         stream,
     )) as% i32;
 }
 
-pub fn memset_d8(dst_dev: u64, val: u8, bytes: usize) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_memset_d8_v2;
-    return (unsafe("f is cuMemsetD8_v2; caller guarantees valid device allocation") ccall3(f, dst_dev as usize, val as usize, bytes)) as% i32;
+pub fn memset_d8(dst: &mut DeviceMem, val: u8) -> i32 {
+    if dst.bytes == 0 {
+        return CUDA_SUCCESS;
+    }
+    if dst.dptr == 0 {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    let f = entry(&DRIVER.table.cu_memset_d8_v2);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
+    return (unsafe("f is cuMemsetD8_v2; dst holds dst.bytes allocated device bytes") ccall3(f, dst.dptr as usize, val as usize, dst.bytes)) as% i32;
 }
 
 pub fn stream_create(stream_out: &mut usize, flags: u32) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_stream_create;
+    let f = entry(&DRIVER.table.cu_stream_create);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     return (unsafe("f is cuStreamCreate; stream_out is writable") ccall2(f, stream_out as *mut usize as usize, flags as usize)) as% i32;
 }
 
 pub fn stream_destroy(stream: usize) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_stream_destroy_v2;
+    let f = entry(&DRIVER.table.cu_stream_destroy_v2);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     return (unsafe("f is cuStreamDestroy_v2; stream is a valid CUstream") ccall1(f, stream)) as% i32;
 }
 
 pub fn stream_synchronize(stream: usize) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_stream_synchronize;
+    let f = entry(&DRIVER.table.cu_stream_synchronize);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     return (unsafe("f is cuStreamSynchronize; stream is a valid CUstream") ccall1(f, stream)) as% i32;
 }
 
 pub unsafe("ptx_cstr is a valid NUL-terminated PTX image")
 fn module_load_data_ex(mod_out: &mut usize, ptx_cstr: usize, log_buf: &mut [u8], log_len: &mut usize) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_module_load_data_ex;
+    let f = entry(&DRIVER.table.cu_module_load_data_ex);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     for i in 0..log_buf.len() {
         log_buf[i] = 0;
     }
@@ -587,16 +738,19 @@ fn module_load_data_ex(mod_out: &mut usize, ptx_cstr: usize, log_buf: &mut [u8],
 }
 
 pub fn module_unload(hmod: usize) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_module_unload;
+    let f = entry(&DRIVER.table.cu_module_unload);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     return (unsafe("f is cuModuleUnload; hmod is a valid CUmodule") ccall1(f, hmod)) as% i32;
 }
 
-// `name_cstr` must be NUL-terminated.
 pub unsafe("hmod is a loaded CUmodule and name_cstr is a NUL-terminated kernel name")
 fn module_get_function(fn_out: &mut usize, hmod: usize, name_cstr: usize) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_module_get_function;
+    let f = entry(&DRIVER.table.cu_module_get_function);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     return (unsafe("f is cuModuleGetFunction; hmod and name_cstr are valid") ccall3(f, fn_out as *mut usize as usize, hmod, name_cstr)) as% i32;
 }
 
@@ -613,8 +767,10 @@ fn launch_kernel(
     stream: usize,
     params: usize,
 ) -> i32 {
-    let d = driver_ptr();
-    let f = unsafe("driver table initialized") (*d).cu_launch_kernel;
+    let f = entry(&DRIVER.table.cu_launch_kernel);
+    if f == 0 {
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     return (unsafe("f is cuLaunchKernel; all launch arguments and parameter array are valid") ccall11(
         f,
         kfunc,
@@ -632,12 +788,9 @@ fn launch_kernel(
 }
 
 fn error_str(is_name: bool, code: i32, buf: &mut [u8]) -> usize {
-    let d = driver_ptr();
-    let st = unsafe("reading DRIVER.state after probe/load") (*d).state;
-    if st != STATE_PROBE && st != STATE_OK {
-        return 0;
-    }
-    let f = if is_name then unsafe("driver table initialized") (*d).cu_get_error_name else unsafe("driver table initialized") (*d).cu_get_error_string;
+    let slot = if is_name then &DRIVER.table.cu_get_error_name else &DRIVER.table.cu_get_error_string;
+    let st = DRIVER.table.state.load();
+    let f = if st == STATE_PROBE || st == STATE_OK then slot.load() else 0;
     if f == 0 {
         return 0;
     }

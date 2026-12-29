@@ -1,15 +1,13 @@
 // runtime.gpu_module: lookup of `.stave.gpu` kernel descriptors and lazy `(ctx, k_idx) -> CUfunction` cache.
 
 import runtime.alloc;
-import runtime.atomic;
 import runtime.gpu_driver;
+import runtime.lock;
+import std.bytes;
+import std.cell;
 
 // Link-time pointer to `__stave_gpu_table`, relocated by x64 codegen when `.stave.gpu` is present.
 static mut GPU_TABLE_ADDR: usize = 0;
-
-fn gpu_table_addr() -> usize {
-    return unsafe("GPU_TABLE_ADDR is static and read-only after link") GPU_TABLE_ADDR;
-}
 
 pub const FLAG_2D: u32 = 1;
 pub const FLAG_COLLECTIVE: u32 = 2;
@@ -56,6 +54,18 @@ pub struct KernelSiteRow {
     pub check_kind: u32,
 }
 
+pub view struct DescInfo {
+    pub name: &[u8],
+    pub flags: u32,
+    pub shared_bytes: u32,
+}
+
+pub view struct SiteInfo {
+    pub file: &[u8],
+    pub line: u32,
+    pub col: u32,
+}
+
 struct ModEntry {
     ctx_id: u64,
     k_idx: usize,
@@ -64,51 +74,70 @@ struct ModEntry {
 }
 
 struct ModCache {
-    lock: u32,
     len: usize,
     cap: usize,
     entries: usize,
 }
 
-static mut CACHE: ModCache = ModCache.{
-    lock: 0,
-    len: 0,
-    cap: 0,
-    entries: 0,
+static CACHE: lock.Locked<ModCache> = lock.Locked::<ModCache>.{
+    latch: lock.OPEN,
+    v: cell.UnsafeCell::<ModCache>.new(ModCache.{
+        len: 0,
+        cap: 0,
+        entries: 0,
+    }),
 };
 
-pub fn table_count() -> usize {
-    let base = gpu_table_addr();
-    if base == 0 {
-        return 0;
+pub fn desc_info(k_idx: usize) -> Option<DescInfo> {
+    unsafe("tables: GPU_TABLE_ADDR and its .stave.gpu rows are static and read-only after link") {
+        let base = GPU_TABLE_ADDR;
+        if base == 0 {
+            return Option.None;
+        }
+        let cnt = (*(base as *const GpuTableHeader)).count as% usize;
+        if k_idx >= cnt {
+            return Option.None;
+        }
+        let dp = (base + 16 + k_idx * 72) as *const KernelDesc;
+        let name_ptr = (*dp).name_ptr as usize;
+        let name_len = (*dp).name_len as usize;
+        let flags = (*dp).flags;
+        let shared = (*dp).shared_bytes;
+        let parts: [usize; 2] = [name_ptr, name_len];
+        let name = if name_ptr == 0 || name_len == 0
+            then bytes.of_str("")
+            else *(&parts as *const [usize; 2] as *const &[u8]);
+        return Option.Some(DescInfo.{ name: name, flags: flags, shared_bytes: shared });
     }
-    let hdr = base as *const GpuTableHeader;
-    return unsafe("gpu_table_addr() returns the static .stave.gpu GpuTableHeader") (*hdr).count as% usize;
 }
 
-pub fn desc_at(k_idx: usize) -> *const KernelDesc {
-    let base = gpu_table_addr();
-    if base == 0 {
-        return 0usize as *const KernelDesc;
+pub fn site_info(k_idx: usize, site_id: u32) -> Option<SiteInfo> {
+    unsafe("tables: GPU_TABLE_ADDR and its .stave.gpu rows are static and read-only after link") {
+        let base = GPU_TABLE_ADDR;
+        if base == 0 {
+            return Option.None;
+        }
+        let cnt = (*(base as *const GpuTableHeader)).count as% usize;
+        if k_idx >= cnt {
+            return Option.None;
+        }
+        let dp = (base + 16 + k_idx * 72) as *const KernelDesc;
+        let n_sites = (*dp).n_sites;
+        let sites_ptr = (*dp).sites_ptr as usize;
+        if sites_ptr == 0 || site_id >= n_sites {
+            return Option.None;
+        }
+        let sp = (sites_ptr + (site_id as usize) * 24) as *const KernelSiteRow;
+        let file_ptr = (*sp).file_ptr as usize;
+        let file_len = (*sp).file_len as usize;
+        let line = (*sp).line;
+        let col = (*sp).col;
+        let parts: [usize; 2] = [file_ptr, file_len];
+        let file = if file_ptr == 0 || file_len == 0
+            then bytes.of_str("")
+            else *(&parts as *const [usize; 2] as *const &[u8]);
+        return Option.Some(SiteInfo.{ file: file, line: line, col: col });
     }
-    let hdr = base as *const GpuTableHeader;
-    let cnt = unsafe("gpu_table_addr() returns the static .stave.gpu GpuTableHeader") (*hdr).count as% usize;
-    if k_idx >= cnt {
-        return 0usize as *const KernelDesc;
-    }
-    return (base + 16 + k_idx * 72) as *const KernelDesc;
-}
-
-pub fn site_at(desc: *const KernelDesc, site_id: u32) -> *const KernelSiteRow {
-    if desc == 0usize as *const KernelDesc {
-        return 0usize as *const KernelSiteRow;
-    }
-    let n = unsafe("desc points to a static KernelDesc in .stave.gpu") (*desc).n_sites;
-    let sp = unsafe("desc points to a static KernelDesc in .stave.gpu") (*desc).sites_ptr;
-    if sp == 0 || site_id >= n {
-        return 0usize as *const KernelSiteRow;
-    }
-    return ((sp as usize) + (site_id as usize) * 24) as *const KernelSiteRow;
 }
 
 pub fn driver_call_name(op: u8) -> &str {
@@ -118,11 +147,10 @@ pub fn driver_call_name(op: u8) -> &str {
     return "gpuModule";
 }
 
-unsafe("CACHE.lock is held")
-fn find_entry_locked(ctx_id: u64, k_idx: usize) -> usize {
-    unsafe("CACHE.lock is held") {
-        let len = CACHE.len;
-        let ptr = CACHE.entries;
+fn find_entry_locked(c: &ModCache, ctx_id: u64, k_idx: usize) -> usize {
+    unsafe("CACHE lock is held and c.entries holds c.len ModEntry slots") {
+        let len = c.len;
+        let ptr = c.entries;
         for i in 0..len {
             let e = (ptr + i * 32) as *const ModEntry;
             if (*e).ctx_id == ctx_id && (*e).k_idx == k_idx {
@@ -133,24 +161,23 @@ fn find_entry_locked(ctx_id: u64, k_idx: usize) -> usize {
     }
 }
 
-unsafe("CACHE.lock is held")
-fn prune_dead_ctxs_locked() {
-    unsafe("CACHE.lock is held") {
+fn prune_dead_ctxs_locked(c: &mut ModCache) {
+    unsafe("CACHE lock is held and c.entries holds c.len ModEntry slots") {
         let esz: usize = 32;
         let mut i: usize = 0;
-        while i < CACHE.len {
-            let e = (CACHE.entries + i * esz) as *const ModEntry;
+        while i < c.len {
+            let e = (c.entries + i * esz) as *const ModEntry;
             if !gpu_driver.ctx_is_live((*e).ctx_id) {
-                let last = CACHE.len - 1;
+                let last = c.len - 1;
                 if i != last {
-                    let dst = (CACHE.entries + i * esz) as *mut ModEntry;
-                    let src = (CACHE.entries + last * esz) as *const ModEntry;
+                    let dst = (c.entries + i * esz) as *mut ModEntry;
+                    let src = (c.entries + last * esz) as *const ModEntry;
                     (*dst).ctx_id = (*src).ctx_id;
                     (*dst).k_idx = (*src).k_idx;
                     (*dst).cu_mod = (*src).cu_mod;
                     (*dst).cu_func = (*src).cu_func;
                 }
-                CACHE.len = last;
+                c.len = last;
             } else {
                 i = i + 1;
             }
@@ -158,71 +185,80 @@ fn prune_dead_ctxs_locked() {
     }
 }
 
-unsafe("CACHE.lock is held and desc is valid")
-fn insert_entry_locked(ctx_id: u64, k_idx: usize, cu_mod: usize, cu_func: usize) {
-    unsafe("CACHE.lock is held") {
+fn insert_entry_locked(c: &mut ModCache, ctx_id: u64, k_idx: usize, cu_mod: usize, cu_func: usize) {
+    unsafe("CACHE lock is held and c.entries holds c.len initialized ModEntry slots") {
         let esz: usize = 32;
-        if CACHE.len == CACHE.cap {
-            prune_dead_ctxs_locked();
+        if c.len == c.cap {
+            prune_dead_ctxs_locked(c);
         }
-        if CACHE.len == CACHE.cap {
-            let ncap = if CACHE.cap == 0 then 16usize else CACHE.cap * 2;
+        if c.len == c.cap {
+            let ncap = if c.cap == 0 then 16usize else c.cap * 2;
             let nbuf = alloc.alloc(ncap * esz, 8) as usize;
-            if CACHE.len > 0 && CACHE.entries != 0 {
+            if c.len > 0 && c.entries != 0 {
                 let dst = nbuf as *mut u8;
-                let src = CACHE.entries as *const u8;
-                for i in 0..(CACHE.len * esz) {
+                let src = c.entries as *const u8;
+                for i in 0..(c.len * esz) {
                     *((dst as usize + i) as *mut u8) = *((src as usize + i) as *const u8);
                 }
-                alloc.free(CACHE.entries as *mut u8, CACHE.cap * esz, 8);
+                alloc.free(c.entries as *mut u8, c.cap * esz, 8);
             }
-            CACHE.entries = nbuf;
-            CACHE.cap = ncap;
+            c.entries = nbuf;
+            c.cap = ncap;
         }
-        let slot = (CACHE.entries + CACHE.len * esz) as *mut ModEntry;
+        let slot = (c.entries + c.len * esz) as *mut ModEntry;
         slot.write(ModEntry.{
             ctx_id: ctx_id,
             k_idx: k_idx,
             cu_mod: cu_mod,
             cu_func: cu_func,
         });
-        CACHE.len = CACHE.len + 1;
+        c.len = c.len + 1;
     }
 }
 
-// Resolves `CUfunction` for `(ctx_id, k_idx)`, compiling the kernel's PTX once per context.
 pub fn resolve_func_log(
     cu_ctx: usize,
     ctx_id: u64,
     k_idx: usize,
-    desc: *const KernelDesc,
     out_func: &mut usize,
     out_code: &mut i32,
     out_log: &mut [u8],
     out_log_len: &mut usize,
-) -> u8 {
+) -> (u8, u32) {
     *out_func = 0;
     *out_code = gpu_driver.CUDA_SUCCESS;
     *out_log_len = 0;
-    if desc == 0usize as *const KernelDesc {
-        *out_code = gpu_driver.CUDA_ERROR_INVALID_VALUE;
-        return OP_BAD_DESC;
+    let mut ptx_ptr: usize = 0;
+    let mut entry_ptr: usize = 0;
+    let mut shared: u32 = 0;
+    unsafe("tables: GPU_TABLE_ADDR and its .stave.gpu rows are static and read-only after link") {
+        let base = GPU_TABLE_ADDR;
+        if base == 0 {
+            *out_code = gpu_driver.CUDA_ERROR_INVALID_VALUE;
+            return (OP_BAD_DESC, 0);
+        }
+        let cnt = (*(base as *const GpuTableHeader)).count as% usize;
+        if k_idx >= cnt {
+            *out_code = gpu_driver.CUDA_ERROR_INVALID_VALUE;
+            return (OP_BAD_DESC, 0);
+        }
+        let dp = (base + 16 + k_idx * 72) as *const KernelDesc;
+        ptx_ptr = (*dp).ptx_ptr as usize;
+        entry_ptr = (*dp).entry_ptr as usize;
+        shared = (*dp).shared_bytes;
     }
     let cr = gpu_driver.ensure_ctx(cu_ctx, ctx_id);
     if cr != gpu_driver.CUDA_SUCCESS {
         *out_code = cr;
-        return OP_CTX;
+        return (OP_CTX, 0);
     }
-    let lp = unsafe("CACHE is static") &mut CACHE.lock as *mut u32;
-    unsafe("lp is CACHE.lock") { atomic.lock(lp); }
-    let existing = unsafe("CACHE.lock is held") find_entry_locked(ctx_id, k_idx);
+    let mut g = CACHE.lock();
+    let c = g.get();
+    let existing = find_entry_locked(c, ctx_id, k_idx);
     if existing != 0 {
-        unsafe("lp is held") { atomic.unlock(lp); }
         *out_func = existing;
-        return OP_OK;
+        return (OP_OK, shared);
     }
-    let ptx_ptr = unsafe("desc points to valid KernelDesc") (*desc).ptx_ptr as usize;
-    let entry_ptr = unsafe("desc points to valid KernelDesc") (*desc).entry_ptr as usize;
     let mut cu_mod: usize = 0;
     let lr = unsafe("ptx_ptr is NUL-terminated PTX text in .stave.gpu") gpu_driver.module_load_data_ex(
         &mut cu_mod,
@@ -231,34 +267,18 @@ pub fn resolve_func_log(
         out_log_len,
     );
     if lr != gpu_driver.CUDA_SUCCESS {
-        unsafe("lp is held") { atomic.unlock(lp); }
         *out_code = lr;
-        return OP_LOAD_MOD;
+        return (OP_LOAD_MOD, 0);
     }
     *out_log_len = 0;
     let mut cu_func: usize = 0;
     let fr = unsafe("cu_mod is valid CUmodule and entry_ptr is NUL-terminated") gpu_driver.module_get_function(&mut cu_func, cu_mod, entry_ptr);
     if fr != gpu_driver.CUDA_SUCCESS {
         let _u = gpu_driver.module_unload(cu_mod);
-        unsafe("lp is held") { atomic.unlock(lp); }
         *out_code = fr;
-        return OP_GET_FUNC;
+        return (OP_GET_FUNC, 0);
     }
-    unsafe("CACHE.lock is held") { insert_entry_locked(ctx_id, k_idx, cu_mod, cu_func); }
-    unsafe("lp is held") { atomic.unlock(lp); }
+    insert_entry_locked(c, ctx_id, k_idx, cu_mod, cu_func);
     *out_func = cu_func;
-    return OP_OK;
-}
-
-pub fn resolve_func(
-    cu_ctx: usize,
-    ctx_id: u64,
-    k_idx: usize,
-    desc: *const KernelDesc,
-    out_func: &mut usize,
-    out_code: &mut i32,
-) -> u8 {
-    let mut empty: [u8; 0] = [];
-    let mut dummy: usize = 0;
-    return resolve_func_log(cu_ctx, ctx_id, k_idx, desc, out_func, out_code, &mut empty, &mut dummy);
+    return (OP_OK, shared);
 }

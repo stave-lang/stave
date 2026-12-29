@@ -66,8 +66,10 @@ impl<T> Slots<T> {
     pub fn one(self, x: T) -> &mut T from self {
         if self.len >= self.room { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
         let q = mem.at(self.p, self.len);
-        unsafe("len < room: slot len is one of the slots and holds no value yet") { q.write(x); }
-        return unsafe("slot len holds x now; self is given up, so only the result reaches it") &mut *q;
+        unsafe("len < room: slot len is one of the slots and holds no value before the write; it holds x after it, and self is given up, so only the result reaches it") {
+            q.write(x);
+            return &mut *q;
+        }
     }
 
     pub fn filled(self) -> &mut [T] from self {

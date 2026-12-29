@@ -326,10 +326,10 @@ impl<K: view, V: view> HashMap<K, V> {
     pub fn for_each(&self, f: fn(&K, &V)) {
         let site = panic.user_site();
         if self.len == 0 { return; }
-        let first = self.entry_ptr(0);
         for i in 0..self.cap() {
-            if self.hash_at(i) != 0 {
-                let e = unsafe("hash: i is below cap, and the hash of slot i is not 0, so its entry is there") &*mem.at(first, i);
+            let s = self.slot(i);
+            if s.hash != 0 {
+                let e = s.entry();
                 panic.set_user_site(site);
                 f(&e.key, &e.val);
             }

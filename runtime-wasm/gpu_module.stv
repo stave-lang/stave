@@ -42,17 +42,27 @@ pub struct KernelSiteRow {
     pub check_kind: u32,
 }
 
-pub fn table_count() -> usize { return 0; }
-
-pub fn desc_at(k_idx: usize) -> *const KernelDesc {
-    let _ = k_idx;
-    return 0usize as *const KernelDesc;
+pub view struct DescInfo {
+    pub name: &[u8],
+    pub flags: u32,
+    pub shared_bytes: u32,
 }
 
-pub fn site_at(desc: *const KernelDesc, site_id: u32) -> *const KernelSiteRow {
-    let _ = desc;
+pub view struct SiteInfo {
+    pub file: &[u8],
+    pub line: u32,
+    pub col: u32,
+}
+
+pub fn desc_info(k_idx: usize) -> Option<DescInfo> {
+    let _ = k_idx;
+    return Option.None;
+}
+
+pub fn site_info(k_idx: usize, site_id: u32) -> Option<SiteInfo> {
+    let _ = k_idx;
     let _ = site_id;
-    return 0usize as *const KernelSiteRow;
+    return Option.None;
 }
 
 pub fn driver_call_name(op: u8) -> &str {
@@ -66,36 +76,17 @@ pub fn resolve_func_log(
     cu_ctx: usize,
     ctx_id: u64,
     k_idx: usize,
-    desc: *const KernelDesc,
     out_func: &mut usize,
     out_code: &mut i32,
     out_log: &mut [u8],
     out_log_len: &mut usize,
-) -> u8 {
+) -> (u8, u32) {
     let _ = cu_ctx;
     let _ = ctx_id;
     let _ = k_idx;
-    let _ = desc;
     let _ = out_log;
     *out_func = 0;
     *out_code = 100;
     *out_log_len = 0;
-    return OP_BAD_DESC;
-}
-
-pub fn resolve_func(
-    cu_ctx: usize,
-    ctx_id: u64,
-    k_idx: usize,
-    desc: *const KernelDesc,
-    out_func: &mut usize,
-    out_code: &mut i32,
-) -> u8 {
-    let _ = cu_ctx;
-    let _ = ctx_id;
-    let _ = k_idx;
-    let _ = desc;
-    *out_func = 0;
-    *out_code = 100;
-    return OP_BAD_DESC;
+    return (OP_BAD_DESC, 0);
 }

@@ -14,9 +14,6 @@ pub const CK_OVERFLOW: u32 = 1;
 pub const CK_DIV_ZERO: u32 = 2;
 pub const CK_SHIFT: u32 = 3;
 
-pub const LAUNCH_OK: u8 = 0;
-pub const LAUNCH_DRV: u8 = 1;
-
 // 16-byte device error record written by failed PTX checks.
 pub struct GpuErrorRecord {
     pub fail: u64,
@@ -24,33 +21,35 @@ pub struct GpuErrorRecord {
     pub pad: u32,
 }
 
-pub fn alloc_error_record(cu_ctx: usize, ctx_id: u64, out_dptr: &mut u64, out_code: &mut i32) -> &str {
-    *out_dptr = 0;
+impl Copy for GpuErrorRecord {}
+
+pub fn alloc_error_record(cu_ctx: usize, ctx_id: u64, out: &mut gpu_driver.DeviceMem, out_code: &mut i32) -> &str {
+    *out = gpu_driver.DeviceMem.none();
     *out_code = gpu_driver.CUDA_SUCCESS;
     let cr = gpu_driver.ensure_ctx(cu_ctx, ctx_id);
     if cr != gpu_driver.CUDA_SUCCESS {
         *out_code = cr;
         return "cuCtxSetCurrent";
     }
-    let mut dp: u64 = 0;
-    let ar = gpu_driver.mem_alloc(&mut dp, ERR_REC_SIZE);
+    let mut mem = gpu_driver.DeviceMem.none();
+    let ar = gpu_driver.mem_alloc(&mut mem, ERR_REC_SIZE);
     if ar != gpu_driver.CUDA_SUCCESS {
         *out_code = ar;
         return "cuMemAlloc_v2";
     }
-    let sr = gpu_driver.memset_d8(dp, 0xFF, ERR_REC_SIZE);
+    let sr = gpu_driver.memset_d8(&mut mem, 0xFF);
     if sr != gpu_driver.CUDA_SUCCESS {
-        let _f = gpu_driver.mem_free(dp);
+        let _f = gpu_driver.mem_free(mem);
         *out_code = sr;
         return "cuMemsetD8_v2";
     }
-    *out_dptr = dp;
+    *out = mem;
     return "";
 }
 
-pub fn reset_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64, out_code: &mut i32) -> &str {
+pub fn reset_error_record(cu_ctx: usize, ctx_id: u64, err_rec: &mut gpu_driver.DeviceMem, out_code: &mut i32) -> &str {
     *out_code = gpu_driver.CUDA_SUCCESS;
-    if dptr == 0 {
+    if err_rec.dptr() == 0 {
         return "";
     }
     let cr = gpu_driver.ensure_ctx(cu_ctx, ctx_id);
@@ -58,7 +57,7 @@ pub fn reset_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64, out_code: &mut 
         *out_code = cr;
         return "cuCtxSetCurrent";
     }
-    let sr = gpu_driver.memset_d8(dptr, 0xFF, ERR_REC_SIZE);
+    let sr = gpu_driver.memset_d8(err_rec, 0xFF);
     if sr != gpu_driver.CUDA_SUCCESS {
         *out_code = sr;
         return "cuMemsetD8_v2";
@@ -66,17 +65,17 @@ pub fn reset_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64, out_code: &mut 
     return "";
 }
 
-pub fn free_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64) {
-    if dptr == 0 {
+pub fn free_error_record(cu_ctx: usize, ctx_id: u64, err_rec: gpu_driver.DeviceMem) {
+    if err_rec.dptr() == 0 {
         return;
     }
     let _c = gpu_driver.ensure_ctx(cu_ctx, ctx_id);
-    let _f = gpu_driver.mem_free(dptr);
+    let _f = gpu_driver.mem_free(err_rec);
 }
 
-pub fn read_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64, out: &mut GpuErrorRecord, out_code: &mut i32) -> &str {
+pub fn read_error_record(cu_ctx: usize, ctx_id: u64, err_rec: &gpu_driver.DeviceMem, out: &mut GpuErrorRecord, out_code: &mut i32) -> &str {
     *out_code = gpu_driver.CUDA_SUCCESS;
-    if dptr == 0 {
+    if err_rec.dptr() == 0 {
         out.fail = FAIL_NONE;
         out.launch = LAUNCH_NONE;
         out.pad = LAUNCH_NONE;
@@ -87,22 +86,21 @@ pub fn read_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64, out: &mut GpuErr
         *out_code = cr;
         return "cuCtxSetCurrent";
     }
-    let mr = gpu_driver.memcpy_dtoh(out as *mut GpuErrorRecord as usize, dptr, ERR_REC_SIZE);
+    let mut buf: [GpuErrorRecord; 1] = [GpuErrorRecord.{ fail: FAIL_NONE, launch: LAUNCH_NONE, pad: LAUNCH_NONE }];
+    let mr = gpu_driver.memcpy_dtoh(&mut buf, err_rec);
     if mr != gpu_driver.CUDA_SUCCESS {
         *out_code = mr;
         return "cuMemcpyDtoH_v2";
     }
+    *out = buf[0];
     return "";
 }
 
-// Appends `(err_dptr, seq)` to `params[n_user_params..+2]`, resolves `cu_func`, and submits
-// `cuLaunchKernel` on `hstream`. Empty return string on success, else driver call name.
-pub unsafe("params has n_user_params + 2 slots matching desc's PTX entry")
+pub unsafe("params has n_user_params + 2 slots matching k_idx PTX entry")
 fn launch_kernel_log(
     cu_ctx: usize,
     ctx_id: u64,
     hstream: usize,
-    desc: *const gpu_module.KernelDesc,
     k_idx: usize,
     err_dptr: u64,
     seq: u32,
@@ -119,7 +117,9 @@ fn launch_kernel_log(
     out_log_len: &mut usize,
 ) -> &str {
     let mut cu_func: usize = 0;
-    let op = gpu_module.resolve_func_log(cu_ctx, ctx_id, k_idx, desc, &mut cu_func, out_code, out_log, out_log_len);
+    let res = gpu_module.resolve_func_log(cu_ctx, ctx_id, k_idx, &mut cu_func, out_code, out_log, out_log_len);
+    let op = res.0;
+    let shared = res.1;
     if op != gpu_module.OP_OK {
         return gpu_module.driver_call_name(op);
     }
@@ -131,7 +131,6 @@ fn launch_kernel_log(
         *p_rec = &mut rec_arg as *mut u64 as usize;
         *p_seq = &mut seq_arg as *mut u64 as usize;
     }
-    let shared = unsafe("desc points to a static KernelDesc") (*desc).shared_bytes;
     let lr = unsafe("cu_func, hstream, and params are valid for cuLaunchKernel") gpu_driver.launch_kernel(
         cu_func,
         gdx,
@@ -150,49 +149,6 @@ fn launch_kernel_log(
     }
     *out_code = gpu_driver.CUDA_SUCCESS;
     return "";
-}
-
-pub unsafe("params has n_user_params + 2 slots matching desc's PTX entry")
-fn launch_kernel(
-    cu_ctx: usize,
-    ctx_id: u64,
-    hstream: usize,
-    desc: *const gpu_module.KernelDesc,
-    k_idx: usize,
-    err_dptr: u64,
-    seq: u32,
-    gdx: u32,
-    gdy: u32,
-    gdz: u32,
-    bdx: u32,
-    bdy: u32,
-    bdz: u32,
-    params: *mut usize,
-    n_user_params: usize,
-    out_code: &mut i32,
-) -> &str {
-    let mut empty: [u8; 0] = [];
-    let mut dummy: usize = 0;
-    return unsafe("params has n_user_params + 2 slots matching desc's PTX entry (caller)") launch_kernel_log(
-        cu_ctx,
-        ctx_id,
-        hstream,
-        desc,
-        k_idx,
-        err_dptr,
-        seq,
-        gdx,
-        gdy,
-        gdz,
-        bdx,
-        bdy,
-        bdz,
-        params,
-        n_user_params,
-        out_code,
-        &mut empty,
-        &mut dummy,
-    );
 }
 
 // Decodes a packed failure key `(ltid << 24) | (site_id << 2) | check_kind` using launch dims.

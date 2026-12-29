@@ -16,11 +16,13 @@ pub struct ProbeInfo {
     pub cc_major: u32,
     pub cc_minor: u32,
     pub err_code: i32,
-    pub call_ptr: usize,
     pub call_len: usize,
+    pub call_buf: [u8; 32],
     pub err_len: usize,
     pub err_buf: [u8; 256],
 }
+
+impl Copy for ProbeInfo {}
 
 pub fn probe(out: &mut ProbeInfo) -> bool {
     out.status = PROBE_NO_DRIVER;
@@ -30,8 +32,8 @@ pub fn probe(out: &mut ProbeInfo) -> bool {
     out.cc_major = 0;
     out.cc_minor = 0;
     out.err_code = 0;
-    out.call_ptr = 0;
     out.call_len = 0;
+    out.call_buf = [0u8; 32];
     out.err_len = 0;
     return false;
 }

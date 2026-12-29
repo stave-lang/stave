@@ -2,7 +2,8 @@
 // `Error`) and device kernel surface types and operations.
 
 import runtime.alloc;
-import runtime.atomic as rt_atomic;
+import plat.atomic as plat_atomic;
+import plat.word;
 import runtime.errtrace;
 import runtime.gpu_driver;
 import runtime.gpu_launch;
@@ -10,6 +11,8 @@ import runtime.gpu_module;
 import runtime.gpu_probe;
 import runtime.panic;
 import std.atomic;
+import std.bytes;
+import std.cell;
 import std.core;
 import std.debug;
 import std.fmt;
@@ -260,8 +263,9 @@ fn probe_to_error(info: &gpu_probe.ProbeInfo) -> Error {
             needed: (gpu_driver.REQ_CC_MAJOR, gpu_driver.REQ_CC_MINOR),
         };
     }
-    let call_s = if info.call_ptr != 0 && info.call_len > 0 then unsafe("call_ptr comes from static .rodata in gpu_probe") mem.str_from(info, info.call_ptr as *const u8, info.call_len) else "cuInit";
-    return driver_error(call_s, info.err_code);
+    let n = if info.call_len <= 32 then info.call_len else 32;
+    let call_s = if n > 0 then bytes_to_string(&info.call_buf[0..n]) else string.String.from_str("cuInit");
+    return driver_error(call_s.as_str(), info.err_code);
 }
 
 // Runs the lazy, cached CUDA driver and compute-capability probe.
@@ -282,7 +286,7 @@ fn empty_probe_info() -> gpu_probe.ProbeInfo {
         cc_major: 0,
         cc_minor: 0,
         err_code: 0,
-        call_ptr: 0,
+        call_buf: [0u8; 32],
         call_len: 0,
         err_len: 0,
         err_buf: [0u8; 256],
@@ -479,51 +483,30 @@ impl Device {
             let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
             return driver_fail("cuStreamCreate", sr);
         }
-        let mut hist_buf = 0usize as *mut LaunchHist;
-        let hist_cap: usize = 64;
-        hist_buf = alloc.alloc(hist_cap * mem.type_size::<LaunchHist>(), mem.type_align::<LaunchHist>()) as *mut LaunchHist;
-        let inner = alloc.alloc(mem.type_size::<StreamInner>(), mem.type_align::<StreamInner>()) as *mut StreamInner;
-        unsafe("inner is a fresh aligned allocation for StreamInner") {
-            inner.write(StreamInner.{
-                refs: atomic.U64.new(1),
-                cu_dev: self.cu_dev,
-                ctx: ctx,
-                ctx_id: ctx_id,
-                handle: handle,
-                max_threads: self.max_threads,
-                shared_mem: self.shared_mem,
-                warp_size: self.warp_size,
-                lock: 0,
-                err_dptr: 0,
-                next_seq: 1,
-                hist_len: 0,
-                hist_cap: hist_cap,
-                hist_ptr: hist_buf,
-                poison_len: 0,
-                poison_cap: 0,
-                poison_ptr: 0usize as *mut PoisonRec,
-            });
-        }
-        return Result.Ok(Stream.{ sref: StreamRef.{ inner: inner, seq: 0 } });
+        let state = StreamState.{
+            err_rec: gpu_driver.DeviceMem.none(),
+            next_seq: 1,
+            hist: vec.Vec::<LaunchHist>.with_capacity(64),
+            poison: vec.Vec::<PoisonRec>.new(),
+        };
+        let inner = StreamInner.{
+            refs: atomic.U64.new(1),
+            cu_dev: self.cu_dev,
+            ctx: ctx,
+            ctx_id: ctx_id,
+            handle: handle,
+            max_threads: self.max_threads,
+            shared_mem: self.shared_mem,
+            warp_size: self.warp_size,
+            state: StreamLock.{
+                w: word.Word32.{ v: cell.UnsafeCell::<u32>.new(0) },
+                v: cell.UnsafeCell::<StreamState>.new(state),
+            },
+        };
+        return Result.Ok(Stream.{ sref: StreamRef.{ box: StreamBox.new(inner), seq: 0 } });
     }
 
-    fn alloc_raw<T: core.Flat>(&self, n: usize, host_ptr: usize, copy_host: bool) -> Result<Buf<T>, Error> {
-        let esize = mem.type_size::<T>();
-        if n == 0 || esize == 0 {
-            return Result.Ok(Buf::<T>.{
-                dptr: 0,
-                len: n,
-                bytes: 0,
-                cu_dev: self.cu_dev,
-                ctx: self.ctx,
-                ctx_id: self.ctx_id,
-                has_ctx: false,
-            });
-        }
-        if n > USIZE_MAX / esize {
-            return err_fail(Error.OutOfMemory.{ bytes: ~0u64 });
-        }
-        let bytes = n * esize;
+    fn alloc_buf(&self, bytes: usize) -> Result<(gpu_driver.DeviceMem, usize, u64), Error> {
         let mut ctx: usize = 0;
         let mut ctx_id: u64 = 0;
         let rr = gpu_driver.acquire_primary_ctx(self.cu_dev, &mut ctx, &mut ctx_id);
@@ -535,8 +518,8 @@ impl Device {
             let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
             return driver_fail("cuCtxSetCurrent", cr);
         }
-        let mut dptr: u64 = 0;
-        let ar = gpu_driver.mem_alloc(&mut dptr, bytes);
+        let mut dm = gpu_driver.DeviceMem.none();
+        let ar = gpu_driver.mem_alloc(&mut dm, bytes);
         if ar == gpu_driver.CUDA_ERROR_OUT_OF_MEMORY {
             let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
             return err_fail(Error.OutOfMemory.{ bytes: bytes as u64 });
@@ -545,16 +528,41 @@ impl Device {
             let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
             return driver_fail("cuMemAlloc_v2", ar);
         }
-        let ir = if copy_host then gpu_driver.memcpy_htod(dptr, host_ptr, bytes) else gpu_driver.memset_d8(dptr, 0, bytes);
-        if ir != gpu_driver.CUDA_SUCCESS {
-            let _f = gpu_driver.mem_free(dptr);
-            let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
-            return driver_fail(if copy_host then "cuMemcpyHtoD_v2" else "cuMemsetD8_v2", ir);
+        return Result.Ok((dm, ctx, ctx_id));
+    }
+
+    fn empty_buf<T: core.Flat>(&self, n: usize) -> Buf<T> {
+        return Buf::<T>.{
+            dptr: 0,
+            len: n,
+            mem: gpu_driver.DeviceMem.none(),
+            cu_dev: self.cu_dev,
+            ctx: self.ctx,
+            ctx_id: self.ctx_id,
+            has_ctx: false,
+        };
+    }
+
+    pub fn alloc<T: core.Flat>(&self, n: usize) -> Result<Buf<T>, Error> {
+        let esize = mem.type_size::<T>();
+        if n == 0 || esize == 0 {
+            return Result.Ok(self.empty_buf::<T>(n));
         }
+        if n > USIZE_MAX / esize {
+            return err_fail(Error.OutOfMemory.{ bytes: ~0u64 });
+        }
+        let (mut dm, ctx, ctx_id) = self.alloc_buf(n * esize)?;
+        let ir = gpu_driver.memset_d8(&mut dm, 0);
+        if ir != gpu_driver.CUDA_SUCCESS {
+            let _f = gpu_driver.mem_free(dm);
+            let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
+            return driver_fail("cuMemsetD8_v2", ir);
+        }
+        let dptr = dm.dptr();
         return Result.Ok(Buf::<T>.{
             dptr: dptr,
             len: n,
-            bytes: bytes,
+            mem: dm,
             cu_dev: self.cu_dev,
             ctx: ctx,
             ctx_id: ctx_id,
@@ -562,15 +570,32 @@ impl Device {
         });
     }
 
-    // Allocates `n` zero-initialized elements of `T` in device global memory.
-    pub fn alloc<T: core.Flat>(&self, n: usize) -> Result<Buf<T>, Error> {
-        return self.alloc_raw::<T>(n, 0, false);
-    }
-
-    // Allocates a device buffer matching `src.len()` and copies `src` to it synchronously.
     pub fn alloc_copy<T: core.Flat>(&self, src: &[T]) -> Result<Buf<T>, Error> {
-        let p = if src.len() > 0 then (mem.slice_ptr(src) as usize) else 0;
-        return self.alloc_raw::<T>(src.len(), p, true);
+        let n = src.len();
+        let esize = mem.type_size::<T>();
+        if n == 0 || esize == 0 {
+            return Result.Ok(self.empty_buf::<T>(n));
+        }
+        if n > USIZE_MAX / esize {
+            return err_fail(Error.OutOfMemory.{ bytes: ~0u64 });
+        }
+        let (mut dm, ctx, ctx_id) = self.alloc_buf(n * esize)?;
+        let ir = gpu_driver.memcpy_htod(&mut dm, src);
+        if ir != gpu_driver.CUDA_SUCCESS {
+            let _f = gpu_driver.mem_free(dm);
+            let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
+            return driver_fail("cuMemcpyHtoD_v2", ir);
+        }
+        let dptr = dm.dptr();
+        return Result.Ok(Buf::<T>.{
+            dptr: dptr,
+            len: n,
+            mem: dm,
+            cu_dev: self.cu_dev,
+            ctx: ctx,
+            ctx_id: ctx_id,
+            has_ctx: true,
+        });
     }
 }
 
@@ -596,6 +621,128 @@ struct PoisonRec {
     bdy: u32,
 }
 
+impl core.Copy for LaunchHist {}
+impl core.Copy for PoisonRec {}
+
+struct StreamState {
+    err_rec: gpu_driver.DeviceMem,
+    next_seq: u32,
+    hist: vec.Vec<LaunchHist>,
+    poison: vec.Vec<PoisonRec>,
+}
+
+impl StreamState {
+    fn record_launch_hist(&mut self, h: LaunchHist) {
+        self.hist.push(h);
+    }
+
+    fn find_launch_hist(&self, seq: u32) -> LaunchHist {
+        let mut i = self.hist.len();
+        while i > 0 {
+            i = i - 1;
+            let h = *self.hist.get_ref(i);
+            if h.seq == seq {
+                return h;
+            }
+        }
+        return LaunchHist.{ seq: seq, active: 0, k_idx: 0, gdx: 1, gdy: 1, bdx: 1, bdy: 1 };
+    }
+
+    fn count_active_hist_in_range(&self, lo: u32, hi: u32) -> u32 {
+        let mut cnt: u32 = 0;
+        for i in 0..self.hist.len() {
+            let h = *self.hist.get_ref(i);
+            if h.active != 0 && lo <= h.seq && h.seq <= hi {
+                cnt = cnt + 1;
+            }
+        }
+        return cnt;
+    }
+
+    fn mark_hist_retired(&mut self, seq: u32) {
+        let mut i = self.hist.len();
+        while i > 0 {
+            i = i - 1;
+            if self.hist.get_ref(i).seq == seq {
+                self.hist.get_mut(i).active = 0;
+                return;
+            }
+        }
+    }
+
+    fn prune_hist_before(&mut self, before_seq: u32) {
+        let mut i: usize = 0;
+        while i < self.hist.len() {
+            let h = *self.hist.get_ref(i);
+            if h.active == 0 && h.seq < before_seq {
+                let _removed = self.hist.swap_remove(i);
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+
+    fn push_poison(&mut self, prec: PoisonRec) {
+        self.poison.push(prec);
+    }
+
+    fn consume_poison_for_seq(&mut self, seq: u32) -> Option<PoisonRec> {
+        for i in 0..self.poison.len() {
+            let prec = *self.poison.get_ref(i);
+            if prec.fail_seq <= seq && seq <= prec.until_seq {
+                if prec.remaining > 1 {
+                    self.poison.get_mut(i).remaining = prec.remaining - 1;
+                    return Option.Some(prec);
+                }
+                return Option.Some(self.poison.swap_remove(i));
+            }
+        }
+        return Option.None;
+    }
+
+    fn ensure_err_rec(&mut self, ctx: usize, ctx_id: u64, out_code: &mut i32) -> &str {
+        if self.err_rec.dptr() != 0 {
+            *out_code = gpu_driver.CUDA_SUCCESS;
+            return "";
+        }
+        return gpu_launch.alloc_error_record(ctx, ctx_id, &mut self.err_rec, out_code);
+    }
+
+    fn retire_seq(&mut self, seq: u32) {
+        self.mark_hist_retired(seq);
+        let _ignored = self.consume_poison_for_seq(seq);
+    }
+}
+
+struct StreamLock {
+    w: word.Word32,
+    v: cell.UnsafeCell<StreamState>,
+}
+
+view struct StreamGuard {
+    of: &StreamLock,
+}
+
+impl StreamLock {
+    fn lock(&self) -> StreamGuard from self {
+        plat_atomic.lock_word(&self.w);
+        return StreamGuard.{ of: self };
+    }
+}
+
+impl StreamGuard {
+    fn get_mut(&mut self) -> &mut StreamState from self {
+        let p = self.of.v.get();
+        return unsafe("stream: guard holds the stream lock and is borrowed exclusively") &mut *p;
+    }
+}
+
+impl core.Drop for StreamGuard {
+    fn drop(&mut self) {
+        plat_atomic.unlock_word(&self.of.w);
+    }
+}
+
 struct StreamInner {
     refs: atomic.U64,
     cu_dev: i32,
@@ -605,98 +752,67 @@ struct StreamInner {
     max_threads: u32,
     shared_mem: u32,
     warp_size: u32,
-    lock: u32,
-    err_dptr: u64,
-    next_seq: u32,
-    hist_len: usize,
-    hist_cap: usize,
-    hist_ptr: *mut LaunchHist,
-    poison_len: usize,
-    poison_cap: usize,
-    poison_ptr: *mut PoisonRec,
+    state: StreamLock,
 }
 
-impl core.Copy for LaunchHist {}
-impl core.Copy for PoisonRec {}
+struct StreamBox {
+    ptr: *mut StreamInner,
+}
 
-unsafe("ptr is null or holds len initialized T elements allocated with alloc.alloc")
-fn realloc_buf<T: core.Copy>(ptr: *mut T, len: usize, old_cap: usize, new_cap: usize) -> *mut T {
-    let esz = mem.type_size::<T>();
-    let eal = mem.type_align::<T>();
-    let nbuf = unsafe("alloc.alloc allocates new_cap elements with valid layout") alloc.alloc(new_cap * esz, eal) as *mut T;
-    if old_cap > 0 && ptr != 0usize as *mut T {
-        unsafe("ptr and nbuf are valid for len initialized T elements and old_cap capacity") {
-            for i in 0..len {
-                let dst = (nbuf as usize + i * esz) as *mut T;
-                let src = (ptr as usize + i * esz) as *const T;
-                dst.write(*src);
-            }
-            alloc.free(ptr as *mut u8, old_cap * esz, eal);
+impl StreamBox {
+    fn new(inner: StreamInner) -> StreamBox {
+        let p = alloc.alloc(mem.type_size::<StreamInner>(), mem.type_align::<StreamInner>()) as *mut StreamInner;
+        unsafe("stream: p is a fresh aligned allocation for StreamInner") {
+            p.write(inner);
         }
+        return StreamBox.{ ptr: p };
     }
-    return nbuf;
+
+    fn get(&self) -> &StreamInner from self {
+        return unsafe("stream: a StreamBox owns a live reference-counted StreamInner") &*self.ptr;
+    }
+
+    fn clone_ref(&self) -> StreamBox {
+        let _old = self.get().refs.fetch_add(1);
+        return StreamBox.{ ptr: self.ptr };
+    }
 }
 
-unsafe("ptr is null or allocated for cap T elements with alloc.alloc")
-fn free_buf<T>(ptr: *mut T, cap: usize) {
-    if ptr != 0usize as *mut T && cap > 0 {
-        unsafe("ptr was allocated for cap T elements with alloc.alloc") {
-            alloc.free(ptr as *mut u8, cap * mem.type_size::<T>(), mem.type_align::<T>());
+impl core.Drop for StreamBox {
+    fn drop(&mut self) {
+        let old = self.get().refs.fetch_add(~0u64);
+        if old != 1 {
+            return;
         }
-    }
-}
-
-fn stream_retain(inner: *mut StreamInner) {
-    let _old = unsafe("inner is live StreamInner") (*inner).refs.fetch_add(1);
-}
-
-fn stream_release(inner: *mut StreamInner) {
-    if inner == 0usize as *mut StreamInner {
-        return;
-    }
-    let old = unsafe("inner is live StreamInner") (*inner).refs.fetch_add(~0u64);
-    if old != 1 {
-        return;
-    }
-    let cu_dev = unsafe("last ref: no concurrent access") (*inner).cu_dev;
-    let ctx = unsafe("last ref: no concurrent access") (*inner).ctx;
-    let ctx_id = unsafe("last ref: no concurrent access") (*inner).ctx_id;
-    let handle = unsafe("last ref: no concurrent access") (*inner).handle;
-    let err_dptr = unsafe("last ref: no concurrent access") (*inner).err_dptr;
-    let hist_ptr = unsafe("last ref: no concurrent access") (*inner).hist_ptr;
-    let hist_cap = unsafe("last ref: no concurrent access") (*inner).hist_cap;
-    let poison_ptr = unsafe("last ref: no concurrent access") (*inner).poison_ptr;
-    let poison_cap = unsafe("last ref: no concurrent access") (*inner).poison_cap;
-    if err_dptr != 0 {
-        gpu_launch.free_error_record(ctx, ctx_id, err_dptr);
-    }
-    unsafe("hist_ptr and poison_ptr were allocated with alloc.alloc and last ref has no concurrent access") {
-        free_buf(hist_ptr, hist_cap);
-        free_buf(poison_ptr, poison_cap);
-    }
-    let _c = gpu_driver.ensure_ctx(ctx, ctx_id);
-    let _d = gpu_driver.stream_destroy(handle);
-    let _r = gpu_driver.release_primary_ctx(cu_dev, ctx_id);
-    unsafe("inner was allocated with alloc.alloc for StreamInner") {
-        alloc.free(inner as *mut u8, mem.type_size::<StreamInner>(), mem.type_align::<StreamInner>());
+        let p = self.ptr;
+        let inner = unsafe("stream: last ref has exclusive ownership of live StreamInner") p.read();
+        unsafe("stream: p was allocated with alloc.alloc for StreamInner") {
+            alloc.free(p as *mut u8, mem.type_size::<StreamInner>(), mem.type_align::<StreamInner>());
+        }
+        let StreamInner.{ refs: _, cu_dev, ctx, ctx_id, handle, max_threads: _, shared_mem: _, warp_size: _, state } = inner;
+        let StreamLock.{ w: _, v } = state;
+        let st = v.into_inner();
+        let StreamState.{ err_rec, next_seq: _, hist: _, poison: _ } = st;
+        if err_rec.dptr() != 0 {
+            gpu_launch.free_error_record(ctx, ctx_id, err_rec);
+        }
+        let _c = gpu_driver.ensure_ctx(ctx, ctx_id);
+        let _d = gpu_driver.stream_destroy(handle);
+        let _r = gpu_driver.release_primary_ctx(cu_dev, ctx_id);
     }
 }
 
 struct StreamRef {
-    inner: *mut StreamInner,
+    box: StreamBox,
     seq: u32,
 }
 
 impl core.Drop for StreamRef {
     fn drop(&mut self) {
-        let p = self.inner;
-        let seq = self.seq;
-        self.inner = 0usize as *mut StreamInner;
-        self.seq = 0;
-        if p != 0usize as *mut StreamInner && seq != 0 {
-            retire_dropped_seq(p, seq);
+        if self.seq != 0 {
+            let mut g = self.box.get().state.lock();
+            g.get_mut().retire_seq(self.seq);
         }
-        stream_release(p);
     }
 }
 
@@ -704,67 +820,64 @@ pub struct Stream {
     sref: StreamRef,
 }
 
-unsafe("StreamInner refcounting uses atomics and CUDA stream/ctx operations are thread-safe") impl core.Send for Stream {}
-unsafe("StreamInner refcounting uses atomics and CUDA stream/ctx operations are thread-safe") impl core.Sync for Stream {}
+unsafe("stream: StreamInner refcounting uses atomics and CUDA stream/ctx operations are thread-safe") impl core.Send for Stream {}
+unsafe("stream: StreamInner refcounting uses atomics and CUDA stream/ctx operations are thread-safe") impl core.Sync for Stream {}
 
 impl Stream {
     pub fn stream_handle(&self) -> usize {
-        return unsafe("self.sref.inner stays valid while &self lives") (*self.sref.inner).handle;
+        return self.sref.box.get().handle;
     }
 
     pub fn sync(&self) -> Result<(), Error> {
-        let ctx = unsafe("self.sref.inner stays valid while &self lives") (*self.sref.inner).ctx;
-        let ctx_id = unsafe("self.sref.inner stays valid while &self lives") (*self.sref.inner).ctx_id;
-        let handle = unsafe("self.sref.inner stays valid while &self lives") (*self.sref.inner).handle;
-        let cr = gpu_driver.ensure_ctx(ctx, ctx_id);
+        let inner = self.sref.box.get();
+        let cr = gpu_driver.ensure_ctx(inner.ctx, inner.ctx_id);
         if cr != gpu_driver.CUDA_SUCCESS {
             return driver_fail("cuCtxSetCurrent", cr);
         }
-        let sr = gpu_driver.stream_synchronize(handle);
+        let sr = gpu_driver.stream_synchronize(inner.handle);
         if sr != gpu_driver.CUDA_SUCCESS {
             return driver_fail("cuStreamSynchronize", sr);
         }
         return Result.Ok(());
     }
 
-    fn async_copy(&self, htod: bool, dptr: u64, host_ptr: usize, bytes: usize) -> Result<Launch, Error> {
-        let inner = self.sref.inner;
-        if bytes > 0 {
-            let ctx = unsafe("inner stays valid while &self lives") (*inner).ctx;
-            let ctx_id = unsafe("inner stays valid while &self lives") (*inner).ctx_id;
-            let handle = unsafe("inner stays valid while &self lives") (*inner).handle;
-            let cr = gpu_driver.ensure_ctx(ctx, ctx_id);
+    pub fn copy_to_device<T: core.Flat>(&self, src: &[T], dst: &mut Buf<T>) -> Result<Launch, Error> from src + dst {
+        debug.assert(src.len() == dst.len(), "buffer length mismatch");
+        let inner = self.sref.box.get();
+        if src.len() > 0 && dst.mem.len() > 0 {
+            let cr = gpu_driver.ensure_ctx(inner.ctx, inner.ctx_id);
             if cr != gpu_driver.CUDA_SUCCESS {
                 return driver_fail("cuCtxSetCurrent", cr);
             }
-            let r = if htod then gpu_driver.memcpy_htod_async(dptr, host_ptr, bytes, handle) else gpu_driver.memcpy_dtoh_async(host_ptr, dptr, bytes, handle);
+            let r = unsafe("gpu: host slice is borrowed by the returned Launch until wait synchronizes the stream") gpu_driver.memcpy_htod_async(&mut dst.mem, src, inner.handle);
             if r != gpu_driver.CUDA_SUCCESS {
-                return driver_fail(if htod then "cuMemcpyHtoDAsync_v2" else "cuMemcpyDtoHAsync_v2", r);
+                return driver_fail("cuMemcpyHtoDAsync_v2", r);
             }
         }
-        stream_retain(inner);
-        return Result.Ok(Launch.{ sref: StreamRef.{ inner: inner, seq: 0 }, seq: 0, deferred: Option.None });
-    }
-
-    pub fn copy_to_device<T: core.Flat>(&self, src: &[T], dst: &mut Buf<T>) -> Result<Launch, Error> from src + dst {
-        debug.assert(src.len() == dst.len(), "buffer length mismatch");
-        let bytes = src.len() * mem.type_size::<T>();
-        let hp = if bytes > 0 then (mem.slice_ptr(src) as usize) else 0;
-        return self.async_copy(true, dst.dptr, hp, bytes);
+        return Result.Ok(Launch.{ sref: StreamRef.{ box: self.sref.box.clone_ref(), seq: 0 }, seq: 0, deferred: Option.None });
     }
 
     pub fn copy_to_host<T: core.Flat>(&self, src: &Buf<T>, dst: &mut [T]) -> Result<Launch, Error> from src + dst {
         debug.assert(dst.len() == src.len(), "buffer length mismatch");
-        let bytes = dst.len() * mem.type_size::<T>();
-        let hp = if bytes > 0 then (mem.slice_ptr_mut(dst) as usize) else 0;
-        return self.async_copy(false, src.dptr, hp, bytes);
+        let inner = self.sref.box.get();
+        if dst.len() > 0 && src.mem.len() > 0 {
+            let cr = gpu_driver.ensure_ctx(inner.ctx, inner.ctx_id);
+            if cr != gpu_driver.CUDA_SUCCESS {
+                return driver_fail("cuCtxSetCurrent", cr);
+            }
+            let r = unsafe("gpu: host slice is borrowed by the returned Launch until wait synchronizes the stream") gpu_driver.memcpy_dtoh_async(dst, &src.mem, inner.handle);
+            if r != gpu_driver.CUDA_SUCCESS {
+                return driver_fail("cuMemcpyDtoHAsync_v2", r);
+            }
+        }
+        return Result.Ok(Launch.{ sref: StreamRef.{ box: self.sref.box.clone_ref(), seq: 0 }, seq: 0, deferred: Option.None });
     }
 }
 
 pub struct Buf<T: core.Flat> {
     dptr: u64,
     len: usize,
-    bytes: usize,
+    mem: gpu_driver.DeviceMem,
     cu_dev: i32,
     ctx: usize,
     ctx_id: u64,
@@ -773,10 +886,11 @@ pub struct Buf<T: core.Flat> {
 
 impl<T: core.Flat> core.Drop for Buf<T> {
     fn drop(&mut self) {
-        if self.bytes > 0 && self.dptr != 0 {
+        let m = mem.replace(&mut self.mem, gpu_driver.DeviceMem.none());
+        self.dptr = 0;
+        if m.len() > 0 && m.dptr() != 0 {
             let _c = gpu_driver.ensure_ctx(self.ctx, self.ctx_id);
-            let _f = gpu_driver.mem_free(self.dptr);
-            self.dptr = 0;
+            let _f = gpu_driver.mem_free(m);
         }
         if self.has_ctx {
             let _r = gpu_driver.release_primary_ctx(self.cu_dev, self.ctx_id);
@@ -795,20 +909,19 @@ impl<T: core.Flat> Buf<T> {
     }
 
     pub fn device_ptr(&self) -> u64 {
-        return self.dptr;
+        return self.mem.dptr();
     }
 
-    // Copies the full buffer synchronously into `dst` (lengths must match).
     pub fn to_host(&self, dst: &mut [T]) -> Result<(), Error> {
         debug.assert(dst.len() == self.len, "buffer length mismatch");
-        if self.bytes == 0 {
+        if self.mem.len() == 0 {
             return Result.Ok(());
         }
         let cr = gpu_driver.ensure_ctx(self.ctx, self.ctx_id);
         if cr != gpu_driver.CUDA_SUCCESS {
             return driver_fail("cuCtxSetCurrent", cr);
         }
-        let mr = gpu_driver.memcpy_dtoh(mem.slice_ptr_mut(dst) as usize, self.dptr, self.bytes);
+        let mr = gpu_driver.memcpy_dtoh(dst, &self.mem);
         if mr != gpu_driver.CUDA_SUCCESS {
             return driver_fail("cuMemcpyDtoH_v2", mr);
         }
@@ -816,19 +929,10 @@ impl<T: core.Flat> Buf<T> {
     }
 }
 
-// Pending device work view borrowing its argument buffers until `wait` completes.
 pub view struct Launch {
     sref: StreamRef,
     seq: u32,
     deferred: Option<Error>,
-}
-
-fn string_from_raw(ptr: u64, len: u32) -> string.String {
-    if ptr == 0 || len == 0 {
-        return string.String.from_str("");
-    }
-    let s = unsafe("ptr..+len points to static .stave.gpu bytes") mem.str_from(&len, ptr as *const u8, len as usize);
-    return string.String.from_str(s);
 }
 
 fn check_kind_of(c: u32) -> CheckKind {
@@ -845,25 +949,21 @@ fn build_kernel_error(prec: &PoisonRec) -> Error {
     let gdy = prec.gdy;
     let bdx = prec.bdx;
     let bdy = prec.bdy;
-    let desc = gpu_module.desc_at(k_idx);
-    let mut kname = string.String.from_str("<kernel>");
-    if desc != 0usize as *const gpu_module.KernelDesc {
-        let np = unsafe("desc is valid KernelDesc") (*desc).name_ptr;
-        let nl = unsafe("desc is valid KernelDesc") (*desc).name_len;
-        kname = string_from_raw(np, nl);
-    }
+    let kname = match gpu_module.desc_info(k_idx) {
+        Option.Some(d) => if d.name.len() > 0 then bytes_to_string(d.name) else string.String.from_str(""),
+        Option.None => string.String.from_str("<kernel>"),
+    };
     let decoded = gpu_launch.decode_fail(fail_w, gdx, gdy, bdx, bdy, 1);
     let site_id = decoded.0;
     let mut span = Span.{ file: string.String.from_str("<unknown>"), line: 0, col: 0 };
     let kind = check_kind_of(decoded.1);
     if site_id != gpu_launch.SITE_NONE {
-        let row = gpu_module.site_at(desc, site_id);
-        if row != 0usize as *const gpu_module.KernelSiteRow {
-            let fp = unsafe("row is valid KernelSiteRow") (*row).file_ptr;
-            let fl = unsafe("row is valid KernelSiteRow") (*row).file_len;
-            let ln = unsafe("row is valid KernelSiteRow") (*row).line;
-            let cl = unsafe("row is valid KernelSiteRow") (*row).col;
-            span = Span.{ file: string_from_raw(fp, fl), line: ln, col: cl };
+        match gpu_module.site_info(k_idx, site_id) {
+            Option.Some(row) => {
+                let f = if row.file.len() > 0 then bytes_to_string(row.file) else string.String.from_str("");
+                span = Span.{ file: f, line: row.line, col: row.col };
+            }
+            Option.None => {}
         }
     }
     return Error.KernelError.{
@@ -875,179 +975,11 @@ fn build_kernel_error(prec: &PoisonRec) -> Error {
     };
 }
 
-unsafe("inner.lock is held")
-fn record_launch_hist_locked(inner: *mut StreamInner, h: LaunchHist) {
-    unsafe("inner is live StreamInner") {
-        let mut ptr = (*inner).hist_ptr;
-        let mut cap = (*inner).hist_cap;
-        if (*inner).hist_len == cap {
-            let ncap = if cap == 0 then 64usize else cap * 2;
-            ptr = realloc_buf(ptr, (*inner).hist_len, cap, ncap);
-            cap = ncap;
-            (*inner).hist_ptr = ptr;
-            (*inner).hist_cap = cap;
-        }
-        let at = (*inner).hist_len;
-        let dst = (ptr as usize + at * mem.type_size::<LaunchHist>()) as *mut LaunchHist;
-        dst.write(h);
-        (*inner).hist_len = at + 1;
-    }
+fn config_fail<T: view>(name: &[u8], limit: Limit, value: u64, max: u64) -> Result<T, Error> {
+    return err_fail(Error.LaunchConfig.{ kernel_name: bytes_to_string(name), limit: limit, value: value, max: max });
 }
 
-unsafe("inner.lock is held")
-fn find_launch_hist_locked(inner: *mut StreamInner, seq: u32) -> LaunchHist {
-    unsafe("inner is live StreamInner") {
-        let n = (*inner).hist_len;
-        let ptr = (*inner).hist_ptr;
-        let esz = mem.type_size::<LaunchHist>();
-        let mut i = n;
-        while i > 0 {
-            i = i - 1;
-            let h = *((ptr as usize + i * esz) as *const LaunchHist);
-            if h.seq == seq {
-                return h;
-            }
-        }
-        return LaunchHist.{ seq: seq, active: 0, k_idx: 0, gdx: 1, gdy: 1, bdx: 1, bdy: 1 };
-    }
-}
-
-unsafe("inner.lock is held")
-fn count_active_hist_in_range_locked(inner: *mut StreamInner, lo: u32, hi: u32) -> u32 {
-    unsafe("inner is live StreamInner") {
-        let n = (*inner).hist_len;
-        let ptr = (*inner).hist_ptr;
-        let esz = mem.type_size::<LaunchHist>();
-        let mut cnt: u32 = 0;
-        for i in 0..n {
-            let h = *((ptr as usize + i * esz) as *const LaunchHist);
-            if h.active != 0 && lo <= h.seq && h.seq <= hi {
-                cnt = cnt + 1;
-            }
-        }
-        return cnt;
-    }
-}
-
-unsafe("inner.lock is held")
-fn mark_hist_retired_locked(inner: *mut StreamInner, seq: u32) {
-    unsafe("inner is live StreamInner") {
-        let n = (*inner).hist_len;
-        let ptr = (*inner).hist_ptr;
-        let esz = mem.type_size::<LaunchHist>();
-        let mut i = n;
-        while i > 0 {
-            i = i - 1;
-            let p = (ptr as usize + i * esz) as *mut LaunchHist;
-            let mut h = *p;
-            if h.seq == seq {
-                h.active = 0;
-                p.write(h);
-                return;
-            }
-        }
-    }
-}
-
-unsafe("inner.lock is held")
-fn prune_hist_before_locked(inner: *mut StreamInner, before_seq: u32) {
-    unsafe("inner is live StreamInner") {
-        let esz = mem.type_size::<LaunchHist>();
-        let ptr = (*inner).hist_ptr;
-        let mut i: usize = 0;
-        while i < (*inner).hist_len {
-            let p = (ptr as usize + i * esz) as *mut LaunchHist;
-            let h = *p;
-            if h.active == 0 && h.seq < before_seq {
-                let last = (*inner).hist_len - 1;
-                if i != last {
-                    let src = (ptr as usize + last * esz) as *const LaunchHist;
-                    p.write(*src);
-                }
-                (*inner).hist_len = last;
-            } else {
-                i = i + 1;
-            }
-        }
-    }
-}
-
-unsafe("inner.lock is held")
-fn push_poison_locked(inner: *mut StreamInner, prec: PoisonRec) {
-    unsafe("inner is live StreamInner") {
-        let mut ptr = (*inner).poison_ptr;
-        let mut cap = (*inner).poison_cap;
-        if (*inner).poison_len == cap {
-            let ncap = if cap == 0 then 16usize else cap * 2;
-            ptr = realloc_buf(ptr, (*inner).poison_len, cap, ncap);
-            cap = ncap;
-            (*inner).poison_ptr = ptr;
-            (*inner).poison_cap = cap;
-        }
-        let at = (*inner).poison_len;
-        let dst = (ptr as usize + at * mem.type_size::<PoisonRec>()) as *mut PoisonRec;
-        dst.write(prec);
-        (*inner).poison_len = at + 1;
-    }
-}
-
-unsafe("inner.lock is held")
-fn consume_poison_for_seq_locked(inner: *mut StreamInner, seq: u32) -> Option<PoisonRec> {
-    unsafe("inner is live StreamInner") {
-        let esz = mem.type_size::<PoisonRec>();
-        let ptr = (*inner).poison_ptr;
-        for i in 0..(*inner).poison_len {
-            let p = (ptr as usize + i * esz) as *mut PoisonRec;
-            let mut prec = *p;
-            if prec.fail_seq <= seq && seq <= prec.until_seq {
-                if prec.remaining > 1 {
-                    prec.remaining = prec.remaining - 1;
-                    p.write(prec);
-                } else {
-                    let last = (*inner).poison_len - 1;
-                    if i != last {
-                        let src = (ptr as usize + last * esz) as *const PoisonRec;
-                        p.write(*src);
-                    }
-                    (*inner).poison_len = last;
-                }
-                return Option.Some(prec);
-            }
-        }
-        return Option.None;
-    }
-}
-
-fn retire_dropped_seq(inner: *mut StreamInner, seq: u32) {
-    let lp = unsafe("inner stays valid while StreamRef is held") &mut (*inner).lock as *mut u32;
-    unsafe("lp is inner.lock") { rt_atomic.lock(lp); }
-    unsafe("inner.lock is held") {
-        mark_hist_retired_locked(inner, seq);
-        let _ignored = consume_poison_for_seq_locked(inner, seq);
-    }
-    unsafe("lp is held") { rt_atomic.unlock(lp); }
-}
-
-unsafe("inner is live StreamInner")
-fn ensure_err_dptr_locked(inner: *mut StreamInner, out_code: &mut i32) -> &str {
-    let cur = unsafe("inner is live StreamInner") (*inner).err_dptr;
-    if cur != 0 {
-        *out_code = gpu_driver.CUDA_SUCCESS;
-        return "";
-    }
-    let ctx = unsafe("inner is live StreamInner") (*inner).ctx;
-    let ctx_id = unsafe("inner is live StreamInner") (*inner).ctx_id;
-    let mut dp: u64 = 0;
-    let call = gpu_launch.alloc_error_record(ctx, ctx_id, &mut dp, out_code);
-    if call.len() > 0 {
-        return call;
-    }
-    unsafe("inner.lock is held") { (*inner).err_dptr = dp; }
-    return "";
-}
-
-// Runtime entry point called by compiler-lowered `kernel.launch(&s, grid, args...)`.
-pub unsafe("k_idx, grid dims, and params match KernelDesc")
+pub unsafe("gpu: k_idx, grid dims, and params match KernelDesc")
 fn rt_launch(
     s: &Stream,
     k_idx: usize,
@@ -1059,99 +991,93 @@ fn rt_launch(
     params: *mut usize,
     n_user_params: usize,
 ) -> Result<Launch, Error> {
-    let inner = s.sref.inner;
-    let desc = gpu_module.desc_at(k_idx);
-    if desc == 0usize as *const gpu_module.KernelDesc {
-        return driver_fail("gpuModule", gpu_driver.CUDA_ERROR_INVALID_VALUE);
+    let inner = s.sref.box.get();
+    let mut kname = bytes.of_str("");
+    let mut flags: u32 = 0;
+    let mut shared_bytes: u32 = 0;
+    match gpu_module.desc_info(k_idx) {
+        Option.Some(d) => {
+            kname = d.name;
+            flags = d.flags;
+            shared_bytes = d.shared_bytes;
+        }
+        Option.None => { return driver_fail("gpuModule", gpu_driver.CUDA_ERROR_INVALID_VALUE); }
     }
-    let kname = string_from_raw(unsafe("desc is valid") (*desc).name_ptr, unsafe("desc is valid") (*desc).name_len);
-    let flags = unsafe("desc is valid") (*desc).flags;
-    let shared_bytes = unsafe("desc is valid") (*desc).shared_bytes;
     let is_2d_kernel = (flags & gpu_module.FLAG_2D) != 0;
     let uses_warp = (flags & gpu_module.FLAG_COLLECTIVE) != 0;
 
     if is_2d_grid != is_2d_kernel {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.GridShape, value: 0, max: 0 });
+        return config_fail(kname, Limit.GridShape, 0, 0);
     }
-    let max_threads = unsafe("inner stays valid while &Stream lives") (*inner).max_threads as u64;
-    let shared_mem = unsafe("inner stays valid while &Stream lives") (*inner).shared_mem as u64;
-    let warp_size = unsafe("inner stays valid while &Stream lives") (*inner).warp_size as u64;
+    let max_threads = inner.max_threads as u64;
+    let shared_mem = inner.shared_mem as u64;
+    let warp_size = inner.warp_size as u64;
     let bdx64 = bx as u64;
     let bdy64 = by as u64;
     let block_threads = bdx64 * bdy64;
     if bx == 0 || by == 0 || block_threads > max_threads {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.BlockSize, value: block_threads, max: max_threads });
+        return config_fail(kname, Limit.BlockSize, block_threads, max_threads);
     }
     if uses_warp && warp_size > 0 && (block_threads % warp_size) != 0 {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.WarpMultiple, value: block_threads, max: warp_size });
+        return config_fail(kname, Limit.WarpMultiple, block_threads, warp_size);
     }
     let gdx64 = ceil_div(nx, bx);
     let gdy64 = if is_2d_grid then ceil_div(ny, by) else 1u64;
     let max_threads_limit: u64 = (1u64 << 40) - 1u64;
     if gdx64 > 0xFFFF_FFFFu64 || gdy64 > 0xFFFF_FFFFu64 {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.GridSize, value: 0xFFFF_FFFF_FFFF_FFFFu64, max: max_threads_limit });
+        return config_fail(kname, Limit.GridSize, 0xFFFF_FFFF_FFFF_FFFFu64, max_threads_limit);
     }
     let blocks_xy = gdx64 * gdy64;
     if blocks_xy > 0 && block_threads > max_threads_limit / blocks_xy {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.GridSize, value: blocks_xy *| block_threads, max: max_threads_limit });
+        return config_fail(kname, Limit.GridSize, blocks_xy *| block_threads, max_threads_limit);
     }
     if (shared_bytes as u64) > shared_mem {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.SharedMem, value: shared_bytes as u64, max: shared_mem });
+        return config_fail(kname, Limit.SharedMem, shared_bytes as u64, shared_mem);
     }
     if gdx64 == 0 || gdy64 == 0 {
-        stream_retain(inner);
-        return Result.Ok(Launch.{ sref: StreamRef.{ inner: inner, seq: 0 }, seq: 0, deferred: Option.None });
+        return Result.Ok(Launch.{ sref: StreamRef.{ box: s.sref.box.clone_ref(), seq: 0 }, seq: 0, deferred: Option.None });
     }
 
     let gdx = gdx64 as% u32;
     let gdy = gdy64 as% u32;
-    let lp = unsafe("inner stays valid while &Stream lives") &mut (*inner).lock as *mut u32;
-    unsafe("lp is inner.lock") { rt_atomic.lock(lp); }
-
-    let ctx = unsafe("inner.lock is held") (*inner).ctx;
-    let ctx_id = unsafe("inner.lock is held") (*inner).ctx_id;
-    let handle = unsafe("inner.lock is held") (*inner).handle;
+    let mut g = inner.state.lock();
+    let st = g.get_mut();
+    let ctx = inner.ctx;
+    let ctx_id = inner.ctx_id;
+    let handle = inner.handle;
     let mut dr_code: i32 = 0;
-    let alloc_call = unsafe("inner.lock is held") ensure_err_dptr_locked(inner, &mut dr_code);
+    let alloc_call = st.ensure_err_rec(ctx, ctx_id, &mut dr_code);
     if alloc_call.len() > 0 {
-        unsafe("lp is held") { rt_atomic.unlock(lp); }
         return driver_fail(alloc_call, dr_code);
     }
 
-    let mut seq = unsafe("inner.lock is held") (*inner).next_seq;
+    let mut seq = st.next_seq;
     if seq > gpu_launch.LAUNCH_MAX_SEQ || seq == 0 {
         let cr = gpu_driver.ensure_ctx(ctx, ctx_id);
         if cr != gpu_driver.CUDA_SUCCESS {
-            unsafe("lp is held") { rt_atomic.unlock(lp); }
             return driver_fail("cuCtxSetCurrent", cr);
         }
         let sr = gpu_driver.stream_synchronize(handle);
         if sr != gpu_driver.CUDA_SUCCESS {
-            unsafe("lp is held") { rt_atomic.unlock(lp); }
             return driver_fail("cuStreamSynchronize", sr);
         }
-        let dp = unsafe("inner.lock is held") (*inner).err_dptr;
-        let rc_call = gpu_launch.reset_error_record(ctx, ctx_id, dp, &mut dr_code);
+        let rc_call = gpu_launch.reset_error_record(ctx, ctx_id, &mut st.err_rec, &mut dr_code);
         if rc_call.len() > 0 {
-            unsafe("lp is held") { rt_atomic.unlock(lp); }
             return driver_fail(rc_call, dr_code);
         }
-        unsafe("inner.lock is held") {
-            (*inner).hist_len = 0;
-            (*inner).poison_len = 0;
-            (*inner).next_seq = 1;
-        }
+        st.hist.truncate(0);
+        st.poison.truncate(0);
+        st.next_seq = 1;
         seq = 1;
     }
 
-    let err_dptr = unsafe("inner.lock is held") (*inner).err_dptr;
+    let err_dptr = st.err_rec.dptr();
     let mut log_buf: [u8; 256] = [0u8; 256];
     let mut log_len: usize = 0;
-    let l_call = unsafe("params and desc match PTX entry") gpu_launch.launch_kernel_log(
+    let l_call = unsafe("gpu: params has n_user_params + 2 slots matching k_idx PTX entry") gpu_launch.launch_kernel_log(
         ctx,
         ctx_id,
         handle,
-        desc,
         k_idx,
         err_dptr,
         seq,
@@ -1168,7 +1094,6 @@ fn rt_launch(
         &mut log_len,
     );
     if l_call.len() > 0 {
-        unsafe("lp is held") { rt_atomic.unlock(lp); }
         if dr_code == gpu_driver.CUDA_ERROR_UNSUPPORTED_PTX_VERSION {
             let mut found: i32 = 0;
             let _vr = gpu_driver.driver_get_version(&mut found);
@@ -1176,64 +1101,53 @@ fn rt_launch(
         }
         return err_fail(driver_error_with_text(l_call, dr_code, &log_buf[0..log_len]));
     }
-    unsafe("inner.lock is held") {
-        (*inner).next_seq = seq + 1;
-        record_launch_hist_locked(inner, LaunchHist.{
-            seq: seq,
-            active: 1,
-            k_idx: k_idx as% u32,
-            gdx: gdx,
-            gdy: gdy,
-            bdx: bx,
-            bdy: by,
-        });
-    }
-    unsafe("lp is held") { rt_atomic.unlock(lp); }
-    stream_retain(inner);
-    return Result.Ok(Launch.{ sref: StreamRef.{ inner: inner, seq: seq }, seq: seq, deferred: Option.None });
+    st.next_seq = seq + 1;
+    st.record_launch_hist(LaunchHist.{
+        seq: seq,
+        active: 1,
+        k_idx: k_idx as% u32,
+        gdx: gdx,
+        gdy: gdy,
+        bdx: bx,
+        bdy: by,
+    });
+    return Result.Ok(Launch.{ sref: StreamRef.{ box: s.sref.box.clone_ref(), seq: seq }, seq: seq, deferred: Option.None });
 }
 
 impl Launch {
     pub fn wait(self) -> Result<(), Error> {
-        let mut m = self;
-        let inner = m.sref.inner;
-        let my_seq = m.seq;
-        m.sref.inner = 0usize as *mut StreamInner;
-        m.sref.seq = 0;
-        let def = mem.replace(&mut m.deferred, Option.None);
-        if inner == 0usize as *mut StreamInner {
-            match def {
-                Option.Some(e) => { return err_fail(e); }
-                Option.None => { return Result.Ok(()); }
-            }
-        }
-        let lp = unsafe("Launch holds a ref on inner") &mut (*inner).lock as *mut u32;
-        unsafe("lp is inner.lock") { rt_atomic.lock(lp); }
-        let pre_sync_seq = unsafe("inner.lock is held") (*inner).next_seq;
-        unsafe("lp is held") { rt_atomic.unlock(lp); }
-
-        let ctx = unsafe("Launch holds a ref on inner") (*inner).ctx;
-        let ctx_id = unsafe("Launch holds a ref on inner") (*inner).ctx_id;
-        let handle = unsafe("Launch holds a ref on inner") (*inner).handle;
-        let cr = gpu_driver.ensure_ctx(ctx, ctx_id);
-        let sr = if cr == gpu_driver.CUDA_SUCCESS then gpu_driver.stream_synchronize(handle) else gpu_driver.CUDA_SUCCESS;
-
+        let Launch.{ sref: held, seq: my_seq, deferred: def } = self;
+        let mut sref = held;
+        sref.seq = 0;
+        let mut cr: i32 = gpu_driver.CUDA_SUCCESS;
+        let mut sr: i32 = gpu_driver.CUDA_SUCCESS;
         let mut matched_poison: Option<PoisonRec> = Option.None;
         let mut rec_call: &str = "";
         let mut rec_code: i32 = 0;
-        if cr == gpu_driver.CUDA_SUCCESS && sr == gpu_driver.CUDA_SUCCESS && my_seq != 0 {
-            unsafe("lp is inner.lock") { rt_atomic.lock(lp); }
-            let dp = unsafe("inner.lock is held") (*inner).err_dptr;
-            if dp != 0 {
-                let mut er = gpu_launch.GpuErrorRecord.{ fail: gpu_launch.FAIL_NONE, launch: gpu_launch.LAUNCH_NONE, pad: 0 };
-                rec_call = gpu_launch.read_error_record(ctx, ctx_id, dp, &mut er, &mut rec_code);
-                if rec_call.len() == 0 && er.launch != gpu_launch.LAUNCH_NONE {
-                    let h = unsafe("inner.lock is held") find_launch_hist_locked(inner, er.launch);
-                    let p_until = unsafe("inner.lock is held") (*inner).next_seq - 1u32;
-                    let rem = unsafe("inner.lock is held") count_active_hist_in_range_locked(inner, er.launch, p_until);
-                    if rem > 0 {
-                        unsafe("inner.lock is held") {
-                            push_poison_locked(inner, PoisonRec.{
+        {
+            let inner = sref.box.get();
+            let mut pre_sync_seq: u32 = 0;
+            {
+                let mut g = inner.state.lock();
+                pre_sync_seq = g.get_mut().next_seq;
+            }
+            let ctx = inner.ctx;
+            let ctx_id = inner.ctx_id;
+            let handle = inner.handle;
+            cr = gpu_driver.ensure_ctx(ctx, ctx_id);
+            sr = if cr == gpu_driver.CUDA_SUCCESS then gpu_driver.stream_synchronize(handle) else gpu_driver.CUDA_SUCCESS;
+            if cr == gpu_driver.CUDA_SUCCESS && sr == gpu_driver.CUDA_SUCCESS && my_seq != 0 {
+                let mut g = inner.state.lock();
+                let st = g.get_mut();
+                if st.err_rec.dptr() != 0 {
+                    let mut er = gpu_launch.GpuErrorRecord.{ fail: gpu_launch.FAIL_NONE, launch: gpu_launch.LAUNCH_NONE, pad: 0 };
+                    rec_call = gpu_launch.read_error_record(ctx, ctx_id, &st.err_rec, &mut er, &mut rec_code);
+                    if rec_call.len() == 0 && er.launch != gpu_launch.LAUNCH_NONE {
+                        let h = st.find_launch_hist(er.launch);
+                        let p_until = st.next_seq - 1u32;
+                        let rem = st.count_active_hist_in_range(er.launch, p_until);
+                        if rem > 0 {
+                            st.push_poison(PoisonRec.{
                                 fail_seq: er.launch,
                                 until_seq: p_until,
                                 remaining: rem,
@@ -1245,23 +1159,21 @@ impl Launch {
                                 bdy: h.bdy,
                             });
                         }
+                        let rc_call = gpu_launch.reset_error_record(ctx, ctx_id, &mut st.err_rec, &mut rec_code);
+                        if rc_call.len() > 0 { rec_call = rc_call; }
                     }
-                    let rc_call = gpu_launch.reset_error_record(ctx, ctx_id, dp, &mut rec_code);
-                    if rc_call.len() > 0 { rec_call = rc_call; }
                 }
-            }
-            unsafe("inner.lock is held") {
-                mark_hist_retired_locked(inner, my_seq);
-                matched_poison = consume_poison_for_seq_locked(inner, my_seq);
+                st.mark_hist_retired(my_seq);
+                matched_poison = st.consume_poison_for_seq(my_seq);
                 if rec_call.len() == 0 {
-                    prune_hist_before_locked(inner, pre_sync_seq);
+                    st.prune_hist_before(pre_sync_seq);
                 }
+            } else if my_seq != 0 {
+                let mut g = inner.state.lock();
+                g.get_mut().retire_seq(my_seq);
             }
-            unsafe("lp is held") { rt_atomic.unlock(lp); }
-        } else if my_seq != 0 {
-            retire_dropped_seq(inner, my_seq);
         }
-        stream_release(inner);
+        mem.drop(sref);
         match def {
             Option.Some(e) => { return err_fail(e); }
             Option.None => {}

@@ -65,35 +65,46 @@ impl Arena {
         return (start + pad) as *mut T;
     }
 
-    fn slots<T>(&self, n: usize) -> slots.Slots<T> from self {
+    fn slots<T>(&self, n: usize) -> Option<slots.Slots<T>> from self {
         let p = self.take::<T>(n);
-        let room = if (p as usize) == 0 then 0 else n;
-        return unsafe("slots: take gave these slots out here, once, or there are none, or they have no bytes; reset needs &mut self") slots.shared(self, p, room);
+        if (p as usize) == 0 { return Option.None; }
+        return Option.Some(unsafe("slots: take gave these slots out here, once, or there are none, or they have no bytes; reset needs &mut self") slots.shared(self, p, n));
     }
 
     pub fn try_alloc_slice<T: Copy>(&self, n: usize, v: T) -> Result<&mut [T], vec.AllocError> from self {
-        let mut s = self.slots::<T>(n);
-        if s.room() < n { return Result.Err(alloc_error()); }
-        s.fill(v);
-        return Result.Ok(s.filled());
+        match self.slots::<T>(n) {
+            Option.Some(free) => {
+                let mut s = free;
+                s.fill(v);
+                return Result.Ok(s.filled());
+            }
+            Option.None => { return Result.Err(alloc_error()); }
+        }
     }
 
     pub fn try_alloc_copy<T: Copy>(&self, xs: &[T]) -> Result<&mut [T], vec.AllocError> from self {
-        let mut s = self.slots::<T>(xs.len());
-        if !s.append(xs) { return Result.Err(alloc_error()); }
-        return Result.Ok(s.filled());
+        match self.slots::<T>(xs.len()) {
+            Option.Some(free) => {
+                let mut s = free;
+                let _ = s.append(xs);
+                return Result.Ok(s.filled());
+            }
+            Option.None => { return Result.Err(alloc_error()); }
+        }
     }
 
     pub fn try_alloc<T: Copy>(&self, v: T) -> Result<&mut T, vec.AllocError> from self {
-        let s = self.slots::<T>(1);
-        if s.room() == 0 { return Result.Err(alloc_error()); }
-        return Result.Ok(s.one(v));
+        match self.slots::<T>(1) {
+            Option.Some(s) => { return Result.Ok(s.one(v)); }
+            Option.None => { return Result.Err(alloc_error()); }
+        }
     }
 
     pub fn alloc<T: Copy>(&self, v: T) -> &mut T from self {
-        let p = self.take::<T>(1);
-        if (p as usize) == 0 { oom(); }
-        return unsafe("take gave this slot out here, once; reset needs &mut self") slots.shared(self, p, 1).one(v);
+        match self.slots::<T>(1) {
+            Option.Some(s) => { return s.one(v); }
+            Option.None => { oom(); }
+        }
     }
 
     pub fn alloc_slice<T: Copy>(&self, n: usize, v: T) -> &mut [T] from self {

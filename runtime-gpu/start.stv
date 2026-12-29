@@ -12,6 +12,9 @@ import runtime.cpu;
 import runtime.gpu.channel;
 import runtime.state;
 import runtime.thread;
+import runtime.word;
+import std.bytes;
+import std.cell;
 
 extern "stave-intrinsic" {
     fn laneid() -> u32;
@@ -25,15 +28,15 @@ extern "stave-intrinsic" {
 static mut INIT_DONE: u32 = 0;
 
 struct CstrTable {
-    lock: u32,
+    lock: word.Word32,
     done: u32,
     buf: usize,
     ptrs: usize,
     count: usize,
 }
 
-static mut ARGS_TAB: CstrTable = CstrTable.{ lock: 0, done: 0, buf: 0, ptrs: 0, count: 0 };
-static mut ENV_TAB: CstrTable = CstrTable.{ lock: 0, done: 0, buf: 0, ptrs: 0, count: 0 };
+static mut ARGS_TAB: CstrTable = CstrTable.{ lock: word.Word32.{ v: cell.UnsafeCell::<u32>.new(0) }, done: 0, buf: 0, ptrs: 0, count: 0 };
+static mut ENV_TAB: CstrTable = CstrTable.{ lock: word.Word32.{ v: cell.UnsafeCell::<u32>.new(0) }, done: 0, buf: 0, ptrs: 0, count: 0 };
 
 fn align_up_16(x: usize) -> usize {
     return (x + 15) & (~15usize);
@@ -177,8 +180,8 @@ fn ensure_cstr_table(tab: *mut CstrTable, opcode: u16) {
     if done != 0 {
         return;
     }
-    let lockp = unsafe("tab is a static CstrTable") &mut (*tab).lock as *mut u32;
-    unsafe("lockp is tab.lock") { atomic.lock(lockp); }
+    let lockp = unsafe("tab is a static CstrTable") &(*tab).lock;
+    atomic.lock_word(lockp);
     if unsafe("tab.lock is held") (*tab).done == 0 {
         let mut cap: usize = 4096;
         let mut buf = alloc.try_alloc(cap, 16);
@@ -270,7 +273,7 @@ fn ensure_cstr_table(tab: *mut CstrTable, opcode: u16) {
             let _ = atomic.swap_u32(&mut (*tab).done as *mut u32, 1);
         }
     }
-    unsafe("this thread holds tab.lock") { atomic.unlock(lockp); }
+    atomic.unlock_word(lockp);
 }
 
 pub fn argc() -> usize {
@@ -303,4 +306,32 @@ pub fn env_at(i: usize) -> usize {
 
 pub fn hwcap() -> (u64, u64) {
     return (0, 0);
+}
+
+pub fn arg_c(i: usize) -> Option<bytes.Cs> {
+    let p = arg(i);
+    if p == 0 { return Option.None; }
+    return Option.Some(unsafe("entry: arg gave the address of a string that stays mapped") bytes.known(p));
+}
+
+pub fn env_c(i: usize) -> Option<bytes.Cs> {
+    let p = env_at(i);
+    if p == 0 { return Option.None; }
+    return Option.Some(unsafe("entry: env_at gave the address of a string that stays mapped") bytes.known(p));
+}
+
+pub struct Env {
+    i: usize,
+}
+
+pub fn envs() -> Env {
+    return Env.{ i: 0 };
+}
+
+impl Env {
+    pub fn next(&mut self) -> Option<bytes.Cs> {
+        let e = env_c(self.i);
+        self.i = self.i + 1;
+        return e;
+    }
 }

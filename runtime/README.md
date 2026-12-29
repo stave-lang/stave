@@ -3,8 +3,7 @@
 The libc-free CPU runtime, written in Stave. Package
 `runtime`; std depends on it. It serves the CPU targets only: for `gpu-sm86` the name `runtime`
 is bound to the `runtime-gpu/` package instead (contracts/intrinsics.md "PTX"), with the same
-module paths and raw `pub` signatures; std reaches it through `std/plat-gpu`, which gives them the typed names
-of this package. std depends on the runtime, and the runtime on a part of std: the prelude and the
+module paths and typed `plat` interfaces. std depends on the runtime, and the runtime on a part of std: the prelude and the
 modules that import nothing of the runtime (`std.bytes`, `std.cell`, `std.tables`), and `std.atomic`,
 which needs only `runtime.word`. An import cycle is E0102, so no other module of std can be used here.
 
@@ -23,7 +22,7 @@ which needs only `runtime.word`. An import cycle is E0102, so no other module of
 | `runtime.pages` | `pages.stv` | `Pages`, the one owner of a mapping: `map unmap resize split`, `fence` (guard pages; it unmaps everything when one cannot be protected), `words`; `Stack`, a list of idle mappings of one length |
 | `runtime_own.blocks` | `own/blocks.stv` | the free lists of the allocator: `Bins` (a list per size class, linked through the first word of each block), `Dead` (a block nobody uses, by value), `Region` and `Stock` (memory not cut yet) |
 | `runtime.errtrace` | `errtrace.stv` | the calling thread's error trace in its `state.Block`: `restart`, `push` (the compiler's hooks of `Result.Err(..)` and `?`), `clear`, `save` / `restore` (a `Trace` copy), all trap-free |
-| `runtime.atomic` | `atomic.stv` | a three-state futex lock on a borrowed `Word32`: `lock_word try_lock_word unlock_word`. A word guards nothing by itself: whoever pairs it with data keeps the word private. `lock try_lock unlock` do the same on a raw word, for the GPU driver files and `std.gpu` |
+| `runtime.atomic` | `atomic.stv` | a three-state futex lock on a borrowed `Word32`: `lock_word try_lock_word unlock_word`. A word guards nothing by itself: whoever pairs it with data keeps the word private |
 | `runtime.thread` | `thread.stv` | threads: mapping = guard + stack + altstack + record, clone3 (clone if ENOSYS or EPERM), futex join on CLEARTID, ids, registry; `scope_spawn`/`scope_join` for `scope { spawn { } }`; `start`/`join`/`cpu_count` for std.thread |
 | `runtime.link` | `link.stv` | the switches of library builds (contracts/intrinsics.md "Library builds"); `false` in an executable |
 | `runtime.host` | `host.stv` | what a library build does in place of an executable's behaviour: the report and the end of a panicked call, the host's allocator, the cells of `std.sync`: `lock try_lock once_begin` take a word and give a view (`Held`, `Running`) that gives it back when it ends; `lock` calls `refuse` of its second argument, which does not return, when the mutex is poisoned or the library is dead, and an executable never does. An executable uses these three; the rest are stubs it never reaches. A library build puts `lib/host.stv` in its place |
@@ -73,6 +72,7 @@ built-in too (same layout; intrinsics allowed, E0805). `os.stv` does `import osc
 `dispatch`, no `needs`, no `cfg`. The two names let `runtime/hosted/stave.toml` replace the syscall
 layer alone: with host hooks `oscall` is `runtime/hosted/x86_64/`, whose calls all fail with `-ENOSYS`
 and which ends the process by `ud2`. A `gpu-sm86` build uses `runtime-gpu/` instead of this package.
+Host `runtime.gpu_*` modules use `Locked` and owned `DeviceMem`; `runtime.gpu_probe` has no `unsafe`.
 
 ## Compiler contract (backends)
 

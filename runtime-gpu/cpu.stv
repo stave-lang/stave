@@ -110,9 +110,8 @@ pub fn trace(line: &str) {
     if parts.len() == 0 {
         return;
     }
-    let p = unsafe("parts is a non-empty byte slice") &parts[0] as *const u8;
     loop {
-        let r = unsafe("p..p+len lies inside line") os.write(os.STDERR, p, parts.len());
+        let r = os.write(os.STDERR, parts);
         if r != -os.EINTR {
             return;
         }

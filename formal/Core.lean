@@ -25,3 +25,5 @@ import Core.Address
 import Core.Hash
 import Core.HashCut
 import Core.HashMisuse
+import Core.Stream
+import Core.StreamMisuse

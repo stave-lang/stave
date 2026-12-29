@@ -1,0 +1,30 @@
+//~ EXIT 101
+//~ STDOUT slots_one_full.stdout
+//~ STDERR-CONTAINS "panic: Bounds at slots_one_full.stv:24:"
+//~ STDERR-CONTAINS "in main.main (thread 0)"
+import std.core;
+import std.io;
+import std.slots;
+import std.vec;
+
+struct Part { n: u64 }
+impl core.Drop for Part {
+    fn drop(&mut self) {
+        let n = self.n;
+        io.print(f"drop {n}\n");
+    }
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<Part>.with_capacity(1);
+    v.append_by(1, fn(s: slots.Slots<Part>) -> slots.Slots<Part> {
+        let (none, all) = s.split(0);
+        let mut t = all;
+        if t.put(Part.{ n: 1 }).is_none() { io.print("full\n"); }
+        let p = t.one(Part.{ n: 2 });
+        let n = p.n;
+        io.print(f"wrote {n}\n");
+        return none;
+    });
+    return 0;
+}
