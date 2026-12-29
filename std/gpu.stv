@@ -767,16 +767,8 @@ impl StreamBox {
         return StreamBox.{ ptr: p };
     }
 
-    fn none() -> StreamBox {
-        return StreamBox.{ ptr: 0usize as *mut StreamInner };
-    }
-
-    fn is_none(&self) -> bool {
-        return self.ptr == 0usize as *mut StreamInner;
-    }
-
     fn get(&self) -> &StreamInner from self {
-        return unsafe("stream: non-null StreamBox owns a live reference-counted StreamInner") &*self.ptr;
+        return unsafe("stream: a StreamBox owns a live reference-counted StreamInner") &*self.ptr;
     }
 
     fn clone_ref(&self) -> StreamBox {
@@ -787,15 +779,11 @@ impl StreamBox {
 
 impl core.Drop for StreamBox {
     fn drop(&mut self) {
-        if self.is_none() {
-            return;
-        }
         let old = self.get().refs.fetch_add(~0u64);
         if old != 1 {
             return;
         }
         let p = self.ptr;
-        self.ptr = 0usize as *mut StreamInner;
         let inner = unsafe("stream: last ref has exclusive ownership of live StreamInner") p.read();
         unsafe("stream: p was allocated with alloc.alloc for StreamInner") {
             alloc.free(p as *mut u8, mem.type_size::<StreamInner>(), mem.type_align::<StreamInner>());
@@ -820,7 +808,7 @@ struct StreamRef {
 
 impl core.Drop for StreamRef {
     fn drop(&mut self) {
-        if !self.box.is_none() && self.seq != 0 {
+        if self.seq != 0 {
             let mut g = self.box.get().state.lock();
             g.get_mut().retire_seq(self.seq);
         }
@@ -986,6 +974,10 @@ fn build_kernel_error(prec: &PoisonRec) -> Error {
     };
 }
 
+fn config_fail<T: view>(name: &[u8], limit: Limit, value: u64, max: u64) -> Result<T, Error> {
+    return err_fail(Error.LaunchConfig.{ kernel_name: bytes_to_string(name), limit: limit, value: value, max: max });
+}
+
 pub unsafe("k_idx, grid dims, and params match KernelDesc")
 fn rt_launch(
     s: &Stream,
@@ -999,22 +991,15 @@ fn rt_launch(
     n_user_params: usize,
 ) -> Result<Launch, Error> {
     let inner = s.sref.box.get();
-    let mut kname = string.String.from_str("");
-    let mut flags: u32 = 0;
-    let mut shared_bytes: u32 = 0;
-    match gpu_module.desc_info(k_idx) {
-        Option.Some(d) => {
-            kname = bytes_to_string(d.name);
-            flags = d.flags;
-            shared_bytes = d.shared_bytes;
-        }
-        Option.None => { return driver_fail("gpuModule", gpu_driver.CUDA_ERROR_INVALID_VALUE); }
-    }
-    let is_2d_kernel = (flags & gpu_module.FLAG_2D) != 0;
-    let uses_warp = (flags & gpu_module.FLAG_COLLECTIVE) != 0;
+    let Option.Some(desc) = gpu_module.desc_info(k_idx) else {
+        return driver_fail("gpuModule", gpu_driver.CUDA_ERROR_INVALID_VALUE);
+    };
+    let shared_bytes = desc.shared_bytes;
+    let is_2d_kernel = (desc.flags & gpu_module.FLAG_2D) != 0;
+    let uses_warp = (desc.flags & gpu_module.FLAG_COLLECTIVE) != 0;
 
     if is_2d_grid != is_2d_kernel {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.GridShape, value: 0, max: 0 });
+        return config_fail(desc.name, Limit.GridShape, 0, 0);
     }
     let max_threads = inner.max_threads as u64;
     let shared_mem = inner.shared_mem as u64;
@@ -1023,23 +1008,23 @@ fn rt_launch(
     let bdy64 = by as u64;
     let block_threads = bdx64 * bdy64;
     if bx == 0 || by == 0 || block_threads > max_threads {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.BlockSize, value: block_threads, max: max_threads });
+        return config_fail(desc.name, Limit.BlockSize, block_threads, max_threads);
     }
     if uses_warp && warp_size > 0 && (block_threads % warp_size) != 0 {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.WarpMultiple, value: block_threads, max: warp_size });
+        return config_fail(desc.name, Limit.WarpMultiple, block_threads, warp_size);
     }
     let gdx64 = ceil_div(nx, bx);
     let gdy64 = if is_2d_grid then ceil_div(ny, by) else 1u64;
     let max_threads_limit: u64 = (1u64 << 40) - 1u64;
     if gdx64 > 0xFFFF_FFFFu64 || gdy64 > 0xFFFF_FFFFu64 {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.GridSize, value: 0xFFFF_FFFF_FFFF_FFFFu64, max: max_threads_limit });
+        return config_fail(desc.name, Limit.GridSize, 0xFFFF_FFFF_FFFF_FFFFu64, max_threads_limit);
     }
     let blocks_xy = gdx64 * gdy64;
     if blocks_xy > 0 && block_threads > max_threads_limit / blocks_xy {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.GridSize, value: blocks_xy *| block_threads, max: max_threads_limit });
+        return config_fail(desc.name, Limit.GridSize, blocks_xy *| block_threads, max_threads_limit);
     }
     if (shared_bytes as u64) > shared_mem {
-        return err_fail(Error.LaunchConfig.{ kernel_name: kname, limit: Limit.SharedMem, value: shared_bytes as u64, max: shared_mem });
+        return config_fail(desc.name, Limit.SharedMem, shared_bytes as u64, shared_mem);
     }
     if gdx64 == 0 || gdy64 == 0 {
         return Result.Ok(Launch.{ sref: StreamRef.{ box: s.sref.box.clone_ref(), seq: 0 }, seq: 0, deferred: Option.None });
@@ -1123,24 +1108,16 @@ fn rt_launch(
 
 impl Launch {
     pub fn wait(self) -> Result<(), Error> {
-        let mut m = self;
-        let box = mem.replace(&mut m.sref.box, StreamBox.none());
-        let my_seq = m.seq;
-        m.sref.seq = 0;
-        let def = mem.replace(&mut m.deferred, Option.None);
-        if box.is_none() {
-            match def {
-                Option.Some(e) => { return err_fail(e); }
-                Option.None => { return Result.Ok(()); }
-            }
-        }
+        let Launch.{ sref: held, seq: my_seq, deferred: def } = self;
+        let mut sref = held;
+        sref.seq = 0;
         let mut cr: i32 = gpu_driver.CUDA_SUCCESS;
         let mut sr: i32 = gpu_driver.CUDA_SUCCESS;
         let mut matched_poison: Option<PoisonRec> = Option.None;
         let mut rec_call: &str = "";
         let mut rec_code: i32 = 0;
         {
-            let inner = box.get();
+            let inner = sref.box.get();
             let mut pre_sync_seq: u32 = 0;
             {
                 let mut g = inner.state.lock();
@@ -1188,7 +1165,7 @@ impl Launch {
                 g.get_mut().retire_seq(my_seq);
             }
         }
-        mem.drop(box);
+        mem.drop(sref);
         match def {
             Option.Some(e) => { return err_fail(e); }
             Option.None => {}
