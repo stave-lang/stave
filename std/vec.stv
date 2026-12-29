@@ -165,8 +165,7 @@ impl<T: view> Vec<T> {
     }
 
     pub fn swap(&mut self, i: usize, j: usize) {
-        if i >= self.len || j >= self.len { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
-        let _ = slice.swap(self.as_mut_slice(), i, j);
+        if !slice.swap(self.as_mut_slice(), i, j) { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
     }
 
     pub fn swap_remove(&mut self, i: usize) -> T from copy self {
