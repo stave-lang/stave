@@ -85,6 +85,7 @@ files = [
     "runtime/os.stv",
     "runtime/panic.stv",
     "runtime/start.stv",
+    "runtime-gpu/os.stv",
     "runtime-wasm/panic.stv",
     "std/arena.stv",
     "std/bytes.stv",
@@ -143,6 +144,7 @@ files = [
     "runtime/atomic.stv",
     "runtime/macos/files.stv",
     "runtime/word.stv",
+    "runtime-gpu/word.stv",
     "runtime-wasm/atomic.stv",
     "runtime-wasm/word.stv",
     "std/atomic.stv",
@@ -172,6 +174,7 @@ files = [
     "runtime/macos/os.stv",
     "runtime/macos/wait.stv",
     "runtime/thread.stv",
+    "runtime-gpu/futex.stv",
     "runtime-wasm/atomic.stv",
     "runtime-wasm/host.stv",
     "std/sync.stv",
@@ -268,6 +271,7 @@ contract = "What a thread borrows lives until its join, and the join happens onc
 files = [
     "runtime/block.stv",
     "runtime/errtrace.stv",
+    "runtime/gpu_driver.stv",
     "runtime/macos/thread.stv",
     "runtime/thread.stv",
     "runtime/x86_64/sys.stv",
@@ -373,6 +377,7 @@ files = [
     "runtime/start.stv",
     "runtime/state.stv",
     "runtime/x86_64/cpu.stv",
+    "runtime-gpu/start.stv",
     "runtime-wasm/cpu.stv",
     "runtime-wasm/start.stv",
     "runtime/windows/aarch64/ctx.stv",
@@ -467,6 +472,7 @@ name = "tables"
 contract = "A table written by the compiler says how many rows it has, is aligned to 8 bytes, lasts as long as the program, and nobody writes it."
 files = [
     "runtime/config.stv",
+    "runtime/gpu_module.stv",
     "runtime/panic.stv",
     "runtime/start.stv",
     "runtime-wasm/panic.stv",
@@ -523,27 +529,39 @@ assumes = []
 
 [[primitive]]
 name = "stream"
-contract = "A stream record lives while its count is above 0, and its state is touched only under its lock."
+contract = "A stream record lives while its count is above 0, and its state is touched only under its lock or by the last handle, when no other one is left."
 files = ["std/gpu.stv"]
 core = ["std/gpu.stv"]
 sites = 7
 lines = 11
 outside = false
-basis = "lean"
+basis = "assumption"
 theorems = [
-    "Core/Stream.retain_preserves_live",
-    "Core/Stream.release_frees_at_most_once",
-    "Core/Stream.live_handle_never_reads_freed",
-    "Core/Stream.lock_serializes_state",
-    "Core/Stream.poison_retires_in_range",
+    "Core/Stream.a_live_handle_reads_a_live_record",
+    "Core/Stream.a_record_is_freed_at_most_once",
+    "Core/Stream.a_record_is_freed_with_its_last_handle",
+    "Core/Stream.no_run_frees_a_record_twice",
+    "Core/Stream.no_run_uses_a_freed_record",
 ]
-assumes = []
+assumes = [
+    "Each handle is counted once and dropped once, and each step on the count is one atomic step that all threads see in one order.",
+    "The state is reached only through a guard, the lock word lets one guard live at a time, and each guard is dropped once: the author promises this half, no theorem covers threads at this lock.",
+    "The record is freed with the size and alignment it was made with.",
+    "CUDA lets several threads call it with one stream and its context, on which the Send and Sync of Stream rest.",
+]
 
 [[primitive]]
 name = "gpu"
 contract = "The driver and the device touch only the memory that a call names."
-files = ["runtime/gpu_driver.stv", "runtime/gpu_launch.stv", "runtime/gpu_module.stv", "runtime-wasm/gpu_driver.stv", "runtime-wasm/gpu_launch.stv", "std/gpu.stv"]
-default = ["std/gpu.stv"]
+files = [
+    "runtime/gpu_driver.stv",
+    "runtime/gpu_launch.stv",
+    "runtime/gpu_module.stv",
+    "runtime-wasm/gpu_driver.stv",
+    "runtime-wasm/gpu_launch.stv",
+    "std/gpu.stv",
+]
+default = ["runtime/gpu_driver.stv", "runtime/gpu_module.stv:expr"]
 core = []
 sites = 80
 lines = 232
@@ -551,6 +569,19 @@ outside = true
 basis = "assumption"
 theorems = []
 assumes = ["The driver keeps to its documented calls."]
+
+[[primitive]]
+name = "gpu-host"
+contract = "Nobody has sorted these markers yet: each text is a promise of its own."
+files = ["runtime/gpu_module.stv", "std/gpu.stv"]
+default = ["runtime/gpu_module.stv", "std/gpu.stv"]
+core = []
+sites = 19
+lines = 76
+outside = false
+basis = "author"
+theorems = []
+assumes = []
 
 [[primitive]]
 name = "compiler"
@@ -567,7 +598,8 @@ assumes = []
 [[primitive]]
 name = "gpu-device"
 contract = "Nobody has sorted these markers yet: each text is a promise of its own."
-files = ["runtime-gpu/"]
+files = ["runtime-gpu/", "runtime-gpu/os.stv", "runtime-gpu/start.stv"]
+default = ["runtime-gpu/os.stv", "runtime-gpu/start.stv"]
 core = []
 sites = 853
 lines = 1441
