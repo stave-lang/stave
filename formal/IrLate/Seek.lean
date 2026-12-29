@@ -581,14 +581,16 @@ def effort : Nat := 6000000
 
 def Wish.work (w : Wish) (x : Array Ir.Block) : Nat := (w.gaps.length + w.tests.length + w.softs.length) * x.foldl (fun n b => n + b.insts.size + 1) 1
 
-def find (A M : Ir.Module) (f : FnId) (R : List SumRow) (x y : Array Ir.Block) (ρ : Past) (wide : Bool) : Except Why Proof :=
+def find (A M : Ir.Module) (f : FnId) (R : List SumRow) (x y : Array Ir.Block) (ρ : Past) (webs : List Web) (wide : Bool) : Except Why Proof :=
   match wishes A M x y ρ.old with
   | .error w => .error w
   | .ok w =>
+    let w := { w with softs := w.softs.filter fun s => !webs.any (·.spots.contains (s.1, s.2.1)) }
     if w.work x > effort then .error (.search 0 "too many reasons to look for in a function of this size") else
     let H := if ρ.none then ∅ else hullsOf (bareTab A) x
     let F := if ρ.none then ∅ else flowsOf (bareTab A) H x
-    let puts := ρ.back.map (·.2.2)
+    let woven := webs.flatMap fun w => w.spots.filterMap fun p => (x[p.1]?).bind (·.insts[p.2]?)
+    let puts := (ρ.back.map (·.2.2)).filter fun i => !woven.contains i
     let mind : Mind := mindOf x (unsure (bareTab A) H F x puts)
     let few : Binds × Mind := (bindsOf (bareTab A) H F x mind false, mind)
     let G : Binds × Mind := if settles (bareTab A) H F x puts few then few else (bindsOf (bareTab A) H F x mind true, mind)

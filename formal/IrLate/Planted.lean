@@ -171,7 +171,7 @@ def caps (c : Total) (is : List Inst) : String := asked (capped c is) (capped c 
 def capIn : Module := modOf (capped .lt (twice 199))
 def capOut : Module := modOf (capped .lt (turned (twice 199)))
 def capPast : Past := changes capIn capOut 0
-def capCert : Option Eases := (search capIn (one capOut 0 capPast) 0 capPast false false).toOption.map (·.eases)
+def capCert : Option Eases := (search capIn (one capOut 0 capPast) 0 capPast [] false false).toOption.map (·.eases)
 def cap (c : Eases → Eases) (p : Past → Past := id) : Bool := match capCert with | some e => easily capIn [] 0 (p capPast) (c e) | none => false
 def only (l : Rows) (c : Eases) : Eases := { c with flows := (∅ : Flows).insert 1 l }
 
@@ -194,7 +194,7 @@ def only (l : Rows) (c : Eases) : Eases := { c with flows := (∅ : Flows).inser
 def sumIn : Module := modOf (line [make (.total .and) 2 (.val 0) (num 15), make (.arith .add) 3 (.val 2) (num 3)])
 def sumOut : Module := modOf (line [make (.total .and) 2 (.val 0) (num 15), make (.total .addWrap) 3 (.val 2) (num 3)])
 def sumOld : Past := changes sumIn sumOut 0
-def sumCert : Option Eases := (search sumIn (one sumOut 0 sumOld) 0 sumOld false false).toOption.map (·.eases)
+def sumCert : Option Eases := (search sumIn (one sumOut 0 sumOld) 0 sumOld [] false false).toOption.map (·.eases)
 def easy (c : Eases → Eases) : Bool := match sumCert with | some e => easily sumIn [] 0 sumOld (c e) | none => false
 
 #guard sumOld.old.size == 1 && sumOld.back.isEmpty
@@ -218,7 +218,7 @@ def easy (c : Eases → Eases) : Bool := match sumCert with | some e => easily s
 def downIn : Module := modOf (down 1 (.val 0) (.val 0) true)
 def downOut : Module := modOf (down 1 (.val 0) (.val 0) false)
 def downPast : Past := changes downIn downOut 0
-def downCert : Option Eases := (search downIn (one downOut 0 downPast) 0 downPast false false).toOption.map (·.eases)
+def downCert : Option Eases := (search downIn (one downOut 0 downPast) 0 downPast [] false false).toOption.map (·.eases)
 def falls (c : Eases → Eases) : Bool := match downCert with | some e => easily downIn [] 0 downPast (c e) | none => false
 def claim (t : List Tie) (b : Bid := 1) (c : Eases) : Eases := { c with binds := (∅ : Binds).insert b t }
 #guard falls id

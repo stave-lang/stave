@@ -57,7 +57,7 @@ code owes:
 | `IrWf` | a test that an IR module is well formed: typed, each name defined before it is read, layouts that can be; exe `irwf`. `Pair` joins it with a checker for two texts, and `Tool` is the program around it that the checkers share |
 | `IrElide`, `IrCalls`, `IrArms`, `IrBase` | the checkers of four steps, one library each: removed checks, expanded calls, clean-up, slices and repeated work; exes `irelide`, `ircalls`, `irarms`, `irbase` |
 | `IrMem` | the checkers of loads that are used again (`Opt.Load`) and of slots that go away (`Opt.Slot`), and what the checkers of the optimizer's own steps share: places in memory, values known at a meeting of two bodies, `RefinesIn` for a step that takes a slot away. `IrMem.Goals` states what each of these steps has to show, `load_goal` and `slot_goal` show it for the two. `Opt.Word` is the checker of the call-site step |
-| `IrScalar`, `IrLoops`, `IrLate` | the checkers of three more steps, one library each: tests that are joined or known on a path, loops that are run one round ahead, copied, or joined, late checks that are gone and sums that wrap; `scalar_goal`, `loops_goal`, `Late.closed`; exes `irscalar`, `irloops`, `irlate` |
+| `IrScalar`, `IrLoops`, `IrLate` | the checkers of three more steps, one library each: tests that are joined or known on a path, loops that are run one round ahead, copied, joined, or taken over by a loop of 16-byte block copies, late checks that are gone and sums that wrap; `scalar_goal`, `loops_goal`, `Late.closed`; exes `irscalar`, `irloops`, `irlate` |
 | `IrDrop` | a checker for the step that leaves unreachable functions out of a release program, which has no text of its own: it reads the last text and the rows of the map; exe `irdrop` |
 | `IrCode` | functions of `wcheck.stv`, taken from the IR the compiler makes of them, and that they compute what `Checked` says, plus compositional IR execution rules (`IrCode.Rules`) and fuel-indexed evaluator (`Ir.Eval`); exes `ircode`, `irlean` |
 | `IrGate` | runs the checkers one after the other over all texts of one program, and the theorem about that run; exe `irproof` |
@@ -350,6 +350,15 @@ input module `I` can do too, in the world `W`, or `I` had gone wrong before:
 - `Pair.sound`: two texts that are read, that `Wf.check` accepts, and whose functions all are the same or
   accepted by the checker: the second refines the first. This is what `irelide`, `ircalls`, `irarms` and
   `irbase` compute without `--wide` and `--exact`.
+- `Sole.proved` (`IrGate/SoleGate.lean`): the promise of a whole run for some of its functions only. A set of functions that calls
+  nothing outside itself, was refused in no step and rests on no assumption keeps the promise of the first text in every world, whatever
+  happened to the rest of the program. `irproof` does not compute such a set yet, so it prints nothing about it. `IrGate/SoleTried.lean` has a small
+  program for which the test says yes for two of its sets and no for three.
+- `Bound.fitting_spec` (`IrArms/Bound.lean`): arithmetic that the range rule lets through never traps. The
+  rule reads the types of the names, the known branches and the operations in front; the search has no
+  part in it. A wide mask that goes away (`maskRule`) rests on the same ranges.
+- `Load.boolSame_spec`, `Load.rends_good`: a boolean that was read from memory is the constant that the
+  branch behind it says, and a known composite value may be taken apart into its fields at a store.
 - `RefinesFrom Z W I O`: the same for the starts in `Z` only, each a function with its arguments and a
   memory. `RefinesFrom.session`: calls one after another, each in the memory that the last one left, as a host
   enters a library or a wasm program. Every call in it returns; `RefinesFrom.next` is one more call after them, which may
@@ -459,7 +468,7 @@ There are seven assumptions. None is proved for a program of the corpus.
 | `Present` | a parameter `&T` or `&mut T` points to a live region of its size as long as its function runs; only for parameters that `guarded` accepts | the load step reads through such a parameter earlier than the text before did | `irrun --housed` on the texts `ir`, `tidy`, `load`, `loops`, `load2` and `opt` of the programs of `gate/runs.txt` |
 | `Unseen` | nothing but its own name reaches a slot whose address never leaves the function (`privates`), and the outside leaves its bytes alone; for each step, all such slots of the frames below and those of the own frame that the instruction does not name | the load step keeps a value of such a slot over a call or a store, or the slot step takes a slot away | the same |
 | `Spared` | what the outside answers in a memory with extra empty regions of whole pages, it can answer without them | the slot step takes a slot away | the same run asks of each answer that every range it reads, writes or takes away lies in live regions that are no private slots (for `munmap` in whole pages of them). It sees the one answer that was given; that the answer would be the same without the regions is not tested |
-| `Word` | the word of the call-site store lies where the store of the text puts it, in a live region. An instruction that `strong` does not name neither reads nor writes it, and what the outside answers does not depend on it and leaves it alone in both texts. An indirect call enters only a function whose address the text takes | the step `site` took a call-site store away, moved it, or put a constant in place of a read of it | nothing yet: `irrun` does not watch it |
+| `Word` | the word of the call-site store lies where the store of the text puts it, in a live region. An instruction that `strong` does not name neither reads nor writes it, and what the outside answers does not depend on it and leaves it alone in both texts. An indirect call enters only a function whose address the text takes | the step `site` took a call-site store away, moved it, or put a constant in place of a read of it | `irrun --worded` on the text before that step (`scalar2`) of the same programs |
 
 `Held` and `Aimed` speak about runs from a start of the program. For a start in any memory `Held` is false even
 for right programs: `Trial.unwritten_breaks` shows it for a small made-up program that reads a static twice, with a memory in
@@ -481,7 +490,17 @@ every run of the last text follows a run of the first one, with the same calls t
 in that word (`FollowsOff`). A stack overflow may come where the first text has a call that is not yet made. `told_worded_roomed` is the same behind steps that
 take slots away. A function the plan does not cover keeps its old body; the steps after `site` judge it from there, or it is refused. The plan
 knows a constant that the word holds in either text and keeps it over a call of a function that writes the word in neither text, so it follows a store that is gone because the
-output has the value already. It has no rule for a read that was expanded into the function and became a constant.
+output has the value already. It also knows the names whose address is a known distance from the thread block (`Plan.spots`): a load at the word's
+place that was expanded into the function may become the constant that the word holds, and the instructions that only computed its address may go.
+That these names have those addresses is proved for every reachable state (`trace_runs`), not assumed. `Plan.owned` refuses a plan that
+places a load, store, copy or fill on the word in this way and does not have it in `strong`. An empty block that only leads to the old
+target may stand between a branch and that target. A block parameter may go when every jump to its block passes the same name (`Plan.echoes`): the two names are
+equal wherever the parameter is used, which `echo_runs` proves for every reachable state.
+
+`strong` names an access by the way its address was made (`stepMark`): from the thread block, or from a reference to its type, through casts, fields, and `add.wrap` or `sub.wrap` with a
+constant on the right, modulo 2^64, also over a call into a parameter, which gets the address that the first call found passes, and back through a result. It does not see an address that goes
+through a block parameter, a slice, a slot or other memory, one with an offset known only at run time, or one from other arithmetic. That such an access leaves the
+word alone is what `Word` assumes; the checker does not refuse it, and only `irrun --worded` would report it.
 
 The search for a proof is not trusted and has a budget, counted in work and not in seconds so that a verdict does not depend on the machine: it
 tries fewer orders for a large function and stops after a number of steps that grows with the function. The refusal says
@@ -538,7 +557,7 @@ The report puts the classes `differs`, `noReason` and `text` first: a text that 
 reason, a text that cannot be read. Only the step `late` has shown them so far, `differs` where the last phase joins byte loads and `noReason` where
 it needs a fact that the checker does not have; there they stand with the other refusals. The other classes do not mean that all is
 well: most planted faults in the later steps end as `search`, as does a change the search has no rule
-for. The search of the clean-up step tries up to 24 orders and the one of the load step two, each on a whole function, so a
+for. The search of the clean-up step tries up to 25 orders and the one of the load step ten, each on a whole function, so a
 large function can be refused although each part of it would be accepted. So a new refusal has to be read by a person before it is taken for a gap of the checker.
 
 The theorem does not say that the compiler is right. It says nothing about the steps before the
@@ -564,7 +583,7 @@ about a program that nobody checked, about work the program did after it went wr
 - `IrText`: nothing but the reader says what a text means. It is tested by printing back, by planted
   errors, and against the grammar and the compiler's own layouts.
 - `IrRun`: `Soft` (floats, vectors), `Host` and `Linear` (the host of a wasm program), the table of system call numbers in `Numbers`, and
-  the three watches (`--held`, `--aimed`, `--housed`), which only observe a run. Each answer of `Host` is tested against the rule in `Linux`.
+  the four watches (`--held`, `--aimed`, `--housed`, `--worded`), which only observe a run. Each answer of `Host` is tested against the rule in `Linux`.
 - The Lean kernel.
 - The definitions in `Syntax`, `Ops`, `Typing`, `Semantics`, `ValTyping` and every theorem
   statement. Proofs are checked; statements must be read.
@@ -666,7 +685,7 @@ A program that traps before its 15th line of output is replaced by another one, 
 ```
 lake exe irtext check TEXT..
 lake exe irtext plant STEP TEXT..
-lake exe irrun [--types] [--held] [--aimed] TEXT
+lake exe irrun [--types] [--held] [--aimed] [--housed] [--worded] TEXT
 lake exe irkit pair [--open] INPUT OUTPUT
 lake exe irkit plant [--open] STEP INPUT OUTPUT
 ```
@@ -697,9 +716,26 @@ no watched run reaches are untested.
 its own touches a private slot, and the outside neither gets a place in one, nor changes one, nor goes past the live regions. On wasm32 the outside
 has no ranges to look at. `gate/planted-runs/housed.ir` has five functions that it must report and two that it must not.
 
+`irrun --worded` watches `Word` on the text before the step `site`. A first run finds the word: where the store of the text puts it when a function that
+stores or reads it runs for the first time. A second run asks at every state:
+
+- in such a function, whether the word still lies there, in a live region that can be written;
+- whether an instruction that `strong` does not name reads or writes one of its four bytes, or a `ret` takes them away. A load of a neighbour that overlaps counts;
+- at a question to the outside that `strong` does not name, whether an argument points into the word, and whether any answer that the rules of `Linux`
+  allow could read or change it, not only the one that was given;
+- whether a call through a fn value or `call_on_stack` enters a function whose address the text never takes. It asks with the list of the plan, so it also reports the few functions
+  that `--aimed` leaves out.
+
+`Worded.Look.sound` proves that each clause of `Word` holds at a state where nothing is reported, for the system calls as `Linux` states them, and `Worded.Clean.sound` says it of
+all states of a run. The names come from the text alone; the plan of `irproof` may free more functions, and then it asks for less (`Worded.Wider.watched`). One
+run cannot see the states that another input, another answer, other places of the slots or other bytes of fresh memory lead to, nor a second thread: a program ends at `thread_clone`. And whether the
+real system keeps to the rules of `Linux` is not tested. On wasm32 the store has another form, `site` changes nothing, and nothing is watched. The last line says so for each text in which no such function ran, with
+the reason. The gate prints the name of each such text and fails when the reason is that there is no plan for the store, except on wasm32.
+`gate/planted-runs/worded.ir` has ten functions that it must report and four that it must not.
+
 The compiler itself is too large to be run by the
-meaning, so its five functions that rest on one are untested: `parse.ret_fn_clause` under `Held`, and `cast_core`,
-`convert_int_const`, `float_to_int` and `float_to_int_exact` of `a64.cast` under `Exact`.
+meaning, so its functions that rest on one are untested: those under `Word`, `parse.ret_fn_clause` under `Held`, and `cast_core`,
+`convert_int_const`, `float_to_int` and `float_to_int_exact` of `a64.cast` under `Exact`. Under `Word` these are a large part of the functions of the compiler. The cards of `bench/cards` are not run with the watch either. The rows `rests` in the result of the gate have the number for each program.
 
 ```
 lake exe irproof steps
@@ -867,6 +903,11 @@ fails if one is not found. These three run in `proof-gate.sh`, the faults do not
   of `runtime.cpu.lookup` in most programs, and of `std.fmt.format_dec` where a program prints a number.
 - Traps that a loop moves over a call-site store, slots that are written through `addr.elem`, tests on a bool that is not a
   compare and is lost where paths meet, and byte loads that the last phase joins to one. Such functions are refused.
+- Loops that clear memory with 16-byte stores of a `vec.splat`. The model leaves the value of `vec.splat` open, so the step `loops` refuses every
+  function with such a loop. The rule is proved for a world where each lane has the value (`Fixed.Splat`, `fill_good` in `IrLoops/Wide.lean`) and
+  switched off (`fills`), because no assumption says it.
+- A length in a nested field behind a `&` parameter that is read twice. `Held` speaks of direct fields only, so the step `late` finds no reason for a
+  check that is gone because the first read was compared. With the memory phase off, the compiler has many of these.
 - The compiler's own release build as it is shipped, in a run of `proof-gate.sh`. `irproof` ends on it, but needs about eight minutes
   on 14 threads and 9 GB of memory, so the script checks it with the memory and the scalar phase off, and the report names that run `with
   mem=0,scalar=0`. `PROOF_OWN_LIMITS=` (empty) checks the shipped one.

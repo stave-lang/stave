@@ -5,8 +5,13 @@ namespace Ir.Opt.Word
 
 variable {W : World} {w : Word} {P : Plan} {A B : Module} {hd : Head}
 
-theorem meets_term (H : P.Ok A B) {f g : Frame} {fs gs : List Frame} {n m : Mem} {φ : Fact} {e : Term} {b : Bool} {a o : Out}
-    (ho : Holds P A hd w W.toFixed φ f.env n m) (mate : MateT A B W.toFixed P.sub (After b φ w n m) (EndOff w) e f g fs gs a o)
+theorem Meets.late {n m : Mem} {x z : State} {o : Out} (h : Core W P A B hd w x z) (l : Late W.toFixed B (.next z) o) : Meets W P A B hd w n m (.next x) o := by
+  cases l with
+  | refl => exact .next h
+  | hop s => exact .hop h s
+
+theorem meets_term (H : P.Ok A B) {f g : Frame} {fs gs : List Frame} {n m : Mem} {φ : Fact} {e : Term} {b : Bool} {a o o' : Out}
+    (ho : Holds P A hd w W.toFixed φ f.env n m) (late : Late W.toFixed B o' o) (mate : MateT A B W.toFixed P.sub (After b φ w n m) (EndOff w) e f g fs gs a o')
     (jump : ∀ κ t x y env env', (b = true → Ext (seen w n m) κ) → t ∈ goals e → A.block? f.fn t.blk = some x → B.block? f.fn t.blk = some y → Envs W.toFixed A.tab (P.sub f.fn) env env' →
       Under P A B hd W.toFixed (φ.past b) κ ({ f with blk := t.blk, pos := 0, env := env } :: fs) ({ g with blk := t.blk, pos := 0, env := env' } :: gs))
     (toward : Toward P fs f.dest g.dest)
@@ -14,24 +19,24 @@ theorem meets_term (H : P.Ok A B) {f g : Frame} {fs gs : List Frame} {n m : Mem}
     Meets W P A B hd w n m a o := by
   cases mate with
   | bad => exact .bad
-  | fin h => exact .fin h
-  | jump h1 h2 h3 h5 h4 => exact .next (.mk (h4.holds ho) (jump _ _ _ _ _ _ h4.ext h1 h2 h3 h5))
+  | fin h => cases late; exact .fin h
+  | jump h1 h2 h3 h5 h4 => exact .late (.mk (h4.holds ho) (jump _ _ _ _ _ _ h4.ext h1 h2 h3 h5)) late
   | ret h1 h2 =>
     obtain ⟨ψ, k1, k2, k3⟩ := ret _ h1 _ _ h2
-    exact .next (.mk (k1.env k2) (k3.gave H toward _))
+    exact .late (.mk (k1.env k2) (k3.gave H toward _)) late
 
 theorem flow_site {q : FnId} {N : Nat} {o : Bool} {la lb l : List Inst} {φ ψ : Fact} (h : P.flow A q (N + 1) o la lb φ = some ψ) (hr : P.ready q lb φ = some l) :
     P.flow A q N false la l ⟨true, φ.v, none⟩ = some ψ := by
   simp only [Plan.flow, hr] at h; exact h
 
 theorem flow_both {q : FnId} {N : Nat} {o : Bool} {la lb : List Inst} {j : Inst} {φ ψ : Fact} (h : P.flow A q (N + 1) o la (j :: lb) φ = some ψ)
-    (hr : P.ready q (j :: lb) φ = none) (calm : ∀ i l, la = i :: l → P.call? i = none ∧ P.gets A.tab.types q i φ = false) :
-    ∃ i l φ', la = i :: l ∧ ReInst (P.sub q) i j ∧ (i.op = .slot → o = true) ∧ P.rule A q i φ = some φ' ∧ P.flow A q N o l lb φ' = some ψ := by
+    (hr : P.ready q (j :: lb) φ = none) (calm : ∀ i l, la = i :: l → P.call? i = none ∧ P.solo A.tab.types q i φ = none) :
+    ∃ i l φ', la = i :: l ∧ ReInst (P.sub q) (heard (P.hear q) i) j ∧ (i.op = .slot → o = true) ∧ P.rule A q i φ = some φ' ∧ P.flow A q N o l lb φ' = some ψ := by
   cases la with
   | nil => simp only [Plan.flow, hr] at h; cases h
   | cons i l =>
     obtain ⟨c1, c2⟩ := calm i l rfl
-    simp only [Plan.flow, hr, c1, c2, Bool.false_eq_true, ite_false] at h
+    simp only [Plan.flow, hr, c1, c2] at h
     split at h
     · rename_i e
       obtain ⟨⟨_, re⟩, e⟩ := e
@@ -41,12 +46,12 @@ theorem flow_both {q : FnId} {N : Nat} {o : Bool} {la lb : List Inst} {j : Inst}
     · cases h
 
 theorem flow_end {q : FnId} {N : Nat} {o : Bool} {la : List Inst} {φ ψ : Fact} (h : P.flow A q (N + 1) o la [] φ = some ψ)
-    (calm : ∀ i l, la = i :: l → P.call? i = none ∧ P.gets A.tab.types q i φ = false) : la = [] ∧ φ = ψ := by
+    (calm : ∀ i l, la = i :: l → P.call? i = none ∧ P.solo A.tab.types q i φ = none) : la = [] ∧ φ = ψ := by
   cases la with
   | nil => simp only [Plan.flow, Plan.ready] at h; exact ⟨rfl, Option.some.inj h⟩
   | cons i l =>
     obtain ⟨c1, c2⟩ := calm i l rfl
-    simp only [Plan.flow, Plan.ready, c1, c2, Bool.false_eq_true, ite_false] at h; cases h
+    simp only [Plan.flow, Plan.ready, c1, c2] at h; cases h
 
 theorem step_lost {F : Fixed} {M : Module} {c : Choice} {f : Frame} {fs : List Frame} {n : Mem} (h : M.code f = none) :
     step F M c ⟨f :: fs, n⟩ = .fin (.wrong .stuck) := by
@@ -59,7 +64,7 @@ theorem turn_loud (H : P.Ok A B) (hh : A.head? P.site = some hd) {f g : Frame} {
     (good : Good W A P w ⟨f :: fs, n⟩) (needs : P.needs f.fn = true → md = true) {r : Fact} (gives : r.e = true → P.gives md f.fn = true) (hfix : fixed r.v = r.v)
     (tell : ∀ κ', (P.isStill f.fn = true → Ext (seen w n m) κ') → Tells P A hd r κ') (line : Lined P A B W.toFixed md N f g φ la lb) (toward : Toward P fs f.dest g.dest)
     (und : ∀ κ', (P.isStill f.fn = true → Ext (seen w n m) κ') → Under P A B hd W.toFixed r κ' fs gs)
-    (ho : Holds P A hd w W.toFixed φ f.env n m) (calm : (P.ready f.fn lb φ).isSome = true ∨ ∀ i l, la = i :: l → P.call? i = none ∧ P.gets A.tab.types f.fn i φ = false) :
+    (ho : Holds P A hd w W.toFixed φ f.env n m) (calm : (P.ready f.fn lb φ).isSome = true ∨ ∀ i l, la = i :: l → P.call? i = none ∧ P.solo A.tab.types f.fn i φ = none) :
     Halt W P A B hd w ⟨f :: fs, n⟩ ⟨g :: gs, m⟩ ∨ ∀ c o, step W.toFixed B c ⟨g :: gs, m⟩ = o → o ≠ .noChoice →
       ∃ c', Meets W P A B hd w n m (step W.toFixed A c' ⟨f :: fs, n⟩) o := by
   obtain ⟨a, b, o, ψ, h1, h2, h3, h4, h5, h6, h7, h8⟩ := line.lines
@@ -71,7 +76,7 @@ theorem turn_loud (H : P.Ok A B) (hh : A.head? P.site = some hd) {f g : Frame} {
   | succ N =>
     cases hr : P.ready f.fn lb φ with
     | some lr =>
-        obtain ⟨j, k, k0, rfl, hj, hv, hk⟩ := ready_spec hr
+        obtain ⟨j, k, k0, rfl, hj, hv, hk, hlost⟩ := ready_spec hr
         have h9 := flow_site h7 hr
         refine .inl ?_
         rcases H.cases f.fn with ⟨z, _⟩ | ⟨x, y, z1, z2, ⟨z, _⟩ | ⟨_, p⟩⟩
@@ -84,7 +89,7 @@ theorem turn_loud (H : P.Ok A B) (hh : A.head? P.site = some hd) {f g : Frame} {
             have : y'' = y' := Option.some.inj (q3.symm.trans q1)
             subst this
             rw [q2 _ b q4 j q5] at hj; cases hj
-          exact halt_site H hh same ho hv hk hj stands h2' h4 (fun κ => .loud (Fact.le_refl _) needs ⟨line.loud, ⟨same.fn, same.blk, same.env, same.slots⟩, a, b, false, ψ, h1, h2, h3, (drop_cons h4).2,
+          exact halt_site H hh same ho hv hk hlost hj stands h2' h4 (fun κ => .loud (Fact.le_refl _) needs ⟨line.loud, ⟨same.fn, same.blk, same.env, same.slots⟩, a, b, false, ψ, h1, h2, h3, (drop_cons h4).2,
             (fun e => by cases e), h6, h9, h8⟩ toward gives hfix (fun κ' _ => tell κ' fun s => (loose s).elim) fun κ' _ => und κ' fun s => (loose s).elim)
     | none =>
     replace calm := calm.resolve_left (by rw [hr]; simp)
@@ -93,16 +98,15 @@ theorem turn_loud (H : P.Ok A B) (hh : A.head? P.site = some hd) {f g : Frame} {
       obtain ⟨rfl, rfl⟩ := flow_end h7 calm
       have ca := code_end h1 h3
       have cb := code_end h2' h4
-      rw [h6] at cb
       simp only [Plan.leaves, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', List.all_eq_true] at h8
       obtain ⟨⟨k1, k2⟩, k3⟩ := h8
       have free : P.isFree f.fn = true → φ.e = true := fun e => k1.resolve_left (by rw [e]; simp)
       refine .inr fun c o hB _ => ?_
-      obtain ⟨c', mate⟩ := lift_term H good.here ho same (und _ fun _ => Ext.refl _).empty ca cb free hB
+      obtain ⟨c', _, late, mate⟩ := lift_term H good.here ho same (und _ fun _ => Ext.refl _).empty ca cb h6 free hB
       have soft : P.isStill f.fn = true → (!P.isFree f.fn) = true := fun hs => by
         obtain ⟨_, _, _, _, q, _⟩ := H.still hs line.loud
         rw [q]; rfl
-      refine ⟨c', meets_term H ho mate (fun κ t x y env env' ext ht hx hy he => ?_) toward fun o' e n1 m1 aft => ?_⟩
+      refine ⟨c', meets_term H ho late mate (fun κ t x y env env' ext ht hx hy he => ?_) toward fun o' e n1 m1 aft => ?_⟩
       · obtain ⟨N', line'⟩ := Lined.entry H line.loud needs (f := { f with blk := t.blk, pos := 0, env := env }) (g := { g with blk := t.blk, pos := 0, env := env' }) hx hy
           ⟨same.fn, rfl, he, same.slots⟩ rfl rfl rfl rfl
         refine .loud ?_ needs line' toward gives hfix (fun κ' x => tell κ' fun s => (ext (soft s)).trans (x s)) fun κ' x => und κ' fun s => (ext (soft s)).trans (x s)
@@ -118,7 +122,7 @@ theorem turn_loud (H : P.Ok A B) (hh : A.head? P.site = some hd) {f g : Frame} {
         have cb := code_inst h2' h4
         refine .inr fun c o' hB hno => ?_
         obtain ⟨c', mate⟩ := lift_inst H good.here ho same re (fun e => h5 (h9 e)) ca cb (calm i l rfl).1 (strong_rule h10) hB hno
-        refine ⟨c', meets_inst H ho re.res mate (rule_go h10) (fun q hc hb => ?_) (fun q hc hb => ?_) (fun e => strong_rule h10 (by unfold Plan.keeps at e; simp only [Bool.or_eq_false_iff, Bool.not_eq_false'] at e; exact e.1))
+        refine ⟨c', meets_inst H (i := i) ho re.res mate (rule_go h10) (fun q hc hb => ?_) (fun q hc hb => ?_) (fun e => strong_rule h10 (by unfold Plan.keeps at e; simp only [Bool.or_eq_false_iff, Bool.not_eq_false'] at e; exact e.1))
           (fun s as k hs hk hb => ?_) (fun ψ' κ d d' v hd hle _ _ ext => ?_) (fun s => ?_) (.inl line.loud)⟩
         · refine rule_extern h10 hc (by simpa using hb) ?_
           rcases H.cases q with ⟨_, _, z, _⟩ | ⟨x, _, z, _⟩
@@ -192,7 +196,7 @@ theorem turn_quiet (H : P.Ok A B) {f g : Frame} {fs gs : List Frame} {n m : Mem}
           rcases H.cases q with ⟨_, _, z, _⟩ | ⟨_, _, z, _⟩
           · rw [this] at z; cases z
           · rw [z]; rfl
-        obtain ⟨c', mate⟩ := lift_inst H good.here ho same' (by rw [sub_quiet hq]; exact ReInst.id i) (fun _ => pos) ca cb no (fun e => by rw [strong] at e; cases e) hB hno
+        obtain ⟨c', mate⟩ := lift_inst H good.here ho same' (by rw [sub_quiet hq, hear_quiet hq, heard_id]; exact ReInst.id i) (fun _ => pos) ca cb no (fun e => by rw [strong] at e; cases e) hB hno
         rw [keeps_soft strong] at mate
         refine ⟨c', meets_inst H (φ' := φ) ho (by rw [sub_quiet hq]; exact (ReInst.id i).res) mate (fun _ => ?_) (fun q hc hb => ?_) (fun q hc _ => ⟨fun _ => ?_, fun e => ?_⟩) (fun e => by cases e)
           (fun s as k hs hk _ => good.here.shy f fs i s c' as k rfl ca strong hs hk) (fun ψ κ d d' v hd _ _ he ext => ?_) (fun _ => ⟨rfl, fun q hc => by unfold Plan.isSoft; rw [(calls q hc).1]; rfl⟩) (.inr calls)⟩
@@ -206,9 +210,9 @@ theorem turn_quiet (H : P.Ok A B) {f g : Frame} {fs gs : List Frame} {n m : Mem}
           rw [sub_quiet hq] at hd
           exact .quiet hq (same.after inj_val hd v) (congrArg (· + 1) pos) hfix toward (und.ext (ext (by unfold Plan.isSoft; rw [hq]; rfl)))
       | inr e =>
-        obtain ⟨c', mate⟩ := lift_term H good.here ho same' und.empty ca (by rw [sub_quiet hq, reTerm_id]; exact cb) (fun e => by rw [free] at e; cases e) hB
+        obtain ⟨c', _, late, mate⟩ := lift_term H good.here ho same' und.empty ca cb (by rw [outs_quiet hq]; unfold reaches; simp) (fun e => by rw [free] at e; cases e) hB
         rw [free] at mate
-        refine ⟨c', meets_term H ho mate (fun κ t x y env env' ext ht hx hy he => ?_) toward fun o' e n1 m1 aft => ⟨φ, ?_, hfix, und.ext (aft.ext rfl)⟩⟩
+        refine ⟨c', meets_term H ho late mate (fun κ t x y env env' ext ht hx hy he => ?_) toward fun o' e n1 m1 aft => ⟨φ, ?_, hfix, und.ext (aft.ext rfl)⟩⟩
         · rw [sub_quiet hq] at he
           rw [Bool.not_false, hpast]; exact .quiet hq ⟨same.fn, rfl, he, same.slots⟩ rfl hfix toward (und.ext (ext rfl))
         · have := aft.holds (e' := ∅) ho
@@ -263,6 +267,7 @@ theorem link_sim (H : P.Ok A B) (hh : A.head? P.site = some hd) : Sim W w A B (L
         generalize ha : step W.toFixed A c' s1 = a at h
         cases h with
         | next co => exact .inl ⟨_, _, (r.silent r1).plus ⟨_, .silent ha, .here _⟩, link_of (good.runs ((r.silent r1).silent (.one (.silent ha)))) co⟩
+        | hop co hs => exact .inl ⟨_, left B _ * (P.shape.mids.length + 4) + 1, (r.silent r1).plus ⟨_, .silent ha, .here _⟩, good.runs ((r.silent r1).silent (.one (.silent ha))), _, 1, _, .here _, .one hs ⟨co, rfl⟩, rfl⟩
         | bad => exact .inr (.inr ⟨[], _, List.prefix_rfl, _, _, r.silent r1, ha⟩)
   ask {n s t c o as k'} h e := by
     obtain ⟨good, s', j, k, r, hs, rfl⟩ := h
@@ -299,14 +304,17 @@ theorem link_sim (H : P.Ok A B) (hh : A.head? P.site = some hd) : Sim W w A B (L
         | fin off => exact .inl ⟨_, ⟨s1, c', r.silent r1, ha⟩, off⟩
         | bad => exact .inr (.inl ⟨[], _, List.prefix_rfl, _, _, r.silent r1, ha⟩)
 
-theorem back (H : P.Ok A B) {q : FnId} {k : Bid} {b : Block} (h : B.block? q k = some b) : ∃ a, A.block? q k = some a := by
+theorem back (H : P.Ok A B) {q : FnId} {b : Block} (h : B.block? q 0 = some b) : ∃ a, A.block? q 0 = some a := by
   unfold Module.block? at h ⊢
   rcases H.cases q with ⟨_, z, _⟩ | ⟨x, y, z1, z2, ⟨_, rfl, _⟩ | ⟨_, p⟩⟩
   · rw [z] at h; cases h
   · rw [z2] at h; rw [z1]; exact ⟨b, h⟩
   · rw [z2] at h; rw [z1]
-    have hk : k < x.size := p.size ▸ (Array.getElem?_eq_some_iff.mp h).1
-    exact ⟨x[k], Array.getElem?_eq_getElem hk⟩
+    have hk : 0 < x.size := by
+      have := (Array.getElem?_eq_some_iff.mp h).1
+      have := p.size.2
+      omega
+    exact ⟨x[0], Array.getElem?_eq_getElem hk⟩
 
 theorem word_sound (H : P.Ok A B) {f : FnId} {as : List Val} {m : Mem} (good : ∀ c s, start A c f as m = some s → Good W A P w s) {c : Choice} {t : State}
     (ht : start B c f as m = some t) : ∃ s, start A c f as m = some s ∧ FollowsOff W w A s B t := by
@@ -321,16 +329,18 @@ theorem word_sound (H : P.Ok A B) {f : FnId} {as : List Val} {m : Mem} (good : �
     cases ht
     obtain ⟨b, h1, h2, h3, h4, rfl⟩ := enter_go he
     obtain ⟨a, ha⟩ := back H h1
-    obtain ⟨b', h5, h6, _, h7⟩ := H.peers.block f 0 a ha
+    obtain ⟨b', h5, h6, h7⟩ := H.peers.block f 0 a ha
     have : b' = b := Option.some.inj (h5.symm.trans h1)
     subst this
     have hA : enter A c f as .none m = .go ⟨f, 0, 0, bind a.params as ∅, fr.slots, .none⟩ (m.open fr.slots) :=
-      enter_of .none ha ((reParams_length h6).symm ▸ h2) (by rw [h7 rfl, H.tab]; exact h3)
+      enter_of .none ha ((reParams_length h6 (h7 rfl).2).symm ▸ h2) (by rw [(h7 rfl).1, H.tab]; exact h3)
     have hs : start A c f as m = some ⟨[⟨f, 0, 0, bind a.params as ∅, fr.slots, .none⟩], m.open fr.slots⟩ := by unfold start; rw [hA]
     refine ⟨_, hs, (link_sim H hh).follows (link_of (good c _ hs) ?_)⟩
     rw [h4]
     have less := Mem.Less.refl (m.open fr.slots)
-    have env : Envs W.toFixed A.tab (P.sub f) (bind a.params as ∅) (bind b'.params as ∅) := Envs.bind (H.inj (block_body ha)) h6 .empty
+    have env : Envs W.toFixed A.tab (P.sub f) (bind a.params as ∅) (bind b'.params as ∅) := by
+      have := Envs.bind (F := W.toFixed) (T := A.tab) (vs := as) (H.inj (block_body ha)) h6 (.empty (e' := ∅))
+      rwa [drops_all (h7 rfl).2] at this
     cases hq : P.isQuiet f with
     | true => exact .mk (φ := ⟨true, none, none⟩) ⟨.of_less less, fun _ => less, (fun _ e => by cases e), fun _ _ _ e => by cases e⟩ (.quiet hq ⟨rfl, rfl, by rw [sub_quiet hq] at env; exact env, rfl⟩ rfl rfl trivial .nil)
     | false =>
@@ -341,9 +351,12 @@ theorem word_sound (H : P.Ok A B) {f : FnId} {as : List Val} {m : Mem} (good : �
 
 def Apart (W : World) (A : Module) (P : Plan) (w : Word) (s : State) : Prop := ∀ tr s', Runs W A s tr s' → Watched W A P w s'
 
-theorem Apart.good (fine : Fine W A) {f : FnId} {as : List Val} {m : Mem} {c : Choice} {s : State} (ha : ArgsOk A f as) (hm : m.Ok) (hs : start A c f as m = some s)
+theorem Apart.good (H : P.Ok A B) (fine : Fine W A) {f : FnId} {as : List Val} {m : Mem} {c : Choice} {s : State} (ha : ArgsOk A f as) (hm : m.Ok) (hs : start A c f as m = some s)
     (h : Apart W A P w s) : Good W A P w s := fun tr s' r =>
-  ⟨h tr s' r, fun f' fs a v e hb hv => ((fine f as m c s tr s' ha hm hs r).2 f' (by rw [e]; rfl)).bound a v hb hv⟩
+  have bound : ∀ tr s', Runs W A s tr s' → ∀ f' fs a v, s'.frames = f' :: fs → A.block? f'.fn f'.blk = some a → v ∈ a.usesAt f'.pos → (f'.env[v]?).isSome = true :=
+    fun tr s' r f' fs a v e hb hv => ((fine f as m c s tr s' ha hm hs r).2 f' (by rw [e]; rfl)).bound a v hb hv
+  ⟨h tr s' r, bound tr s' r, fun f' fs e => (trace_runs H.siteA H.spots r (fun tr t r => ⟨fun f fs e k => ((h tr t r).stands f fs e k).1, bound tr t r⟩) (trace_start H.spots hs)).each f' (by rw [e]; simp),
+    fun f' fs e => (echo_runs H.echoes r bound (echo_start H.echoes hs)).each f' (by rw [e]; simp)⟩
 
 theorem word_joined {I O : Module} {Y Z : Starts} (X : RefinesFrom Y W I A) (H : P.Ok A B) (K : RefinesFrom Z W B O) (fine : Fine W A)
     {f : FnId} {as : List Val} {m : Mem} (y : Y f as m) (z : Z f as m) (ha : ArgsOk I f as) (hm : m.Ok) (apart : ∀ c s, start A c f as m = some s → Apart W A P w s)
@@ -353,7 +366,7 @@ theorem word_joined {I O : Module} {Y Z : Starts} (X : RefinesFrom Y W I A) (H :
     obtain ⟨x, h1, h2, h3⟩ := hA
     exact ⟨x, H.head f ▸ h1, h2, H.tab ▸ h3⟩
   obtain ⟨c1, t1, h1, h2⟩ := K.run f as m c t z hB hm ht
-  obtain ⟨s1, h3, h4⟩ := word_sound H (fun c s hs => (apart c s hs).good fine hA hm hs) h1
+  obtain ⟨s1, h3, h4⟩ := word_sound H (fun c s hs => (apart c s hs).good H fine hA hm hs) h1
   obtain ⟨c0, s0, h5, h6⟩ := X.run f as m c1 s1 y ha hm h3
   exact ⟨c0, s0, h5, (h4.before h6).after h2⟩
 

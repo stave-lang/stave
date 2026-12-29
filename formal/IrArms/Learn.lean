@@ -1,4 +1,4 @@
-import IrArms.Rules
+import IrArms.Bound
 import IrKit.Exact
 set_option autoImplicit false
 

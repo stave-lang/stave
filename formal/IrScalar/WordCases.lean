@@ -61,4 +61,36 @@ def between (t op a b : String) : Bool := [true, false].all fun k => not_ t (end
 #guard ends i32 "le" "%0" "2147483647" true && ends i32 "lt" "%0" "-2147483648" false && ends i32 "ge" "2147483647" "%0" true
 #guard between u32 "gt" "%0" "0" && between u32 "ge" "%0" "4294967295" && between i32 "lt" "%0" "0" && between i32 "le" "%0" "-2147483648" && between u32 "eq" "%0" "0"
 
+def widths (small : String) (body : List String) : List String := ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", s!"type t1 {small}", "type t2 bool",
+    "type t3 int u size", "site 0 \"app.stv\" 1 4 app.f", "fn @0 f(t1, t0, t0, t3, t3) -> t0 {", "b0(%0: t1, %1: t0, %2: t0, %3: t3, %4: t3):"] ++ body ++ ["}"]
+
+def maskIn (k : Nat) : List String := ["  %5 = cast t0 %0", s!"  %6 = and t0 %5 {k}", "  ret %6"]
+def maskOut : List String := ["  %5 = cast t0 %0", "  ret %5"]
+def masks (small : String) (k : Nat) : Bool := took (widths small (maskIn k)) (widths small maskOut)
+def unmasked (small : String) (k : Nat) : Bool := fails (widths small (maskIn k)) (widths small maskOut)
+
+#guard masks "int u 16" 65535 && masks "int u 16" 131071 && masks "int u 8" 255 && masks "int u 32" 4294967295 && masks "int u 8" 511
+#guard unmasked "int u 16" 32767 && unmasked "int u 16" 65534 && unmasked "int u 16" 131070 && unmasked "int u 32" 65535
+#guard fails (widths "int s 16" ["  %5 = cast.wrap t0 %0", "  %6 = and t0 %5 65535", "  ret %6"]) (widths "int s 16" ["  %5 = cast.wrap t0 %0", "  ret %5"])
+
+def aloneIn (op : List String) : List String := op ++ ["  ret %1"]
+def free (small : String) (op : List String) : Bool := took (widths small (aloneIn op)) (widths small ["  ret %1"])
+def bound (small : String) (op : List String) : Bool := fails (widths small (aloneIn op)) (widths small ["  ret %1"])
+def widened (op : String) : List String := ["  %5 = cast t0 %0", s!"  %6 = {op} !0"]
+
+#guard free "int u 16" (widened "add t0 %5 1") && free "int u 32" (widened "mul t0 %5 4294967295") && free "int u 16" (widened "sub t0 65535 %5")
+#guard bound "int u 8" ["  %5 = add t0 %1 1 !0"] && bound "int u 16" (widened "sub t0 %5 1") && bound "int u 16" (widened "sub t0 65534 %5")
+#guard bound "int u 32" (widened "mul t0 %5 4294967298") && bound "int u 16" (widened "div t0 7 %5") && bound "int u 8" (widened "shl t0 1 %5")
+
+def branch (cond : String) (op : List String) : List String := [s!"  %5 = {cond}", "  cbr %5 b1() b2()", "b1():"] ++ op ++ ["  ret %1", "b2():", "  ret %2"]
+def after (cond op : String) : Bool := took (widths "int u 8" (branch cond [s!"  {op} !0"])) (widths "int u 8" (branch cond []))
+def never (cond op : String) : Bool := fails (widths "int u 8" (branch cond [s!"  {op} !0"])) (widths "int u 8" (branch cond []))
+
+#guard after "lt t2 %1 %2" "%6 = add t0 %1 1" && never "le t2 %1 %2" "%6 = add t0 %1 1" && never "lt t2 %1 %2" "%6 = add t0 %1 2" && never "lt t2 %1 %2" "%6 = add t0 %2 1"
+#guard after "le t2 %1 %2" "%6 = sub t0 %2 %1" && never "le t2 %1 %2" "%6 = sub t0 %1 %2" && never "ge t2 %1 %2" "%6 = sub t0 %2 %1"
+#guard after "ne t2 %1 0" "%6 = sub t0 %1 1" && never "ne t2 %1 1" "%6 = sub t0 %1 1" && never "ne t2 %1 0" "%6 = sub t0 %1 2" && never "eq t2 %1 0" "%6 = sub t0 %1 1"
+#guard after "ne t2 %2 0" "%6 = div t0 %1 %2" && never "ne t2 %1 0" "%6 = div t0 %1 %2" && after "gt t2 %2 0" "%6 = rem t0 %1 %2"
+#guard after "lt t2 %1 64" "%6 = shl t0 %2 %1" && never "le t2 %1 64" "%6 = shl t0 %2 %1"
+#guard after "lt t2 %3 %4" "check.bounds () %3 %4" && never "le t2 %3 %4" "check.bounds () %3 %4" && never "lt t2 %4 %3" "check.bounds () %3 %4"
+
 end Ir.Scalar.WordCases

@@ -398,6 +398,20 @@ faults() {
       wrong "the watch of the places behind references and of private slots does not say: $said"
     }
   done
+  "$BIN/irrun" --worded "$GATE/planted-runs/worded.ir" > "$OUT/worded.txt" 2>&1
+  for said in 'the word of the call-site store is written under another name: in b0\.3 of gone\.written' 'the word of the call-site store is read under another name: in b0\.3 of gone\.read' \
+    'the word of the call-site store is written under another name: in b0\.3 of gone\.covered' 'the word of the call-site store is read under another name: in b0\.3 of gone\.beside' \
+    'the word of the call-site store is read under another name: in b0\.5 of gone\.copied' 'the outside gets the place of the word of the call-site store: in b0\.2 of gone\.given' \
+    'the outside may use the word of the call-site store: 4 bytes, in b0\.2 of gone\.given' 'the outside may use the word of the call-site store: 32 bytes, in b0\.1 of gone\.offered' \
+    'the outside may use the word of the call-site store: a text that goes on to it, in b0\.4 of gone\.run_on' \
+    'an indirect call enters a function whose address the text never takes: closed\.forged, in b0\.8 of gone\.aimed' \
+    'the word of the call-site store is not where the store puts it: in b0\.0 of gone\.lost' 'the word of the call-site store is not where the store puts it: in b0\.1 of gone\.lost' \
+    'worded: .* 12 found$'; do
+    grep -q "^irrun: $said" "$OUT/worded.txt" || {
+      cat "$OUT/worded.txt"
+      wrong "the watch of the word of the call-site store does not say: $said"
+    }
+  done
   for case in whole parts; do
     got=0
     "$BIN/irproof" apart --name "$case" "$GATE/planted-runs/apart/in.ir" "$GATE/planted-runs/apart/$case.ir" > "$OUT/apart.$case.txt" 2>&1 || got=$?
@@ -591,13 +605,16 @@ compared() {
   _runs=$2
   shift 2
   _got=0
-  python3 "$ROOT/formal/scripts/irrun/compare.py" --compiler "$STAVE_STAGE1_BIN" --irrun "$BIN/irrun" --option=--held --option=--aimed --option=--housed \
+  python3 "$ROOT/formal/scripts/irrun/compare.py" --compiler "$STAVE_STAGE1_BIN" --irrun "$BIN/irrun" --option=--held --option=--aimed --option=--housed --at=scalar2=--worded \
     --least $((_runs * 9 / 10)) --jobs "$JOBS" "$@" > "$OUT/irrun.txt" 2>&1 || _got=$?
   case $_got in
     0 | 1)
       say "irrun: $(tail -1 "$OUT/irrun.txt") of $_runs runs of $_what and of the built program"
-      grep '^held: \|^aimed: \|^housed: ' "$OUT/irrun.txt" > "$OUT/irrun.watched" || true
+      grep '^held: \|^aimed: \|^housed: \|^worded: ' "$OUT/irrun.txt" > "$OUT/irrun.watched" || true
       while IFS= read -r line; do say "$line"; done < "$OUT/irrun.watched"
+      awk -F '\t' -v root="$ROOT/" '$1 == "idle" { sub(root, "", $3); print "worded: not watched: " $3 " " $2 ": " $4 }' "$OUT/irrun.txt" > "$OUT/irrun.idle"
+      while IFS= read -r line; do say "$line"; done < "$OUT/irrun.idle"
+      ! grep -q '^worded: .*[^0-9]0*[1-9][0-9]* of them for want of a plan$' "$OUT/irrun.watched" || wrong "a run of $_what has a call-site store and no plan to watch its word"
       awk -F '\t' -v OFS='\t' -v root="$ROOT/" -v what="$_what" '$1 == "bad" { sub(root, "", $4); print "found", "run", $4 " " $3 ", " what, $2 ": " $5 }' "$OUT/irrun.txt" |
         tee -a "$OUT/found.txt"
       ;;
@@ -608,7 +625,7 @@ compared() {
   esac
 }
 
-ASSUMED=ir,tidy,load,loops,load2,opt
+ASSUMED=ir,tidy,load,loops,load2,scalar2,opt
 
 may_run() {
   if command -v "$1" > /dev/null 2>&1; then return 0; fi
@@ -638,7 +655,8 @@ runs() {
   printf '%s\n' "$OUT"/shared/*.stv >> "$OUT/runs.txt"
   [ "$K" -ne 1 ] || python3 "$random/floats.py" --n 300 --out "$OUT/shared/floats.stv" || wrong "no program of float operations"
   # shellcheck disable=SC2046
-  compared "a lowered or optimized text" $(($(lines_of "$OUT/runs.txt") * 6)) --levels "$ASSUMED" --release $(cat "$OUT/runs.txt")
+  compared "a lowered or optimized text" $(($(lines_of "$OUT/runs.txt") * 7)) --levels "$ASSUMED" --release $(cat "$OUT/runs.txt")
+  grep -q '^worded: [1-9]' "$OUT/irrun.watched" || wrong "the word of the call-site store was watched in no run"
   if [ "$K" -eq 1 ]; then
     compared "the text of all float operations" 2 --levels ir,opt --release --limit 300 "$OUT/shared/floats.stv"
     behind x86_64-linux
@@ -646,12 +664,12 @@ runs() {
   if may_run qemu-aarch64 aarch64-linux; then
     set -- "$OUT"/shared/s*0000[0-3].stv
     [ "$K" -ne 1 ] || set -- "$@" "$OUT/shared/floats.stv"
-    compared "an aarch64-linux text" $(($# * 6)) --target aarch64-linux --levels "$ASSUMED" --release --limit 300 "$@"
+    compared "an aarch64-linux text" $(($# * 7)) --target aarch64-linux --levels "$ASSUMED" --release --limit 300 "$@"
     [ "$K" -ne 1 ] || behind aarch64-linux
   fi
   if may_run node wasm32; then
     for t in wasm32 wasm32+simd128; do
-      compared "a $t text" 24 --target "$t" --levels "$ASSUMED" --release "$OUT"/shared/wasm/*.stv
+      compared "a $t text" 28 --target "$t" --levels "$ASSUMED" --release "$OUT"/shared/wasm/*.stv
       compared "a $t text of a debug build" 8 --target "$t" --levels lir,ir "$OUT"/shared/wasm/*.stv
       [ "$K" -ne 1 ] || behind "$t"
     done

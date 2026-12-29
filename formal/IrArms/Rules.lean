@@ -902,10 +902,10 @@ theorem ok_variant {T : Types} {t : Ty} {v : Val} {k n : Nat} (h : T.ok t v) (hk
   · cases hk
 
 def sureField : Sure where
-  run T _ op _ tys as := match op, tys, as with
+  run T _ _ op _ tys as := match op, tys, as with
     | .enumGet v f, some t :: _, [_] => match variant T.types t v with | some n => decide (f < n) | none => false
     | _, _, _ => false
-  sound {F T _ φ op ty tys as} _ _ ht h := by
+  sound {F T _ φ _ op ty tys as} _ _ _ ht h := by
     split at h
     · rename_i v f t tl a _
       split at h
@@ -942,16 +942,16 @@ theorem got_param {op : Op} {ty : Option Ty} {tys : List (Option Ty)} {vs : List
   exact ⟨_, by unfold got; rw [e]⟩
 
 def sureParam : Sure where
-  run T _ op ty tys _ := !op.mayTrap && T.types.param op (ty.getD 0) (tys.map fun u => match u with | some u => T.types.key u | none => .int true .w64)
-  sound _ _ _ h := by
+  run T _ _ op ty tys _ := !op.mayTrap && T.types.param op (ty.getD 0) (tys.map fun u => match u with | some u => T.types.key u | none => .int true .w64)
+  sound _ _ _ _ h := by
     simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
     exact got_param h.2 h.1
 
 def sureSet : Sure where
-  run T _ op _ tys as := match op, tys, as with
+  run T _ _ op _ tys as := match op, tys, as with
     | .set, some t :: _, [_, .int z, _] => match T.types.fields t with | some n => decide (z.toNat < n) | none => false
     | _, _, _ => false
-  sound {F T _ φ op ty tys as} _ _ ht h := by
+  sound {F T _ φ _ op ty tys as} _ _ _ ht h := by
     split at h
     · rename_i t tl a z b _
       split at h

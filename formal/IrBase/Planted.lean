@@ -76,6 +76,16 @@ def twoOut : List String :=
 #guard refused two (swap "  check.bounds () %2 %7 !1" "  check.bounds () %2 %7 !0" twoOut)
 #guard refused two (gone "  check.bounds () 3 %4 !0" twoOut)
 
+def joinedLen (last : List String) : List String :=
+  ["fn @0 app.f(t10, t1, t2, t1) -> t0 {", "b0(%0: t10, %1: t1, %2: t2, %3: t1):", "  %4 = slice.make t4 %0 %1", "  cbr %2 b1() b2()", "b1():", "  br b3()", "b2():", "  br b3()",
+   "b3():"] ++ last ++ ["}"]
+def joinedIn : List String := joinedLen ["  %5 = slice.len t1 %4", "  check.bounds () %3 %5 !0", "  %6 = addr.elem t3 %4 %3", "  %7 = load t0 %6", "  ret %7"]
+def joinedOut (len base : String) : List String := joinedLen [s!"  check.bounds () %3 {len} !0", s!"  %5 = addr.elem t3 {base} %3", "  %6 = load t0 %5", "  ret %6"]
+
+#guard judge joinedIn (joinedOut "%1" "%0") == "yes"
+#guard refused joinedIn (joinedOut "7" "%0")
+#guard refused joinedIn (joinedOut "%3" "%0")
+
 def lanes (base : List String) (op at_ : String) : List String :=
   ["fn @0 app.f(t4, t1) -> t12 {", "b0(%0: t4, %1: t1):"] ++ base ++ [s!"  %{base.length + 2} = mask.first_n t13 %1",
     s!"  %{base.length + 3} = {op} t12 {at_} %{base.length + 2} !0", s!"  ret %{base.length + 3}", "}"]

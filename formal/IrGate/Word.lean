@@ -48,7 +48,7 @@ theorem told_worded_roomed (hq : ∀ x ∈ qs, x.Right) (h : Told (ss.map (·.ru
     obtain ⟨x, h1, h2, h3'⟩ := hA
     exact ⟨x, H.head f ▸ h1, h2, H.tab ▸ h3'⟩
   obtain ⟨c1, t1, h5, h6⟩ := K.run f as m c t z hB hm ht
-  obtain ⟨u, h7, h8⟩ := word_sound H (fun c s hs => (apart c s hs).good (told_fine h n _ (List.getLast_mem _) W) hA hm hs) h5
+  obtain ⟨u, h7, h8⟩ := word_sound H (fun c s hs => (apart c s hs).good H (told_fine h n _ (List.getLast_mem _) W) hA hm hs) h5
   obtain ⟨c', s, h9, h10⟩ := h3.run f as m c1 u As y ha hm rooms h7
   exact ⟨c', s, c1, u, h9, h7, h10, h8.after h6⟩
 

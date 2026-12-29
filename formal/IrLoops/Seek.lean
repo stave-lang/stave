@@ -116,7 +116,49 @@ def truths (S U : Tab) (m : Seek.Mix) : Seek.Mix :=
       | _, _ => m
     | _ => m
 
-def merge (w : Sides) (depth : Nat) (shA shB : Std.TreeMap Nat Seek.Shape) (d : Place) (x : Cfg) : Place :=
+def bring (w : Sides) : Nat → Load → Tm → Option (Load × Tm × Tm)
+  | 0, c, t => carry w 0 c t
+  | n + 1, c, t => match t with
+    | .name j => match c.whole[j]?, w.T.nodes[j]? with
+      | some p, _ => some (c, p)
+      | none, some u =>
+        let put := fun (r : Load) (a b : Tm) => (w.S.look a).map fun i =>
+          let q := hold r.mix b
+          ((⟨q.1, r.whole.insert j (.name i, .name q.2)⟩ : Load), Tm.name i, Tm.name q.2)
+        match u with
+        | .app op ty tys us => (carries (bring w n) c us).bind fun r => put r.1 (.app op ty tys r.2.1) (.app op ty tys r.2.2)
+        | .off b k => (bring w n c b).bind fun r => put r.1 (.off r.2.1 k) (.off r.2.2 k)
+        | _ => none
+      | _, _ => none
+    | t => if t.atom then some (c, t, t) else none
+
+def alikes (m : Seek.Mix) (t : Tm) : List (Tm × Tm) := match t with
+  | .int _ => m.seen.foldl (fun l _ q => q.foldl (fun l p => if p.2.1 == t && p.1 != t then (p.1, p.2.2) :: l else l) l) []
+  | _ => []
+
+def choices : List (List (Tm × Tm)) → List (List Tm × List Tm)
+  | [] => [([], [])]
+  | l :: ls => (choices ls).flatMap fun r => l.map fun p => (p.1 :: r.1, p.2 :: r.2)
+
+def upheld (w : Sides) (m : Seek.Mix) : Seek.Mix :=
+  let r := w.T.truth.foldl (init := (⟨m, (endsOf m).whole⟩ : Load)) fun c j b => match w.T.nodes[j]? with
+    | some (.app (.total o) ty tys us) =>
+      if o == .lt || o == .le || o == .ge then match carries (bring w 6) c us with
+        | some r =>
+          let l := choices ((us.zip (r.2.1.zip r.2.2)).map fun p => p.2 :: alikes m p.1)
+          l.foldl (init := c) fun c p => match w.S.look (.app (.total o) ty tys p.1) with
+            | some i => if w.S.truth[i]? == some b then
+                let q := hold (if c.mix.nodes.size < r.1.mix.nodes.size then r.1 else c).mix (.app (.total o) ty tys p.2)
+                { (if c.mix.nodes.size < r.1.mix.nodes.size then r.1 else c) with
+                  mix := { q.1 with truth := if q.1.truth.contains (q.2, b) then q.1.truth else (q.2, b) :: q.1.truth } }
+              else c
+            | none => c
+        | none => c
+      else c
+    | _ => c
+  r.mix
+
+def merge (w : Sides) (facts : Bool) (depth : Nat) (shA shB : Std.TreeMap Nat Seek.Shape) (d : Place) (x : Cfg) : Place :=
   let lives := fun (sh : Std.TreeMap Nat Seek.Shape) (h : Half) => let l := Seek.liveAt sh h; fun v => l.elim true (·.contains v)
   let all := paired (lives shB x.out) d.out.env x.out.env ++ paired (lives shA x.top) d.top.env x.top.env ++
     ((d.low.zip x.low).flatMap fun p => paired (lives shA p.2) p.1.env p.2.env) ++ paired (fun _ => true) d.slots x.slots
@@ -130,6 +172,7 @@ def merge (w : Sides) (depth : Nat) (shA shB : Std.TreeMap Nat Seek.Shape) (d : 
   let low := (d.low.zip x.low).map fun p => spot shA p.1 p.2
   let slots := env (fun _ => true) d.slots x.slots
   let m := truths w.S w.T (proven w m)
+  let m := if facts then upheld w m else m
   { nodes := m.nodes, passed := m.passed, truth := m.truth, top := top, low := low, out := out, slots := slots, lays := d.lays }
 
 structure Memo where
@@ -140,7 +183,7 @@ structure Memo where
 
 def Memo.find (m : Memo) (k : List Nat) : Option Nat := ((m.index.getD (Seek.listKey k) []).find? (·.1 == k)).map (·.2)
 
-def arrive (s : Arms.Plan) (m : Memo) (x : Cfg) : Memo × Nat :=
+def arrive (s : Arms.Plan) (facts : Bool) (m : Memo) (x : Cfg) : Memo × Nat :=
   let key := Seek.keyOf x
   let rs : Aid := s.court.aid
   let T := s.J.A.tab
@@ -149,12 +192,12 @@ def arrive (s : Arms.Plan) (m : Memo) (x : Cfg) : Memo × Nat :=
   | some k => match m.places[k]? with
     | some (d, _) =>
       if fits rs T d x then (m, k) else
-        ({ m with places := m.places.setIfInBounds k (merge ⟨d.tab, x.tab, rs, T, guess rs T d x, no, ∅⟩ s.opts.keep s.shA s.shB d x, none), todo := k :: m.todo }, k)
+        ({ m with places := m.places.setIfInBounds k (merge ⟨d.tab, x.tab, rs, T, guess rs T d x, no, ∅⟩ facts s.opts.keep s.shA s.shB d x, none), todo := k :: m.todo }, k)
     | none => (m, k)
   | none =>
     let k := m.places.size
     let r := Seek.raw x
-    let d := merge ⟨x.tab, x.tab, rs, T, #[], no, ∅⟩ s.opts.keep s.shA s.shB r x
+    let d := merge ⟨x.tab, x.tab, rs, T, #[], no, ∅⟩ facts s.opts.keep s.shA s.shB r x
     ({ m with
         places := m.places.push (d, none)
         index := m.index.insert (Seek.listKey key) ((key, k) :: m.index.getD (Seek.listKey key) [])
@@ -172,10 +215,12 @@ structure Way extends Arms.Plan where
   first : Nat
   clones : Bool
   twin : Option (Std.TreeMap Nat Nat) := none
+  fresh : Std.TreeMap Nat Unit := ∅
+  bars : Std.TreeMap Nat Unit := ∅
 
 def joins (sh : Std.TreeMap Nat Seek.Shape) (f : FnId) (b : Nat) : Bool := match sh[f]? with | some s => s.joins.contains b | none => false
 
-def Way.common (s : Way) (h : Half) : Bool := h.pos == 0 && joins s.shA s.fn h.blk && joins s.shB s.fn h.blk
+def Way.common (s : Way) (h : Half) : Bool := h.pos == 0 && !s.fresh.contains h.blk && joins s.shA s.fn h.blk && joins s.shB s.fn h.blk
 
 def Way.clone (s : Way) (h : Half) : Bool := match s.twin with
   | some m => h.pos == 0 && m.contains h.blk
@@ -183,11 +228,15 @@ def Way.clone (s : Way) (h : Half) : Bool := match s.twin with
 
 def Way.stopIn (s : Way) (h : Half) : Bool := if s.clones then h.pos == 0 && joins s.shA s.fn h.blk else s.common h
 
-def Way.stopOut (s : Way) (h : Half) : Bool := s.common h || s.clone h
+def Way.bar (s : Way) (h : Half) : Bool := h.pos == 0 && s.bars.contains h.blk
+
+def Way.stopOut (s : Way) (h : Half) : Bool := s.common h || s.clone h || s.bar h
 
 def Way.pairs (s : Way) (x : Cfg) : Bool := s.stopIn x.top && s.stopOut x.out && match s.twin.bind (·[x.out.blk]?) with
   | some b => x.top.blk == b
-  | none => x.top.blk == x.out.blk || s.clone x.out
+  | none => x.top.blk == x.out.blk || s.clone x.out || s.bar x.out
+
+def Way.holds (s : Way) (x : Cfg) : Bool := s.fresh.contains x.out.blk && x.top.pos == 0 && joins s.shA s.fn x.top.blk
 
 def tests (s : Way) (x : Cfg) (h : Half) : Option Next :=
   match Seek.caseIn h s.J.A.tab x.tab with
@@ -212,6 +261,20 @@ def hoisted (s : Way) (x : Cfg) : Option Next :=
     ((leadTo s.court b 96 0 x).bind fun c => (early s.court x c).map fun y => .one (.early c) y false true)
   | _ => none
 
+def laps (J : Court) (q : Job) : Nat → Nat → Lap → Option Nat
+  | 0, _, _ => none
+  | n + 1, c, s =>
+    if s.at_ = q.lanes then match s.x.top.code, lapTop J q s with
+      | some (.inl _), some t => laps J q n (c + 1) t
+      | _, _ => some c
+    else (lapTop J q s).bind (laps J q n (c + 1))
+
+def widened (s : Way) (x : Cfg) (i : Bool) : Option Next :=
+  match x.out.code with
+  | some (.inl b) => (blockOut s.J.A.tab x b 4000).bind fun r => (laps s.court r.1 4000 0 r.2).bind fun c =>
+      (early s.court x (c - 1)).map fun y => .one (.early (c - 1)) y i true
+  | _ => none
+
 def meet (s : Way) (x : Cfg) : Option Next :=
   match twoBoth s.J x with
   | some y => some (.one .both y true true)
@@ -221,9 +284,16 @@ def next (s : Way) (x : Cfg) (i o : Bool) : Next :=
   if isDead x then .done .dead else
   if ends s.J x then .done .ret else
   let ts := i && s.stopIn x.top
-  let os := o && s.stopOut x.out
+  let os := o && s.stopOut x.out && (i || !s.bar x.out)
   if ts && os && s.pairs x then .land .cut x else
-  match if ts then none else Arms.oneTop s.court x with
+  let held := s.holds x
+  match if !held || os then none else (Arms.oneOut s.court x).map fun y => Next.one .out y i true with
+  | some n => n
+  | none => match if s.fresh.isEmpty then none else widened s x i with
+  | some n => n
+  | none => match if !held || os then none else forkAt s x with
+  | some n => n
+  | none => match if ts then none else Arms.oneTop s.court x with
   | some y => .one .top y true o
   | none => match if os then none else Arms.oneOut s.court x with
   | some y => .one .out y i true
@@ -272,7 +342,7 @@ def trail (s : Way) : Nat → Memo → Seek.Alone → Cfg → Bool → Bool → 
         | .error e => .error e
       | .error e => .error e
     | .done t => .ok (m, t)
-    | .land wrap y => let r := arrive s.toPlan m y; .ok (r.1, wrap r.2)
+    | .land wrap y => let r := arrive s.toPlan (!s.fresh.isEmpty) m y; .ok (r.1, wrap r.2)
     | .stuck => .error (Seek.apart x "no step fits")
 
 def finish (s : Way) : Nat → Memo → Except Why Memo
@@ -305,9 +375,49 @@ def twinned (A B : Module) (f : FnId) : Option (Std.TreeMap Nat Nat) :=
   | some a, some b => let m := twins a b (Seek.shape a).joins (Seek.shape b).joins; if m.isEmpty then none else some m
   | _, _ => none
 
+def renamed (A B : Module) (f : FnId) : Std.TreeMap Nat Nat :=
+  match A.body? f, B.body? f with
+  | some a, some b => twins a b (Seek.shape a).joins (Seek.shape b).joins 0
+  | _, _ => ∅
+
+def rows (bs : Array Block) : Nat :=
+  bs.foldl (fun n b => b.insts.foldl (fun n i => if i.op = .vecMem .store then n + 1 else n) n) 0
+
+def wider (A B : Module) (f : FnId) : Bool :=
+  match A.body? f, B.body? f with
+  | some a, some b => rows a < rows b
+  | _, _ => false
+
+def consts (b : Block) : List Int :=
+  b.insts.toList.flatMap fun i => i.args.filterMap fun o => match o with | .int z _ => some z | _ => none
+
+def newOnes (A B : Module) (f : FnId) : Std.TreeMap Nat Unit :=
+  match A.body? f, B.body? f with
+  | some as, some bs => (List.range bs.size).foldl (init := ∅) fun m k => match as[k]?, bs[k]? with
+    | some a, some b => if alike a b && consts a == consts b then m else m.insert k ()
+    | _, _ => m.insert k ()
+  | _, _ => ∅
+
+def barsOf (B : Module) (f : FnId) (fresh : Std.TreeMap Nat Unit) : Std.TreeMap Nat Unit :=
+  match B.body? f with
+  | some bs => fresh.foldl (init := ∅) fun m k _ => match bs[k]? with
+    | some b => match b.term with
+      | .cbr _ y _ => match bs[y.blk]? with
+        | some d =>
+          let back := match d.term with | .br t => t.blk == k | _ => false
+          let wide := d.insts.any fun i => decide (i.op = .vecMem .store)
+          let near := b.insts.any fun i => match i.args with | [_, .int z _] => decide (z ≤ 16384) | _ => false
+          if back && wide && !near then m.insert k () else m
+        | none => m
+      | _ => m
+    | none => m
+  | none => ∅
+
 def walk (kit : Kit) (opts : Seek.Options) (soft : Bool) (A B : Module) (f : FnId) (twin : Option (Std.TreeMap Nat Nat) := none) : Except Why Cert :=
   match ready kit opts {} soft A B f with
-  | .ok (s, x) => match finish { toPlan := s, first := blocks A f, clones := heads A f != heads B f, twin } opts.rounds (arrive s {} x).1 with
+  | .ok (s, x) =>
+    let fresh := if wider A B f then newOnes A B f else ∅
+    match finish { toPlan := s, first := blocks A f, clones := heads A f != heads B f, twin, fresh, bars := barsOf B f fresh } opts.rounds (arrive s (!fresh.isEmpty) {} x).1 with
     | .ok m => match scripts m.places.toList with
       | some l => .ok ⟨[], x.top.pick, l.toArray⟩
       | none => .error (.search 0 "a place has no script")
@@ -323,6 +433,16 @@ def seekWith (soft : Bool) (A B : Module) (f : FnId) : Except Why Cert :=
   let near := alike && n ≤ m && m ≤ n + 4
   let old := fun (_ : Unit) => (Arms.seek Arms.kit Arms.opts soft A B f).map Cert.of
   let own := fun (_ : Unit) => walk Arms.kit (opts n) soft A B f
+  if wider A B f then
+    let plain := fun (_ : Unit) => walk Arms.kit { opts n with steps := 20000 } soft A B f
+    let moved := fun (_ : Unit) => walk Arms.kit { opts n with steps := 20000 } soft A B f (some (renamed A B f))
+    if heads B f < heads A f then match moved () with
+      | .ok c => .ok c
+      | .error w => match plain () with | .ok c => .ok c | .error _ => .error w
+    else match plain () with
+      | .ok c => .ok c
+      | .error w => match moved () with | .ok c => .ok c | .error _ => .error w
+  else
   if near then own () else if 2500 < n then old () else
   if alike then match own () with
     | .ok c => .ok c

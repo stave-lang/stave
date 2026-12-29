@@ -26,7 +26,7 @@ deriving Repr
 def Script.cost : Script → Nat
   | .top s | .out s | .drop s | .enter _ s | .leave s => s.cost + 1
   | .both s => s.cost + 2
-  | .early c s => max (s.cost + 1) (c + 2)
+  | .early c s => s.cost + c + 4
   | .forkTop s t | .forkOut s t | .split _ s t | .case _ _ s t => max s.cost t.cost
   | .call _ | .ret => 2
   | .dead => 1

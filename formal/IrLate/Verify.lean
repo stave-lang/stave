@@ -1,5 +1,6 @@
 import IrLate.Firm
 import IrLate.Bind
+import IrLate.Caught
 set_option autoImplicit false
 
 namespace Ir.Late
@@ -20,6 +21,7 @@ structure Eases extends Sight where
   flows : Flows := ∅
   binds : Binds := ∅
   mind : Mind := {}
+  webs : List Web := []
 
 def Eases.bare (c : Eases) : Bool := c.places.isEmpty && c.oaths.all fun o => o.sight.places.isEmpty
 
@@ -43,10 +45,10 @@ def parted (S : Ir.Opnd → Option Box) (ts : List Tie) (i : Ir.Inst) : Bool :=
   | [a, n] => apart S ts false a false n 1
   | _ => false
 
-def trial (T : Elide.Tab) (R : List SumRow) (cx : Cx) (K : Kinds) (ρ : Past) (es : List Ease) (b k : Nat) (c : View) (i : Ir.Inst) : Bool :=
+def trial (T : Elide.Tab) (R : List SumRow) (cx : Cx) (K : Kinds) (ρ : Past) (es : List Ease) (serve : Nat → Ir.Inst → Bool) (b k : Nat) (c : View) (i : Ir.Inst) : Bool :=
   (match i.res with
-    | some r => (ρ.old[r]?).isNone || es.any fun e => e.blk == b && e.pos == k && eased T (side T.B.types c.1.now K) R cx i e
-    | none => true) && (!ρ.held i || safe (side T.B.types c.1.now K) i || parted (side T.B.types c.1.now K) c.2.ties i)
+    | some r => (ρ.old[r]?).isNone || (es.any fun e => e.blk == b && e.pos == k && eased T (side T.B.types c.1.now K) R cx i e) || serve k i
+    | none => true) && (!ρ.held i || safe (side T.B.types c.1.now K) i || parted (side T.B.types c.1.now K) c.2.ties i || serve k i)
 
 def walk {α : Type} (next : α → Ir.Inst → α) (test : Nat → α → Ir.Inst → Bool) : Nat → α → List Ir.Inst → Bool
   | _, _, [] => true
@@ -58,8 +60,8 @@ def easily (A : Ir.Module) (R : List SumRow) (f : FnId) (ρ : Past) (c : Eases) 
     | some cx =>
       let K := kinds x
       let T := tabOf A c.toSight
-      c.hulls.stand T x && flowing T c.hulls K c.flows x && binding T c.hulls K c.mind c.flows c.binds x && c.oaths.all (sworn A c.oaths) && (List.range x.size).all fun b => match x[b]? with
-        | some p => walk (both T c.hulls K c.mind) (trial T R cx K ρ c.list b) 0 (opening c.hulls (c.flows.getD b []), { ties := c.binds.getD b [] }) p.insts.toList
+      c.hulls.stand T x && flowing T c.hulls K c.flows x && binding T c.hulls K c.mind c.flows c.binds x && c.webs.all (Web.holds T c.hulls K c.flows x) && c.oaths.all (sworn A c.oaths) && (List.range x.size).all fun b => match x[b]? with
+        | some p => walk (both T c.hulls K c.mind) (trial T R cx K ρ c.list (fun k i => c.webs.any fun w => w.serves T c.hulls K c.flows x b k i) b) 0 (opening c.hulls (c.flows.getD b []), { ties := c.binds.getD b [] }) p.insts.toList
         | none => true
     | none => false
   | none => false
@@ -162,7 +164,7 @@ theorem easily_ok {R : List SumRow} {f : FnId} {ρ : Past} {c : Eases} (h : easi
     · rename_i cy hcy
       obtain ⟨bs, V, O⟩ := ready_ok hx hcy
       simp only [Bool.and_eq_true] at h
-      obtain ⟨⟨⟨⟨h1, h2⟩, hG⟩, h3⟩, h4⟩ := h
+      obtain ⟨⟨⟨⟨⟨h1, h2⟩, hG⟩, hw⟩, h3⟩, h4⟩ := h
       have small : Clear Z W A c.toSight ∧ ∀ o ∈ c.oaths, Clear Z W A o.sight := by
         rcases hc with hc | hc
         · simp only [Eases.bare, Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true] at hc
@@ -196,9 +198,21 @@ theorem easily_ok {R : List SumRow} {f : FnId} {ρ : Past} {c : Eases} (h : easi
       simp only [trial, view_scene, Bool.and_eq_true] at k3
       have sides := fun (o : Ir.Opnd) (ho : o ∈ a.args) (b : Box) hb => side_ok (F := W.toFixed) (o := o) (b := b) fine hx seen.1.2.now (bound o ho) hb
       have loose_ := fun (o : Ir.Opnd) (ho : o ∈ a.args) (b : Box) hb => soft_ok (F := W.toFixed) (o := o) (b := b) fine hx seen.1.2.now (.inl (bound o ho)) hb
+      have served : (c.webs.any fun w => w.serves (tabOf A c.toSight) c.hulls (kinds x) c.flows x fr.blk (0 + fr.pos) a) = true →
+          (a.op = .checkBounds → ∀ (m : Mem) (fill : Raw), act W.toFixed A.tab m fill a.op a.ty a.tys (a.args.map (opnd W.toFixed A.tab fr.env)) = .val none m) ∧
+          (∀ (o : Arith) (t : Total), a.op = .arith o → loosen o = some t → ∀ (m : Mem) (fill : Raw),
+            act W.toFixed A.tab m fill a.op a.ty a.tys (a.args.map (opnd W.toFixed A.tab fr.env)) =
+                act W.toFixed A.tab m fill (.total t) a.ty a.tys (a.args.map (opnd W.toFixed A.tab fr.env)) ∧
+              ∃ v, act W.toFixed A.tab m fill a.op a.ty a.tys (a.args.map (opnd W.toFixed A.tab fr.env)) = .val v m) := fun k => by
+        obtain ⟨w, m, k⟩ := List.any_eq_true.mp k
+        rw [Nat.zero_add] at k
+        exact serves_ok hx h1 h2 (List.all_eq_true.mp hw w m) hA from_ top rfl fine bound k
       refine ⟨fun r p t hr hs ho lo m fill => ?_, fun ho hd m fill => ?_⟩
       · have k3 := k3.1
-        simp only [hr, hs, Option.isNone_some, Bool.false_or, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at k3
+        simp only [hr, hs, Option.isNone_some, Bool.false_or] at k3
+        rcases Bool.or_eq_true _ _ ▸ k3 with k3 | k3
+        case inr => exact (served k3).2 p.1 t ho lo m fill
+        simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at k3
         obtain ⟨e, _, ⟨e1, e2⟩, k4⟩ := k3
         have e2 : e.pos = fr.pos := e2.trans (Nat.zero_add _)
         refine eased_ok (F := W.toFixed) (T := tabOf A c.toSight) (bs := bs) k4 t3 (Checked.inv_reach V.model.wf t1 t2).typed bound sides (fun j => ?_) ho lo m fill
@@ -207,8 +221,10 @@ theorem easily_ok {R : List SumRow} {f : FnId} {ρ : Past} {c : Eases} (h : easi
       · have k3 := k3.2
         rw [hd, Bool.not_true, Bool.false_or, Bool.or_eq_true] at k3
         rcases k3 with k3 | k3
-        · exact safe_ok k3 sides ho m fill
-        · exact parted_ok k3 seen.2.ties loose_ ho m fill
+        · rcases Bool.or_eq_true _ _ ▸ k3 with k3 | k3
+          · exact safe_ok k3 sides ho m fill
+          · exact parted_ok k3 seen.2.ties loose_ ho m fill
+        · exact (served k3).1 ho m fill
     · cases h
   · cases h
 

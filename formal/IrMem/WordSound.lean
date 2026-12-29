@@ -22,8 +22,15 @@ structure Watched (W : World) (A : Module) (P : Plan) (w : Word) (s : State) : P
   stands : ∀ f fs, s.frames = f :: fs → sited P A f.fn = true → Stands W.toFixed A.tab P.shape w s.mem ∧
     ∀ g gt, P.get = some (g, gt) → Shows W.toFixed A.tab gt w s.mem
 
+def Spotted (P : Plan) (T : Types) (w : Word) (f : Frame) : Prop :=
+  ∀ v a x o, P.shape.off T = some o → P.spot f.fn v = some a → f.env[v]? = some x → x.word + o = w + a
+
+def Echoed (P : Plan) (f : Frame) : Prop := ∀ p ∈ P.near f.fn f.blk, ∀ r, P.echo f.fn p = some r → ∀ x, f.env[p]? = some x → f.env[r]? = some x
+
 structure Kept (W : World) (A : Module) (P : Plan) (w : Word) (s : State) : Prop extends Watched W A P w s where
   bound : ∀ f fs a v, s.frames = f :: fs → A.block? f.fn f.blk = some a → v ∈ a.usesAt f.pos → (f.env[v]?).isSome = true
+  spotted : ∀ f fs, s.frames = f :: fs → Spotted P A.tab.types w f
+  echoed : ∀ f fs, s.frames = f :: fs → Echoed P f
 
 def Good (W : World) (A : Module) (P : Plan) (w : Word) (s : State) : Prop := ∀ tr s', Runs W A s tr s' → Kept W A P w s'
 
@@ -173,6 +180,116 @@ theorem uses_term {f : Frame} {fs : List Frame} {n : Mem} (kept : Kept W A P w �
   · cases h2
   · rename_i e; cases h2; rw [e]; exact hv
 
+theorem echo_some {q : FnId} {v r : Vid} (h : P.echo q v = some r) : ∃ s, P.echoes.getD q none = some s := by
+  unfold Plan.echo at h
+  cases k : P.echoes.getD q none with
+  | none => rw [k] at h; cases h
+  | some s => exact ⟨s, rfl⟩
+
+theorem echoesOk_spec {q : FnId} (h : P.echoesOk A q = true) {v r : Vid} (k : P.echo q v = some r) : P.near q 0 = [] ∧ ∀ (b : Bid) (a : Block), A.block? q b = some a → P.echoBlock A q b a = true := by
+  obtain ⟨s, hs⟩ := echo_some k
+  unfold Plan.echoesOk at h
+  rw [hs] at h
+  simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range, List.isEmpty_iff] at h
+  refine ⟨h.1, fun b a ha => ?_⟩
+  have := h.2 b (by
+    unfold Module.block? at ha
+    obtain ⟨x, h1, h2⟩ := Option.bind_eq_some_iff.mp ha
+    rw [h1]; exact (Array.getElem?_eq_some_iff.mp h2).1)
+  rw [ha] at this; exact this
+
+theorem heard_near {q : FnId} {k : Bid} {v r : Vid} (h : P.heardIn q k v = true) (e : P.echo q v = some r) : v ∈ P.near q k := by
+  unfold Plan.heardIn at h
+  rw [e] at h
+  simpa using h
+
+theorem hears_of {f : Frame} {fs : List Frame} {n : Mem} (kept : Kept W A P w ⟨f :: fs, n⟩) {v : Vid} (some_ : (f.env[v]?).isSome = true)
+    (ok : ∀ r, P.echo f.fn v = some r → P.heardIn f.fn f.blk v = true) : Hears (P.hear f.fn) f.env v := by
+  unfold Hears Plan.hear
+  split
+  · exact ⟨v, rfl, rfl⟩
+  · cases he : P.echo f.fn v with
+    | none => exact ⟨v, rfl, rfl⟩
+    | some r =>
+      obtain ⟨x, hx⟩ := Option.isSome_iff_exists.mp some_
+      exact ⟨r, rfl, by rw [hx, kept.echoed f fs rfl v (heard_near (ok r he) he) r he x hx]⟩
+
+theorem hears_inst (H : P.Ok A B) {f : Frame} {fs : List Frame} {n : Mem} (kept : Kept W A P w ⟨f :: fs, n⟩) {i : Inst} (ca : A.code f = some (.inl i)) :
+    ∀ v, .val v ∈ i.args → Hears (P.hear f.fn) f.env v := by
+  intro v hv
+  refine hears_of kept (uses_inst kept ca v hv) fun r he => ?_
+  unfold Module.code at ca
+  obtain ⟨a, h1, h2⟩ := Option.map_eq_some_iff.mp ca
+  have ok := (echoesOk_spec (H.echoes f.fn) he).2 _ a h1
+  simp only [Plan.echoBlock, Bool.and_eq_true, Array.all_eq_true_iff_forall_mem, List.all_eq_true] at ok
+  split at h2
+  · rename_i e; cases h2
+    exact (ok.1.1 i (Array.mem_of_getElem? e)).2 _ hv
+  · cases h2
+
+theorem hears_term (H : P.Ok A B) {f : Frame} {fs : List Frame} {n : Mem} (kept : Kept W A P w ⟨f :: fs, n⟩) {x : Term} (ca : A.code f = some (.inr x)) :
+    ∀ v ∈ x.uses, Hears (P.hear f.fn) f.env v := by
+  intro v hv
+  refine hears_of kept (uses_term kept ca v hv) fun r he => ?_
+  unfold Module.code at ca
+  obtain ⟨a, h1, h2⟩ := Option.map_eq_some_iff.mp ca
+  have ok := (echoesOk_spec (H.echoes f.fn) he).2 _ a h1
+  simp only [Plan.echoBlock, Bool.and_eq_true, Array.all_eq_true_iff_forall_mem, List.all_eq_true] at ok
+  split at h2
+  · cases h2
+  · cases h2; exact ok.1.2 v hv
+
+theorem heard_uses {κ : Sub} {e : Env} {as : List Opnd} (h : ∀ v, .val v ∈ as → Hears κ e v) (k : ∀ v, .val v ∈ as → (e[v]?).isSome = true) :
+    ∀ u, .val u ∈ as.map (reOp κ) → (e[u]?).isSome = true := by
+  intro u hu
+  obtain ⟨a, ha, e1⟩ := List.mem_map.mp hu
+  cases a with
+  | val v =>
+    obtain ⟨z, h1, h2⟩ := h v ha
+    have : z = u := by have := h1.symm.trans e1; cases this; rfl
+    subst this
+    rw [h2]; exact k v ha
+  | _ => cases e1
+
+theorem opnd_uses {κ : Sub} {a : Opnd} {u : Vid} (h : u ∈ (reOp κ a).uses) (k : ∀ v ∈ a.uses, ∃ z, κ v = .val z) : ∃ v ∈ a.uses, κ v = .val u := by
+  cases a with
+  | val v =>
+    obtain ⟨z, hz⟩ := k v (by simp [Opnd.uses])
+    have h : u ∈ (κ v).uses := h
+    rw [hz] at h
+    simp only [Opnd.uses, List.mem_singleton] at h
+    subst h
+    exact ⟨v, by simp [Opnd.uses], hz⟩
+  | _ => simp [reOp, Opnd.uses] at h
+
+theorem target_uses {κ : Sub} {t : Target} {u : Vid} (h : u ∈ (reTarget κ t).uses) (k : ∀ v ∈ t.uses, ∃ z, κ v = .val z) : ∃ v ∈ t.uses, κ v = .val u := by
+  obtain ⟨b, hb, h1⟩ := List.mem_flatMap.mp h
+  obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hb
+  obtain ⟨v, h2, h3⟩ := opnd_uses h1 fun v hv => k v (List.mem_flatMap.mpr ⟨a, ha, hv⟩)
+  exact ⟨v, List.mem_flatMap.mpr ⟨a, ha, h2⟩, h3⟩
+
+theorem term_uses {κ : Sub} {x : Term} {u : Vid} (h : u ∈ (reTerm κ x).uses) (k : ∀ v ∈ x.uses, ∃ z, κ v = .val z) : ∃ v ∈ x.uses, κ v = .val u := by
+  cases x with
+  | br t => exact target_uses h k
+  | cbr c s t =>
+    simp only [reTerm, Term.uses, List.mem_append] at h k ⊢
+    rcases h with (h | h) | h
+    · obtain ⟨v, h1, h2⟩ := opnd_uses h fun v hv => k v (.inl (.inl hv)); exact ⟨v, .inl (.inl h1), h2⟩
+    · obtain ⟨v, h1, h2⟩ := target_uses h fun v hv => k v (.inl (.inr hv)); exact ⟨v, .inl (.inr h1), h2⟩
+    · obtain ⟨v, h1, h2⟩ := target_uses h fun v hv => k v (.inr hv); exact ⟨v, .inr h1, h2⟩
+  | switch c cs d =>
+    simp only [reTerm, Term.uses, List.mem_append, List.mem_flatMap] at h k ⊢
+    rcases h with (h | ⟨p, hp, h⟩) | h
+    · obtain ⟨v, h1, h2⟩ := opnd_uses h fun v hv => k v (.inl (.inl hv)); exact ⟨v, .inl (.inl h1), h2⟩
+    · obtain ⟨p0, hp0, rfl⟩ := List.mem_map.mp hp
+      obtain ⟨v, h1, h2⟩ := target_uses h fun v hv => k v (.inl (.inr ⟨p0, hp0, hv⟩)); exact ⟨v, .inl (.inr ⟨p0, hp0, h1⟩), h2⟩
+    · obtain ⟨v, h1, h2⟩ := target_uses h fun v hv => k v (.inr hv); exact ⟨v, .inr h1, h2⟩
+  | ret o =>
+    cases o with
+    | none => simp [reTerm, Term.uses] at h
+    | some a => exact opnd_uses h k
+  | unreachable => simp [reTerm, Term.uses] at h
+
 theorem load_step {F : Fixed} {M : Module} {c : Choice} {f : Frame} {fs X : List Frame} {n n1 : Mem} {i : Inst} (ca : M.code f = some (.inl i)) (hi : i.op = .load)
     (h : step F M c ⟨f :: fs, n⟩ = .next ⟨X, n1⟩) : n1 = n := by
   rw [step_inst ca] at h
@@ -194,18 +311,20 @@ theorem mate_load {F : Fixed} {σ : FnId → Sub} {n m : Mem} {a o : Out} {φ : 
   | bad => exact .bad
 
 theorem lift_inst (H : P.Ok A B) {f g : Frame} {fs gs : List Frame} {n m : Mem} {φ : Fact} {e : Env} (kept : Kept W A P w ⟨f :: fs, n⟩)
-    (holds : Holds P A hd w W.toFixed φ e n m) (same : Same W.toFixed A.tab (P.sub f.fn) f g) {i j : Inst} (re : ReInst (P.sub f.fn) i j) (pos : i.op = .slot → f.pos = g.pos)
+    (holds : Holds P A hd w W.toFixed φ e n m) (same : Same W.toFixed A.tab (P.sub f.fn) f g) {i j : Inst} (re : ReInst (P.sub f.fn) (heard (P.hear f.fn) i) j) (pos : i.op = .slot → f.pos = g.pos)
     (ca : A.code f = some (.inl i)) (cb : B.code g = some (.inl j)) (no : P.call? i = none) (hs : P.strong f.fn i = true → φ.e = true) {c : Choice} {o : Out}
     (hB : step W.toFixed B c ⟨g :: gs, m⟩ = o) (ho : o ≠ .noChoice) :
     ∃ c', Mate A B W.toFixed P.sub (After (P.keeps f.fn i) φ w n m) (EndOff w) i j f fs g gs (step W.toFixed A c' ⟨f :: fs, n⟩) o := by
   have hB' := hB
   rw [step_inst cb] at hB
-  have uses := uses_inst kept ca
+  have hears := hears_inst H kept ca
+  have uses := heard_uses hears (uses_inst kept ca)
   cases h : P.strong f.fn i with
   | true =>
     have hl := holds.less (hs h)
     obtain ⟨c', k⟩ := inst_mate (fs := fs) H.peers hl same re uses pos hB ho
-    rw [← step_inst ca] at k
+    rw [stepInst_heard hears, ← step_inst ca] at k
+    replace k := k.heard
     refine ⟨c', ?_⟩
     by_cases hi : i.op = .load
     · have : P.keeps f.fn i = true := by unfold Plan.keeps; simp [hi]
@@ -222,27 +341,43 @@ theorem lift_inst (H : P.Ok A B) {f g : Frame} {fs gs : List Frame} {n m : Mem} 
       exact (Bool.or_eq_false_iff.mp h).1
     have blind := kept.blind f fs rfl free fun j hj => by rw [ca] at hj; cases hj; exact ⟨h, no⟩
     obtain ⟨c', k⟩ := inst_mate (fs := fs) H.peers (like_less holds.off) same re uses pos hB ho
-    rw [← step_inst ca] at k
+    rw [stepInst_heard hears, ← step_inst ca] at k
+    replace k := k.heard
     exact ⟨c', mate_beside (blind (like w n m) like_aside c') k holds.less⟩
 
 theorem lift_term (H : P.Ok A B) {f g : Frame} {fs gs : List Frame} {n m : Mem} {φ : Fact} {e : Env} (kept : Kept W A P w ⟨f :: fs, n⟩)
-    (holds : Holds P A hd w W.toFixed φ e n m) (same : Same W.toFixed A.tab (P.sub f.fn) f g) (len : fs = [] ↔ gs = []) {x : Term} (ca : A.code f = some (.inr x))
-    (cb : B.code g = some (.inr (reTerm (P.sub f.fn) x))) (hs : P.isFree f.fn = true → φ.e = true) {c : Choice} {o : Out}
+    (holds : Holds P A hd w W.toFixed φ e n m) (same : Same W.toFixed A.tab (P.sub f.fn) f g) (len : fs = [] ↔ gs = []) {x u : Term} (ca : A.code f = some (.inr x))
+    (cb : B.code g = some (.inr u)) (near : reaches B f.fn (P.outs A f.fn x) u = true) (hs : P.isFree f.fn = true → φ.e = true) {c : Choice} {o : Out}
     (hB : step W.toFixed B c ⟨g :: gs, m⟩ = o) :
-    ∃ c', MateT A B W.toFixed P.sub (After (!P.isFree f.fn) φ w n m) (EndOff w) x f g fs gs (step W.toFixed A c' ⟨f :: fs, n⟩) o := by
+    ∃ c' o', Late W.toFixed B o' o ∧ MateT A B W.toFixed P.sub (After (!P.isFree f.fn) φ w n m) (EndOff w) (reTerm (P.hear f.fn) x) f g fs gs (step W.toFixed A c' ⟨f :: fs, n⟩) o' := by
   rw [step_term cb] at hB
   subst hB
-  have uses := uses_term kept ca
+  have hears := hears_term H kept ca
+  have uses : ∀ v ∈ (reTerm (P.hear f.fn) x).uses, (f.env[v]?).isSome = true ∧ lost (P.sub f.fn v) = false := fun u hu => by
+    refine ⟨?_, ?_⟩
+    · obtain ⟨v, hv, e⟩ := term_uses hu fun v hv => (hears v hv).imp fun _ h => h.1
+      obtain ⟨z, h1, h2⟩ := hears v hv
+      have : z = u := by have := h1.symm.trans e; cases this; rfl
+      subst this
+      rw [h2]; exact uses_term kept ca v hv
+    · have ca := ca
+      unfold Module.code at ca
+      obtain ⟨a, h1, h2⟩ := Option.map_eq_some_iff.mp ca
+      split at h2
+      · cases h2
+      · cases h2; exact H.told h1 u hu
+  have late : Late W.toFixed B (stepTerm W.toFixed B g gs m (P.outs A f.fn x)) (stepTerm W.toFixed B g gs m u) := term_late (by rw [← same.fn]; exact near)
   cases h : P.isFree f.fn with
   | true =>
     have hl := holds.less (hs h)
-    have k := term_mate (F := W.toFixed) H.peers hl same x uses len
-    exact ⟨c, by rw [step_term ca]; exact k.mono (fun x y l => ⟨.of_less l, fun _ => l, fun e => (by cases e), fun e => by cases e⟩) fun _ _ => EndOff.of_less⟩
+    have k := term_mate (F := W.toFixed) H.peers hl same _ uses len
+    rw [stepTerm_heard hears] at k
+    exact ⟨c, _, late, by rw [step_term ca]; exact k.mono (fun x y l => ⟨.of_less l, fun _ => l, fun e => (by cases e), fun e => by cases e⟩) fun _ _ => EndOff.of_less⟩
   | false =>
     have blind := kept.blind f fs rfl h fun j hj => by rw [ca] at hj; cases hj
-    have k := term_mate (F := W.toFixed) H.peers (like_less holds.off) same x uses len
-    rw [← step_term (c := c) ca] at k
-    exact ⟨c, mateT_beside (blind (like w n m) like_aside c) k holds.less⟩
+    have k := term_mate (F := W.toFixed) H.peers (like_less holds.off) same _ uses len
+    rw [stepTerm_heard hears, ← step_term (c := c) ca] at k
+    exact ⟨c, _, late, mateT_beside (blind (like w n m) like_aside c) k holds.less⟩
 
 theorem Lined.gave {F : Fixed} {c : Bool} {N : Nat} {f g : Frame} {φ : Fact} {la lb : List Inst} (h : Lined P A B F c N f g φ la lb) (inj : Inj (P.sub f.fn)) {d d' : Dest}
     (k : Dests (P.sub f.fn) d d') (v : Option Val) : Lined P A B F c N (f.gave d v) (g.gave d' v) φ la lb := ⟨h.loud, h.same.gave inj k v, h.lines⟩
@@ -268,6 +403,7 @@ def left (B : Module) (t : State) : Nat :=
 
 inductive Meets (W : World) (P : Plan) (A B : Module) (hd : Head) (w : Word) (n m : Mem) : Out → Out → Prop
   | next {x y : State} : Core W P A B hd w x y → Meets W P A B hd w n m (.next x) (.next y)
+  | hop {x y z : State} : Core W P A B hd w x z → (∀ c, step W.toFixed B c y = .next z) → Meets W P A B hd w n m (.next x) (.next y)
   | ask {o : Ask} {as : List Val} {k k' : List UInt8 → Mem → State} : Off w n m → (∀ r seen m', W.outside o as m r seen m' →
       ∃ n', W.outside o as n r seen n' ∧ Core W P A B hd w (k r n') (k' r m')) → Meets W P A B hd w n m (.ask o as k) (.ask o as k')
   | fin {e e' : End} : EndOff w e e' → Meets W P A B hd w n m (.fin e) (.fin e')

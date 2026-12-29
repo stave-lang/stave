@@ -243,4 +243,64 @@ theorem typed_inst (o : HalfOk F T M n φ h f) (hf : f.Fine M) (tab : M.tab = T)
   exact typed_spec o hf tab (vs := b.usesAt f.pos) (fun v hv => hf.bound b v h1 hv)
     (fun a ha v hv => by rw [hu]; exact List.mem_flatMap.mpr ⟨a, ha, hv⟩) ht
 
+def Types.whole (T : Types) (t : Ty) : Option IT := match T.key t with | .int s w => some ⟨s, w.bits⟩ | _ => none
+
+def Half.owner (T : Types) (h : Half) (m : Std.TreeMap Nat IT) (p : Vid × Tm) : Std.TreeMap Nat IT :=
+  match p.2 with
+  | .name j => match (h.tys[p.1]?).bind T.whole with | some u => m.insert j u | none => m
+  | _ => m
+
+def Half.owned (T : Types) (h : Half) : Thunk (Std.TreeMap Nat IT) := Thunk.mk fun _ => h.env.toList.foldl (h.owner T) ∅
+
+def ownOf (m : Thunk (Std.TreeMap Nat IT)) (i : Nat) : Option IT := m.get[i]?
+
+theorem own_entry (o : HalfOk F T M n φ h f) (hf : f.Fine M) (tab : M.tab = T) {v : Vid} {j : Nat} {t : IT} (h1 : (v, Tm.name j) ∈ h.env.toList)
+    (h2 : (h.tys[v]?).bind T.types.whole = some t) : t.fits (φ j).toInt = true := by
+  obtain ⟨u, h3, h4⟩ := Option.bind_eq_some_iff.mp h2
+  have h5 := (o.env v (.name j) (Std.TreeMap.mem_toList_iff_getElem?_eq_some.mp h1)).2
+  simp only [Tm.eval] at h5
+  rw [← h5]
+  unfold Types.whole at h4
+  split at h4
+  · rename_i s w k
+    cases h4
+    cases hx : f.env[v]? with
+    | none =>
+      rw [show f.env.val v = .int 0 by simp only [Env.val, Std.TreeMap.getD_eq_getD_getElem?, hx, Option.getD_none]]
+      cases s <;> cases w <;> rfl
+    | some x =>
+      rw [show f.env.val v = x by simp only [Env.val, Std.TreeMap.getD_eq_getD_getElem?, hx, Option.getD_some]]
+      have := hf.typed v x u hx (by simp only [Module.tyOf, o.fn, o.body, Option.bind_some, ← typeMap_get, ← o.tys, h3])
+      rw [tab] at this
+      obtain ⟨z, rfl, hz⟩ := ok_int this k
+      exact hz
+  · cases h4
+
+theorem own_folds (o : HalfOk F T M n φ h f) (hf : f.Fine M) (tab : M.tab = T) : ∀ (l : List (Vid × Tm)) (m : Std.TreeMap Nat IT),
+    (∀ p ∈ l, p ∈ h.env.toList) → Vouched φ (fun i => m[i]?) → Vouched φ (fun i => (l.foldl (h.owner T.types) m)[i]?)
+  | [], _, _, hm => hm
+  | p :: l, m, hl, hm => by
+    refine own_folds o hf tab l _ (fun q hq => hl q (.tail _ hq)) ?_
+    obtain ⟨v, a⟩ := p
+    unfold Half.owner
+    dsimp only
+    split
+    · rename_i j
+      split
+      · rename_i u hu
+        intro i t e
+        dsimp only at e
+        rw [Std.TreeMap.getElem?_insert] at e
+        split at e
+        · rename_i c
+          cases Nat.compare_eq_eq.mp c
+          cases e
+          exact own_entry o hf tab (hl _ (.head _)) hu
+        · exact hm i t e
+      · exact hm
+    · exact hm
+
+theorem own_spec (o : HalfOk F T M n φ h f) (hf : f.Fine M) (tab : M.tab = T) : Vouched φ (ownOf (h.owned T.types)) :=
+  own_folds o hf tab _ _ (fun _ h => h) fun i t e => by simp at e
+
 end Ir

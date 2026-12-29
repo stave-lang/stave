@@ -8,14 +8,21 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 DUMPED = ("lir", "ir", "opt", "late")
-LEVELS = (*DUMPED, "tidy", "load", "loops", "load2")
+LEVELS = (*DUMPED, "tidy", "load", "loops", "load2", "scalar2")
 NOTES = (b"irrun: held: ", b"irrun: changed behind a shared reference: ", b"irrun: aimed: ", b"irrun: entered by an indirect call: ",
          b"irrun: housed: ", b"irrun: a reference without its place: ", b"irrun: a private slot is touched by another name: ",
          b"irrun: the outside gets a place in a private slot: ", b"irrun: the outside changed a private slot: ",
-         b"irrun: the outside goes past the regions it may know: ")
+         b"irrun: the outside goes past the regions it may know: ", b"irrun: worded: ",
+         b"irrun: the word of the call-site store is not where the store puts it: ", b"irrun: the word of the call-site store is read under another name: ",
+         b"irrun: the word of the call-site store is written under another name: ", b"irrun: the outside gets the place of the word of the call-site store: ",
+         b"irrun: the outside may use the word of the call-site store: ", b"irrun: an indirect call enters a function whose address the text never takes: ")
 BAD = ("differs", "wrong", "types", "changed behind a shared reference", "entered by an indirect call", "a reference without its place",
        "a private slot is touched by another name", "the outside gets a place in a private slot", "the outside changed a private slot",
-       "the outside goes past the regions it may know")
+       "the outside goes past the regions it may know", "the word of the call-site store is not where the store puts it",
+       "the word of the call-site store is read under another name", "the word of the call-site store is written under another name",
+       "the outside gets the place of the word of the call-site store", "the outside may use the word of the call-site store",
+       "an indirect call enters a function whose address the text never takes")
+UNPLANNED = ("no function that stores or reads it was entered", "no call-site store")
 RUNNERS = {"x86_64": [], "aarch64": ["qemu-aarch64"], "wasm32": ["node", os.path.join(os.path.dirname(os.path.abspath(__file__)), "wasm.js")]}
 
 
@@ -117,7 +124,8 @@ def compare(options, root):
             return [(root, "-", "endless", "")]
         rows = []
         for level in levels:
-            meaning = run([options.irrun, *options.option, os.path.join(work, level + ".txt")], options.limit)
+            here = [option for at, _, option in (x.partition("=") for x in options.at) if at == level]
+            meaning = run([options.irrun, *options.option, *here, os.path.join(work, level + ".txt")], options.limit)
             for note in [] if meaning is None else split(meaning)[1]:
                 rows.append((root, level, *note.removeprefix("irrun: ").split(": ", 1)))
             rows.append((root, level, *(("timeout", "") if meaning is None else verdict(native, meaning, arch == "wasm32"))))
@@ -134,6 +142,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--limit", type=float, default=60)
     parser.add_argument("--option", action="append", default=[], help="an option for irrun, such as --option=--types")
+    parser.add_argument("--at", action="append", default=[], metavar="LEVEL=OPTION", help="an option for irrun on the texts of one level only")
     parser.add_argument("--least", type=int, default=1, help="exit 3 unless this many runs gave a result on both sides")
     parser.add_argument("roots", nargs="+")
     options = parser.parse_args()
@@ -142,7 +151,7 @@ def main():
     if not options.release and any(level not in ("lir", "ir") for level in options.levels.split(",")):
         parser.error("only a release build has the levels behind ir")
     count = {}
-    held, aimed, housed = [0, 0, 0, 0], [0, 0], [0, 0, 0, 0, 0, 0]
+    held, aimed, housed, worded, idle, blind = [0, 0, 0, 0], [0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0], 0, 0
     with ThreadPoolExecutor(options.jobs) as pool:
         for rows in pool.map(lambda root: compare(options, root), options.roots):
             for root, level, result, detail in rows:
@@ -155,6 +164,14 @@ def main():
                 if result == "housed":
                     housed = [a + int(b) for a, b in zip(housed, re.findall(r"\d+", detail))]
                     continue
+                if result == "worded":
+                    worded = [a + int(b) for a, b in zip(worded, re.findall(r"\d+", detail))]
+                    if detail.startswith("0 states "):
+                        why = detail.partition(" found, ")[2].removeprefix("unsupported: ")
+                        idle += 1
+                        blind += not options.target.startswith("wasm32") and why not in UNPLANNED
+                        print("idle", level, root, why, sep="\t")
+                    continue
                 count[result] = count.get(result, 0) + 1
                 if result != "equal":
                     print("bad" if result in BAD else "none", result, level, root, detail, sep="\t")
@@ -164,6 +181,8 @@ def main():
         print("aimed: {} indirect calls, {} closed functions entered by one".format(*aimed))
     if any(housed):
         print("housed: {} references entered, {} private slots, {} steps beside one, {} questions beside one, {} ranges of the outside, {} found".format(*housed))
+    if any(worded) or idle:
+        print("worded: {} states that need the word in its place, {} steps that may not touch it, {} of them questions, {} indirect calls, {} found, {} texts not watched, {} of them for want of a plan".format(*worded, idle, blind))
     print(", ".join(f"{n} {result}" for result, n in sorted(count.items())))
     bad = sum(count.get(result, 0) for result in BAD)
     if count.get("equal", 0) + bad < options.least:

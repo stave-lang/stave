@@ -25,7 +25,7 @@ def through : List (String × String) :=
   ((Spoil.muts tyUp clean).filter fun m => takes (modUp inline) (modUp m.bs)).map fun m => (m.kind, m.place)
 
 #guard (Spoil.muts tyUp clean).length == 66
-#guard through == [("swap next", "0.4")]
+#guard through == [("site", "0.5"), ("swap next", "0.4"), ("site", "0.2")]
 
 def headOf (ps : List Ty) (r : Option Ty) : Head := ⟨⟨[0], false⟩, "f", [], ps, r, [], none, none, false, false, false, false, none, true⟩
 

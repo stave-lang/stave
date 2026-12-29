@@ -17,6 +17,7 @@ structure Manner where
   thru : Bool := false
   keen : Bool := false
   reach : Nat := 64
+  many : Nat := 1
 
 structure Plan extends Setup where
   headA : Std.TreeMap Nat Unit
@@ -251,7 +252,7 @@ def trail (s : Plan) : Nat → Memo → Alone → Cfg → Bool → Bool → Bool
       let q ← trail s n r.1 w z mid i o
       return (q.1, wrap r.2 q.2)
     | .done t => .ok (m, t)
-    | .land wrap y => let r := arrive s.toSetup s.soft s.manner.keen m y; .ok (r.1, wrap r.2)
+    | .land wrap y => let r := arrive s.toSetup s.soft s.manner.keen m y s.manner.many; .ok (r.1, wrap r.2)
     | .stuck => .error (apart x "no step fits")
 
 def settle (s : Plan) : Nat → Memo → Except Why Memo
@@ -359,12 +360,12 @@ def excuse (soft : Bool) (A B : Module) (f : FnId) (w : Why) : Why :=
   | _, _, _ => w
 
 def manners : List Manner :=
-  [{}, { soon := false }, { lone := true }, { early := true }, { lone := true, early := true }, { heads := false }, { feed := false },
-    { feed := false, lone := true }, { heads := false, soon := false }, { far := true }, { over := true }, { far := true, over := true },
-    { far := true, soon := false }, { far := true, over := true, soon := false }, { far := true, over := true, lone := true }, { far := true, over := true, feed := false },
-    { far := true, over := true, heads := false }, { far := true, over := true, early := true },
-    { keen := true }, { keen := true, thru := true }, { keen := true, thru := true, far := true, over := true }, { keen := true, thru := true, lone := true },
-    { reach := 1024 }, { keen := true, thru := true, reach := 1024 }]
+  [{}, { lone := true }, { keen := true }, { over := true }, { far := true, over := true }, { many := 4, soon := false }, { far := true }, { soon := false },
+    { far := true, over := true, lone := true }, { keen := true, thru := true }, { early := true }, { lone := true, early := true }, { heads := false },
+    { feed := false }, { feed := false, lone := true }, { heads := false, soon := false }, { far := true, soon := false },
+    { far := true, over := true, soon := false }, { far := true, over := true, feed := false }, { far := true, over := true, heads := false },
+    { far := true, over := true, early := true }, { keen := true, thru := true, far := true, over := true },
+    { keen := true, thru := true, lone := true }, { reach := 1024 }, { keen := true, thru := true, reach := 1024 }]
 
 def tries (kit : Kit) (opts : Options) (soft : Bool) (A B : Module) (f : FnId) (first : Why) : List Manner → Except Why Cert
   | [] => .error first

@@ -33,13 +33,24 @@ def refresh (n : Nat) (ps : List (Option Nat)) (l : List (Nat × Tm)) : List (Na
 def paired (x : Cfg) : List (Nat × Nat) → List (Option (Nat × Nat)) :=
   List.map fun p => match x.top.env[p.1]?, x.out.env[p.2]? with | some a, some b => if a.same b then some p else none | _, _ => none
 
-def seenOf (k : Keep) (x : Cfg) : Seen :=
+def lengths (tab : Tab) (l : List (Nat × Tm)) (s : Vars) : Vars :=
+  l.foldl (fun s p => match tab.peel p.2 with | .app .sliceMake _ _ [_, .name j] => s.insert j () | _ => s) s
+
+def vouch (T : Types) (h : Half) (keep need : Vars) : List (Nat × Tm) :=
+  (h.env.foldl (fun (r : Vars × List (Nat × Tm)) v t => match t with
+    | .name j => if r.1.contains j && !keep.contains v && ((h.tys[v]?).map T.wordy).getD false then (r.1.erase j, (v, t) :: r.2) else r
+    | _ => r) (need, [])).2
+
+def seenOf (T : Types) (k : Keep) (x : Cfg) : Seen :=
   let ps := paramsAt x.top
   let qs := paramsAt x.out
   let n := x.tab.size
   let ks := if ps.length = qs.length then paired x (ps.zip qs) else []
   let tab := (List.range ks.length).foldl (fun t _ => t.push (.name t.size)) x.tab
-  ⟨tab, refresh n (ks.map (·.map (·.1))) (liveEnv k.top x.top), (k.low.zip x.low).map fun p => liveEnv p.1 p.2, refresh n (ks.map (·.map (·.2))) (liveEnv k.out x.out), x.slots.toList⟩
+  let top := liveEnv k.top x.top
+  let out := liveEnv k.out x.out
+  let need := lengths x.tab out (lengths x.tab top ∅)
+  ⟨tab, refresh n (ks.map (·.map (·.1))) (top ++ vouch T x.top k.top need), (k.low.zip x.low).map fun p => liveEnv p.1 p.2, refresh n (ks.map (·.map (·.2))) out, x.slots.toList⟩
 
 def nameIndex : Tm → Nat | .name i => i + 1 | _ => 0
 
@@ -179,10 +190,10 @@ def Book.feed (s : Setup) (m : Book) (src : Nat) (lands : List (Nat × Cfg)) (t 
   | none => (m, todo)
   | some p =>
     let mine := (lands.filter (·.1 == t)).map (·.2)
-    let ins := (p.ins.filter (·.1 != src)) ++ mine.zipIdx.map fun q => (src, q.2, seenOf p.keep q.1)
+    let ins := (p.ins.filter (·.1 != src)) ++ mine.zipIdx.map fun q => (src, q.2, seenOf s.J.A.tab.types p.keep q.1)
     let q := { p with ins := ins }
     if p.changes > 6 then
-      let d := mine.foldl (fun d x => if d.fits x then d else join s.opts.keep d (seenIn d) (seenOf p.keep x)) p.place
+      let d := mine.foldl (fun d x => if d.fits x then d else join s.opts.keep d (seenIn d) (seenOf s.J.A.tab.types p.keep x)) p.place
       if mine.all p.place.fits then ({ m with stops := m.stops.set! t q }, todo)
       else ({ m with stops := m.stops.set! t { q with place := d, script := none, changes := p.changes + 1 } }, todo.insert t ())
     else match joined s.opts.keep p.place (ins.map (·.2.2)) with

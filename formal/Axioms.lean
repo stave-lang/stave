@@ -116,6 +116,7 @@ def requiredTheorems : List Name :=
    `Ir.Gate.irproof_sound, `Ir.Gate.irproof_whole, `Ir.Gate.irproof_loaded, `Ir.Gate.irproof_booted, `Ir.Gate.irproof_session,
    `Ir.Gate.loaded_goal, `Ir.Gate.told_whole, `Ir.Gate.told_plain, `Ir.Gate.told_loaded, `Ir.Gate.told_booted, `Ir.Gate.told_session,
    `Ir.Gate.told_roomed, `Ir.Gate.told_roomed_loaded, `Ir.Gate.steps_right,
+   `Ir.Gate.told_worded, `Ir.Gate.told_worded_roomed, `Ir.Gate.Worded.Look.sound, `Ir.Gate.Worded.Clean.sound, `Ir.Gate.Sole.proved,
    `Ir.Opt.Load.load_goal, `Ir.Opt.Slot.slot_goal, `Ir.Scalar.scalar_goal, `Ir.Loops.loops_goal, `Ir.Late.closed,
    `A64Leaf.checkLeaf_sound_frameless_entry,
    `A64Leaf.checkLeaf_sound_frameless_entry_any_hint,

@@ -1,4 +1,4 @@
-import IrMem.WordSite
+import IrMem.WordSpot
 set_option autoImplicit false
 
 namespace Ir.Opt.Word
@@ -26,6 +26,9 @@ structure Plan where
   get : Option (FnId × Getter)
   subs : Array (Array Opnd)
   backs : Array (Array Vid)
+  spots : Array (Option (Std.TreeMap Vid Word))
+  echoes : Array (Option (Std.TreeMap Vid Vid))
+  halls : Array (Array (List Vid))
 
 namespace Plan
 
@@ -39,7 +42,12 @@ def gives (b : Bool) (q : FnId) : Bool := if b then P.exit.getD q false else P.e
 def isOpen (q : FnId) : Bool := P.opens.getD q false
 def named (q : FnId) : List Vid := P.names.getD q []
 def fact (b : Bool) (q : FnId) (k : Bid) : Fact := ((if b then P.facts else P.factsLoose).getD q #[]).getD k ⟨true, none, none⟩
+def spot (q : FnId) (v : Vid) : Option Word := (P.spots.getD q none).bind (·[v]?)
 def sub (q : FnId) : Sub := fun v => if P.isQuiet q then .val v else (P.subs.getD q #[]).getD v (.val v)
+def echo (q : FnId) (v : Vid) : Option Vid := (P.echoes.getD q none).bind (·[v]?)
+def near (q : FnId) (k : Bid) : List Vid := (P.halls.getD q #[]).getD k []
+def hear (q : FnId) : Sub := fun v => if P.isQuiet q then .val v else .val ((P.echo q v).getD v)
+def outs (A : Module) (q : FnId) (e : Term) : Term := outTerm A q (P.sub q) (reTerm (P.hear q) e)
 
 end Plan
 
@@ -69,12 +77,23 @@ theorem call_spec {P : Plan} {i : Inst} {k : Opnd} (h : P.call? i = some k) : Si
     · cases h
   · cases h
 
-def litOf (T : Types) (z : Int) (t : Option Ty) : Val := match t with | some t => (T.key t).val z | none => .int z
-
 def Plan.gets (P : Plan) (T : Types) (q : FnId) (i : Inst) (φ : Fact) : Bool :=
   match P.get, i.args, i.res, φ.v with
   | some (g, gt), [], some r, some (.int z t) => i.op == .call g && P.sub q r == .int z t && keeps T gt.ty (writes P.shape T (litOf T z t)) (litOf T z t)
   | _, _, _, _ => false
+
+def wordly (T : Types) (t : Ty) : Bool := match T.key t with | .int _ .w32 => decide ((T.lay t).size = 4) | _ => false
+
+def Plan.peeks (P : Plan) (T : Types) (q : FnId) (i : Inst) (φ : Fact) : Bool :=
+  i.op == .load && match i.args, i.res, φ.v with
+  | [.val a], some r, some (.int z t) => P.sub q r == .int z t && (match P.spot q a with | some o => P.shape.off T == some o | none => false) &&
+      wordly T (i.ty.getD 0) && keeps T (i.ty.getD 0) (writes P.shape T (litOf T z t)) (litOf T z t)
+  | _, _, _ => false
+
+def Plan.fades (P : Plan) (q : FnId) (i : Inst) : Bool := fading i.op && match i.res with | some r => lost (P.sub q r) | none => false
+
+def Plan.solo (P : Plan) (T : Types) (q : FnId) (i : Inst) (φ : Fact) : Option Fact :=
+  if P.gets T q i φ || P.peeks T q i φ then some φ else if P.fades q i then some (φ.past true) else none
 
 def Plan.isGet (P : Plan) (i : Inst) : Bool := match P.get with | some (g, _) => i.op == .call g | none => false
 
@@ -111,12 +130,12 @@ def Plan.rule (P : Plan) (A : Module) (q : FnId) (i : Inst) (φ : Fact) : Option
 def Plan.ready (P : Plan) (q : FnId) (lb : List Inst) (φ : Fact) : Option (List Inst) :=
   match lb with
   | j :: lb => match P.call? j with
-    | some k => if φ.v.map (reOp (P.sub q)) = some k then some lb else none
+    | some k => if φ.v.map (reOp (P.sub q)) = some k ∧ lost k = false then some lb else none
     | none => none
   | [] => none
 
 theorem ready_spec {P : Plan} {q : FnId} {lb l : List Inst} {φ : Fact} (h : P.ready q lb φ = some l) :
-    ∃ j k k0, lb = j :: l ∧ P.call? j = some k ∧ φ.v = some k0 ∧ reOp (P.sub q) k0 = k := by
+    ∃ j k k0, lb = j :: l ∧ P.call? j = some k ∧ φ.v = some k0 ∧ reOp (P.sub q) k0 = k ∧ lost k = false := by
   cases lb with
   | nil => cases h
   | cons j lb =>
@@ -125,7 +144,7 @@ theorem ready_spec {P : Plan} {q : FnId} {lb l : List Inst} {φ : Fact} (h : P.r
     split at h
     · rename_i k hk
       split at h
-      · rename_i e; cases h; obtain ⟨k0, e1, e2⟩ := Option.map_eq_some_iff.mp e; exact ⟨j, k, k0, rfl, hk, e1, e2⟩
+      · rename_i e; cases h; obtain ⟨k0, e1, e2⟩ := Option.map_eq_some_iff.mp e.1; exact ⟨j, k, k0, rfl, hk, e1, e2, e.2⟩
       · cases h
     · cases h
 
@@ -136,26 +155,83 @@ def Plan.flow (P : Plan) (A : Module) (q : FnId) : Nat → Bool → List Inst �
     | none => match la with
       | i :: la => match P.call? i with
         | some k => P.flow A q n false la lb (φ.put k)
-        | none => if P.gets A.tab.types q i φ then P.flow A q n false la lb φ else match lb with
-          | [] => none
-          | j :: lb => if (P.call? j = none ∧ reInst (P.sub q) i j = true) ∧ (i.op = .slot → o = true) then match P.rule A q i φ with
-              | some ψ => P.flow A q n o la lb ψ
-              | none => none
-            else none
+        | none => match P.solo A.tab.types q i φ with
+          | some ψ => P.flow A q n false la lb ψ
+          | none => match lb with
+            | [] => none
+            | j :: lb => if (P.call? j = none ∧ reInst (P.sub q) (heard (P.hear q) i) j = true) ∧ (i.op = .slot → o = true) then match P.rule A q i φ with
+                | some ψ => P.flow A q n o la lb ψ
+                | none => none
+              else none
       | [] => if lb.isEmpty then some φ else none
 
 def Plan.leaves (P : Plan) (c : Bool) (q : FnId) (e : Term) (φ : Fact) : Bool :=
   (!P.isFree q || φ.e) && (goals e).all (fun t => (P.fact c q t.blk).le (φ.past (!P.isFree q))) &&
     (match e with | .ret _ => !P.gives c q || φ.e | _ => true)
 
-def Plan.blockOk (P : Plan) (A : Module) (c : Bool) (q : FnId) (k : Bid) (a b : Block) : Bool :=
-  reParams (P.sub q) a.params b.params && decide (b.term = reTerm (P.sub q) a.term) && decide (slotLays A.tab.types a = slotLays A.tab.types b) &&
+def Plan.blockOk (P : Plan) (A B : Module) (c : Bool) (q : FnId) (k : Bid) (a b : Block) : Bool :=
+  reParams (P.sub q) a.params b.params && reaches B q (P.outs A q a.term) b.term && (reTerm (P.hear q) a.term).uses.all (fun v => !lost (P.sub q v)) && decide (slotLays A.tab.types a = slotLays A.tab.types b) &&
+    (k != 0 || a.params.all fun p => !lost (P.sub q p.1)) &&
     match P.flow A q (a.insts.size + b.insts.size + 1) true a.insts.toList b.insts.toList (P.fact c q k) with
-    | some ψ => P.leaves c q a.term ψ
+    | some ψ => P.leaves c q (reTerm (P.hear q) a.term) ψ
     | none => false
 
 def sited (P : Plan) (M : Module) (q : FnId) : Bool :=
   ((M.body? q).getD #[]).toList.any fun b => b.insts.toList.any fun i => (P.call? i).isSome || P.isGet i
+
+def Plan.placed (P : Plan) (T : Types) (q : FnId) (i : Inst) : Bool :=
+  match i.res with
+  | none => true
+  | some r => match P.spot q r with
+    | none => true
+    | some o => (i.op == .threadBlock && i.args == [] && i.ty == P.shape.first.ty && i.tys == P.shape.first.tys && o == 0) ||
+      match i.args with
+      | .val a :: _ => (match P.spot q a, hop T i with | some b, some d => o == b + d | _, _ => false)
+      | _ => false
+
+def spanOf (T : Types) (i : Inst) : Nat :=
+  match i.op with
+  | .load => (T.lay (i.ty.getD 0)).size
+  | .store | .storeStream => (T.lay (T.pointee ((i.tys.getD 0 none).getD 0))).size
+  | .copyBytes | .fillBytes => 1000000
+  | _ => 0
+
+def laps (w a : Word) (n : Nat) : Bool := decide ((w - a).toNat < n) || decide ((a - w).toNat < 4)
+
+def Plan.owned (P : Plan) (T : Types) (q : FnId) (i : Inst) : Bool :=
+  spanOf T i == 0 || P.strong q i || i.args.all fun a => match a with
+    | .val v => match P.spot q v, P.shape.off T with
+      | some o, some w => !laps w o (spanOf T i)
+      | _, _ => true
+    | _ => true
+
+def Plan.spotsOk (P : Plan) (A : Module) (q : FnId) : Bool :=
+  match P.spots.getD q none with
+  | none => true
+  | some _ => sited P A q && ((A.body? q).getD #[]).all fun b => b.params.all (fun p => (P.spot q p.1).isNone) && b.insts.all fun i => P.placed A.tab.types q i && P.owned A.tab.types q i
+
+def Plan.echoGoal (P : Plan) (A : Module) (q : FnId) (k : Bid) (t : Target) : Bool :=
+  match A.block? q t.blk with
+  | none => true
+  | some e => (P.near q t.blk).all fun p => match P.echo q p with
+    | none => true
+    | some r => (e.params.zip t.args).all (fun z => z.1.1 != r && (z.1.1 != p || z.2 == .val r)) && (decide (p ∈ P.near q k) || (e.params.zip t.args).any fun z => z.1.1 == p)
+
+def Plan.apartFrom (P : Plan) (q : FnId) (k : Bid) (d : Option Vid) : Bool :=
+  match d with
+  | none => true
+  | some s => (P.near q k).all fun p => match P.echo q p with | none => true | some r => p != s && r != s
+
+def Plan.heardIn (P : Plan) (q : FnId) (k : Bid) (v : Vid) : Bool := (P.echo q v).isNone || decide (v ∈ P.near q k)
+
+def Plan.echoBlock (P : Plan) (A : Module) (q : FnId) (k : Bid) (b : Block) : Bool :=
+  b.insts.all (fun i => P.apartFrom q k i.res && i.args.all fun a => match a with | .val v => P.heardIn q k v | _ => true) &&
+    b.term.uses.all (P.heardIn q k) && (goals b.term).all (P.echoGoal A q k)
+
+def Plan.echoesOk (P : Plan) (A : Module) (q : FnId) : Bool :=
+  match P.echoes.getD q none with
+  | none => true
+  | some _ => (P.near q 0).isEmpty && (List.range ((A.body? q).getD #[]).size).all fun k => match A.block? q k with | some b => P.echoBlock A q k b | none => true
 
 def Plan.calm (P : Plan) (i : Inst) : Bool :=
   match i.op with
@@ -177,8 +253,8 @@ def Plan.injOk (P : Plan) (q : FnId) : Bool :=
   let bs := P.backs.getD q #[]
   (List.range ss.size).all fun v => match ss.getD v (.val v) with | .val r => decide (r < ss.size) && bs[r]? == some v | _ => true
 
-def Plan.modeOk (P : Plan) (A : Module) (c : Bool) (q : FnId) (x y : Array Block) : Bool :=
-  (P.fact c q 0).le ⟨c, none, none⟩ && (List.range x.size).all fun k => match x[k]?, y[k]? with | some a, some b => P.blockOk A c q k a b | _, _ => false
+def Plan.modeOk (P : Plan) (A B : Module) (c : Bool) (q : FnId) (x y : Array Block) : Bool :=
+  (P.fact c q 0).le ⟨c, none, none⟩ && (List.range x.size).all fun k => match x[k]?, y[k]? with | some a, some b => P.blockOk A B c q k a b | _, _ => false
 
 def Plan.fnOk (P : Plan) (A B : Module) (q : FnId) : Bool :=
   decide (A.head? q = B.head? q) &&
@@ -186,8 +262,8 @@ def Plan.fnOk (P : Plan) (A B : Module) (q : FnId) : Bool :=
   | none, none => !P.isQuiet q && !P.isStill q
   | some x, some y =>
     if P.isQuiet q then decide (x = y) && !P.isFree q && decide (P.named q = []) && x.all fun b => b.insts.all P.calm
-    else decide (x.size = y.size) && P.injOk q && (sited P A q || !sited P B q) && (!P.all || !P.isOpen q || P.gives true q) && (!P.isStill q || P.stillOk q x y) &&
-      P.modeOk A true q x y && (P.needs q || P.modeOk A false q x y)
+    else decide (x.size ≤ y.size ∧ (x.size = 0 → y.size = 0)) && P.injOk q && (sited P A q || !sited P B q) && (!P.all || !P.isOpen q || P.gives true q) && (!P.isStill q || P.stillOk q x y) &&
+      P.modeOk A B true q x y && (P.needs q || P.modeOk A B false q x y)
   | _, _ => false
 
 structure Plan.Ok (P : Plan) (A B : Module) : Prop where
@@ -197,6 +273,8 @@ structure Plan.Ok (P : Plan) (A B : Module) : Prop where
   get : ∀ g gt, P.get = some (g, gt) → gt.Good A g
   main : ∀ q, A.tab.main = some q → P.isOpen q = true
   fns : ∀ q, P.fnOk A B q = true
+  spots : ∀ q, P.spotsOk A q = true
+  echoes : ∀ q, P.echoesOk A q = true
 
 variable {P : Plan} {A B : Module}
 
@@ -206,16 +284,16 @@ theorem Plan.Ok.head (H : P.Ok A B) (q : FnId) : A.head? q = B.head? q := by
   exact this.1
 
 structure Pairs (P : Plan) (A B : Module) (q : FnId) (x y : Array Block) : Prop where
-  size : x.size = y.size
+  size : x.size ≤ y.size ∧ (x.size = 0 → y.size = 0)
   inj : P.injOk q = true
   sites : sited P B q = true → sited P A q = true
   all : P.all = true → P.isOpen q = true → P.gives true q = true
   still : P.isStill q = true → P.stillOk q x y = true
   door : ∀ c, (P.needs q = true → c = true) → (P.fact c q 0).le ⟨c, none, none⟩ = true
-  block : ∀ k a, x[k]? = some a → ∃ b, y[k]? = some b ∧ ∀ c, (P.needs q = true → c = true) → P.blockOk A c q k a b = true
+  block : ∀ k a, x[k]? = some a → ∃ b, y[k]? = some b ∧ ∀ c, (P.needs q = true → c = true) → P.blockOk A B c q k a b = true
 
-theorem modeOk_spec {c : Bool} {q : FnId} {x y : Array Block} (h : P.modeOk A c q x y = true) : (P.fact c q 0).le ⟨c, none, none⟩ = true ∧
-    ∀ k a, x[k]? = some a → ∃ b, y[k]? = some b ∧ P.blockOk A c q k a b = true := by
+theorem modeOk_spec {c : Bool} {q : FnId} {x y : Array Block} (h : P.modeOk A B c q x y = true) : (P.fact c q 0).le ⟨c, none, none⟩ = true ∧
+    ∀ k a, x[k]? = some a → ∃ b, y[k]? = some b ∧ P.blockOk A B c q k a b = true := by
   simp only [Plan.modeOk, Bool.and_eq_true, List.all_eq_true, List.mem_range] at h
   refine ⟨h.1, fun k a ha => ?_⟩
   have := h.2 k (Array.getElem?_eq_some_iff.mp ha).1
@@ -241,7 +319,7 @@ theorem Plan.Ok.cases (H : P.Ok A B) (q : FnId) : (A.body? q = none ∧ B.body? 
     · rename_i hq
       simp only [Bool.and_eq_true, decide_eq_true_eq] at h
       obtain ⟨⟨⟨⟨⟨⟨h3, h4⟩, h5⟩, h6⟩, h9⟩, h7⟩, h8⟩ := h
-      have modes : ∀ c, (P.needs q = true → c = true) → P.modeOk A c q x y = true := fun c hc => by
+      have modes : ∀ c, (P.needs q = true → c = true) → P.modeOk A B c q x y = true := fun c hc => by
         cases c with
         | true => exact h7
         | false =>
@@ -255,12 +333,13 @@ theorem Plan.Ok.cases (H : P.Ok A B) (q : FnId) : (A.body? q = none ∧ B.body? 
       rw [hb] at hb'; cases hb'; exact ok
   · cases h
 
-theorem blockOk_spec {c : Bool} {q : FnId} {k : Bid} {a b : Block} (h : P.blockOk A c q k a b = true) : reParams (P.sub q) a.params b.params = true ∧ b.term = reTerm (P.sub q) a.term ∧
-    slotLays A.tab.types a = slotLays A.tab.types b ∧ ∃ N ψ, P.flow A q N true a.insts.toList b.insts.toList (P.fact c q k) = some ψ ∧ P.leaves c q a.term ψ = true := by
+theorem blockOk_spec {c : Bool} {q : FnId} {k : Bid} {a b : Block} (h : P.blockOk A B c q k a b = true) : reParams (P.sub q) a.params b.params = true ∧ reaches B q (P.outs A q a.term) b.term = true ∧
+    slotLays A.tab.types a = slotLays A.tab.types b ∧ (∀ v ∈ (reTerm (P.hear q) a.term).uses, lost (P.sub q v) = false) ∧ (k = 0 → ∀ p ∈ a.params, lost (P.sub q p.1) = false) ∧ ∃ N ψ, P.flow A q N true a.insts.toList b.insts.toList (P.fact c q k) = some ψ ∧ P.leaves c q (reTerm (P.hear q) a.term) ψ = true := by
   simp only [Plan.blockOk, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+  obtain ⟨⟨⟨⟨⟨h1, h2⟩, h5⟩, h3⟩, h6⟩, h4⟩ := h
   split at h4
-  · rename_i ψ e; exact ⟨h1, h2, h3, _, ψ, e, h4⟩
+  · rename_i ψ e
+    exact ⟨h1, h2, h3, fun v hv => by simpa using List.all_eq_true.mp h5 v hv, fun hk p hp => by subst hk; simp at h6; exact h6 p.1 p.2 hp, _, ψ, e, h4⟩
   · cases h4
 
 theorem sub_quiet {q : FnId} (h : P.isQuiet q = true) : P.sub q = .val := by funext v; unfold Plan.sub; rw [h]; rfl
@@ -286,10 +365,32 @@ theorem reTerm_id (e : Term) : reTerm .val e = e := by
 
 theorem reParams_id : ∀ ps : List (Vid × Ty), reParams .val ps ps = true
   | [] => rfl
-  | p :: ps => by simp [reParams, reParams_id ps]
+  | p :: ps => by simp [reParams, reParams_id ps, lost]
+
+theorem hear_quiet {q : FnId} (h : P.isQuiet q = true) : P.hear q = .val := by funext v; unfold Plan.hear; rw [h]; rfl
+
+theorem outTarget_id {M : Module} {q : FnId} (t : Target) : outTarget M q .val t = t := by
+  unfold outTarget
+  split
+  · rw [drops_all fun _ _ => rfl, reOps_id]
+  · exact reTarget_id t
+
+theorem outTerm_id {M : Module} {q : FnId} (e : Term) : outTerm M q .val e = e := by
+  cases e with
+  | br t => simp only [outTerm, outTarget_id]
+  | cbr c t f => simp only [outTerm, outTarget_id, reOp_id]
+  | switch c cs d =>
+    simp only [outTerm, outTarget_id, reOp_id, Term.switch.injEq, true_and, and_true]
+    exact List.map_id' cs
+  | ret o => cases o <;> simp [outTerm, reOp_id]
+  | unreachable => rfl
+
+theorem heard_id (i : Inst) : heard .val i = i := by unfold heard; rw [reOps_id]
+
+theorem outs_quiet {q : FnId} (h : P.isQuiet q = true) (e : Term) : P.outs A q e = e := by unfold Plan.outs; rw [sub_quiet h, hear_quiet h, reTerm_id, outTerm_id]
 
 theorem ReInst.id (i : Inst) : ReInst .val i i := by
-  refine ⟨rfl, rfl, rfl, rfl, (reOps_id _).symm, ?_⟩
+  refine ⟨rfl, rfl, rfl, rfl, (reOps_id _).symm, ?_, fun _ _ => rfl⟩
   cases i.res with
   | none => exact .none
   | some r => exact .some rfl
@@ -340,17 +441,27 @@ theorem Plan.Ok.peers (H : P.Ok A B) : Peers A B P.sub where
     rcases H.cases q with ⟨h1, h2, _⟩ | ⟨x, y, h1, h2, ⟨hq, rfl, _⟩ | ⟨_, p⟩⟩
     · rw [h1] at h; cases h
     · rw [h1] at h; rw [h2]
-      exact ⟨a, h, by rw [sub_quiet hq]; exact reParams_id _, by rw [sub_quiet hq, reTerm_id], fun _ => rfl⟩
+      exact ⟨a, h, by rw [sub_quiet hq]; exact reParams_id _, fun _ => ⟨rfl, fun _ _ => by rw [sub_quiet hq]; rfl⟩⟩
     · rw [h1] at h; rw [h2]
       obtain ⟨b, hb, ok⟩ := p.block k a h
-      obtain ⟨e1, e2, e3, _⟩ := blockOk_spec (ok true fun _ => rfl)
-      exact ⟨b, hb, e1, e2, fun _ => e3⟩
+      obtain ⟨e1, _, e3, _, e5, _⟩ := blockOk_spec (ok true fun _ => rfl)
+      exact ⟨b, hb, e1, fun hk => ⟨e3, e5 hk⟩⟩
+
+theorem Plan.Ok.told (H : P.Ok A B) {q : FnId} {k : Bid} {a : Block} (h : A.block? q k = some a) : ∀ v ∈ (reTerm (P.hear q) a.term).uses, lost (P.sub q v) = false := by
+  unfold Module.block? at h
+  rcases H.cases q with ⟨h1, h2, _⟩ | ⟨x, y, h1, h2, ⟨hq, rfl, _⟩ | ⟨_, p⟩⟩
+  · rw [h1] at h; cases h
+  · intro v _; rw [sub_quiet hq]; rfl
+  · rw [h1] at h
+    obtain ⟨b, hb, ok⟩ := p.block k a h
+    obtain ⟨_, _, _, e4, _⟩ := blockOk_spec (ok true fun _ => rfl)
+    exact e4
 
 structure Lined (P : Plan) (A B : Module) (F : Fixed) (c : Bool) (N : Nat) (f g : Frame) (φ : Fact) (la lb : List Inst) : Prop where
   loud : P.isQuiet f.fn = false
   same : Same F A.tab (P.sub f.fn) f g
   lines : ∃ a b o ψ, A.block? f.fn f.blk = some a ∧ B.block? f.fn f.blk = some b ∧ a.insts.toList.drop f.pos = la ∧ b.insts.toList.drop g.pos = lb ∧
-    (o = true → f.pos = g.pos) ∧ b.term = reTerm (P.sub f.fn) a.term ∧ P.flow A f.fn N o la lb φ = some ψ ∧ P.leaves c f.fn a.term ψ = true
+    (o = true → f.pos = g.pos) ∧ reaches B f.fn (P.outs A f.fn a.term) b.term = true ∧ P.flow A f.fn N o la lb φ = some ψ ∧ P.leaves c f.fn (reTerm (P.hear f.fn) a.term) ψ = true
 
 def Within (cs ds : Cells) : Prop := ∀ i < 4, ∀ b, cs[i]? = some (some b) → ds[i]? = some (some b)
 
@@ -465,8 +576,6 @@ structure Holds (P : Plan) (A : Module) (hd : Head) (w : Word) (F : Fixed) (φ :
   out : φ.e = false → ∀ z t, φ.o = some (.int z t) → Within (writes P.shape A.tab.types (litOf A.tab.types z t)) (held w m)
 
 variable {hd : Head} {w : Word} {F : Fixed} {n m : Mem} {φ ψ : Fact} {e e' : Env}
-
-theorem opnd_int {F : Fixed} {T : Tables} {e : Env} {z : Int} {t : Option Ty} : opnd F T e (.int z t) = litOf T.types z t := by cases t <;> rfl
 
 theorem Tells.holds {r : Fact} (h : Tells P A hd r (seen w n m)) (off : Off w n m) (less : r.e = true → n.Less m) (hv : fixed r.v = r.v) : Holds P A hd w F r e n m := by
   refine ⟨off, less, fun k hk => ?_, h.2⟩

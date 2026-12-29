@@ -228,7 +228,7 @@ theorem stamp_more (s : Shows K y φ f fs g) (d e : Option Vid) (w : Val) :
 
 def kept (T : Tables) (tab : Tab) (y : Cfg) (p : Tm) (s : Nat) (ks : List Know) : List Know :=
   let q := span T.types tab y.top p s
-  ks.map fun k => if clearOf y.slots y.lays (span T.types tab y.top k.place (T.types.lay k.ty).size) q then k else { k with val := none }
+  ks.map fun k => if s == 0 || clearOf y.slots y.lays (span T.types tab y.top k.place (T.types.lay k.ty).size) q then k else { k with val := none }
 
 def learnStore (T : Tables) (tab : Tab) (sure : Bool) (t : Ty) (p v : Tm) (ks : List Know) : List Know :=
   if sure && neat T.types T.types.depth t && decide ((T.types.lay t).size < 2 ^ 63) then ⟨norm T.types tab 8 p, t, some v⟩ :: ks else ⟨norm T.types tab 8 p, t, none⟩ :: ks
@@ -314,7 +314,12 @@ theorem afterStep_spec {W : World} {T : Tables} {as : List Tm} {n' : Mem} {v : O
         rw [len, ← (norm_spec ht 8 p).1]
         obtain ⟨c, c1, c2, c3⟩ := span_spec ht o hf hT k.place (T.types.lay k.ty).size
         obtain ⟨d, d1, d2, d3⟩ := span_spec ht o hf hT (norm T.types tab 8 p) (T.types.lay (T.types.pointee ((a.tys.getD 0 none).getD 0))).size
-        exact clearOf_sep hs hl hm live nd h2 c1 c2 c3 d1 d2 d3
+        rcases Bool.or_eq_true .. |>.mp h2 with h2 | h2
+        · rw [beq_iff_eq] at h2
+          intro i _ j hj
+          rw [h2] at hj
+          exact absurd hj (Nat.not_lt_zero _)
+        · exact clearOf_sep hs hl hm live nd h2 c1 c2 c3 d1 d2 d3
       · exact ⟨k1, (Ir.Opt.reach_write _ _ _ _ _ _).trans k2, fun v e => by cases e⟩
     have room : Room T (n.write (p.eval W.toFixed T φ).word (T.types.store (T.types.pointee ((a.tys.getD 0 none).getD 0)) (u.eval W.toFixed T φ)))
         ((norm T.types tab 8 p).eval W.toFixed T φ).word (T.types.pointee ((a.tys.getD 0 none).getD 0)) := by

@@ -3,7 +3,7 @@ set_option autoImplicit false
 
 namespace Ir.Opt.Load
 
-def kit : Kit := { rules := getRule :: Arms.rules, sures := Arms.sures }
+def kit : Kit := { rules := getRule :: Arms.rules, sures := Arms.allSures }
 def search : Search := lone (seek kit Arms.opts)
 def check : Check := checkWith kit search
 

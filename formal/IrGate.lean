@@ -11,4 +11,9 @@ import IrGate.House
 import IrGate.Planted
 import IrGate.Spoils
 import IrGate.Small
+import IrGate.SoleGate
+import IrGate.SoleTried
 import IrGate.Word
+import IrGate.Worded
+import IrGate.WordedSound
+import IrGate.WordedTried
