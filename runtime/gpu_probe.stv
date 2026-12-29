@@ -1,6 +1,6 @@
 // runtime.gpu_probe: lazy cached CUDA device discovery and driver readiness probe.
 //
-// Probing runs at most once under PROBE.lock and caches the outcome:
+// Probing runs at most once and caches the outcome:
 //   1. Non-dynamic / non-x86-64 targets report PROBE_NO_DRIVER.
 //   2. CUDA_VISIBLE_DEVICES="" reports PROBE_NO_DEVICE deterministically.
 //   3. Lazy load of `libcuda.so.1` failures report PROBE_NO_DRIVER (with `dlerror` reason).
@@ -39,24 +39,30 @@ pub struct ProbeInfo {
 
 impl Copy for ProbeInfo {}
 
-static PROBE: lock.Locked<ProbeInfo> = lock.Locked::<ProbeInfo>.{
-    latch: lock.OPEN,
-    v: cell.UnsafeCell::<ProbeInfo>.new(ProbeInfo.{
-        status: PROBE_UNINIT,
-        driver_version: 0,
-        count: 0,
-        cc_device: 0,
-        cc_major: 0,
-        cc_minor: 0,
-        err_code: 0,
-        call_len: 0,
-        call_buf: [0u8; 32],
-        err_len: 0,
-        err_buf: [0u8; 256],
-    }),
-};
+struct Probe {
+    status: atomic.U32,
+    info: lock.Locked<ProbeInfo>,
+}
 
-static STATUS: atomic.U32 = atomic.U32.new(PROBE_UNINIT);
+static PROBE: Probe = Probe.{
+    status: atomic.U32.new(PROBE_UNINIT),
+    info: lock.Locked::<ProbeInfo>.{
+        latch: lock.OPEN,
+        v: cell.UnsafeCell::<ProbeInfo>.new(ProbeInfo.{
+            status: PROBE_UNINIT,
+            driver_version: 0,
+            count: 0,
+            cc_device: 0,
+            cc_major: 0,
+            cc_minor: 0,
+            err_code: 0,
+            call_len: 0,
+            call_buf: [0u8; 32],
+            err_len: 0,
+            err_buf: [0u8; 256],
+        }),
+    },
+};
 
 fn set_driver_err(info: &mut ProbeInfo, call: &str, code: i32) {
     let b = bytes.of_str(call);
@@ -181,28 +187,28 @@ fn run_probe(info: &mut ProbeInfo) {
     info.status = PROBE_CC_TOO_LOW;
 }
 
-fn probe_once(info: &mut ProbeInfo) {
-    if STATUS.load() == PROBE_UNINIT {
-        run_probe(info);
-        STATUS.store(info.status);
-    }
-}
-
 // Probes CUDA availability once per process and copies the cached outcome into `out`.
 // Returns true iff a usable CUDA device of required compute capability is available.
 pub fn probe(out: &mut ProbeInfo) -> bool {
-    let mut g = PROBE.lock();
+    let mut g = PROBE.info.lock();
     let info = g.get();
-    probe_once(info);
+    if PROBE.status.load() == PROBE_UNINIT {
+        run_probe(info);
+        PROBE.status.store(info.status);
+    }
     *out = *info;
     return out.status == PROBE_OK;
 }
 
 // Returns true iff the cached probe succeeds (`cuda` dispatch predicate).
 pub fn available() -> bool {
-    if STATUS.load() == PROBE_UNINIT {
-        let mut g = PROBE.lock();
-        probe_once(g.get());
+    if PROBE.status.load() == PROBE_UNINIT {
+        let mut g = PROBE.info.lock();
+        let info = g.get();
+        if PROBE.status.load() == PROBE_UNINIT {
+            run_probe(info);
+            PROBE.status.store(info.status);
+        }
     }
-    return STATUS.load() == PROBE_OK;
+    return PROBE.status.load() == PROBE_OK;
 }
