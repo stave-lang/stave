@@ -3,8 +3,7 @@
 The Stave standard library, written in Stave. A built-in package (supplied by the driver):
 `std/io.stv` is `std.io`; it depends on the built-in `runtime`, and every package depends on it
 implicitly. Its `stave.toml` names one more dependency, `plat`, per target: `runtime` on the CPU
-targets, `runtime-wasm` on wasm32, `std/plat-gpu` on gpu-sm86, which wraps the raw fns of
-`runtime-gpu`. `plat.os`, `plat.start`, `plat.word`, `plat.atomic`, `plat.futex` and `plat.host` have the
+targets, `runtime-wasm` on wasm32, and `runtime-gpu` directly on gpu-sm86. `plat.os`, `plat.start`, `plat.word`, `plat.atomic`, `plat.futex` and `plat.host` have the
 same names on every target, all safe: `lock try_lock` and `once_begin` of `plat.host` take the word themselves and give a
 view (`Held`, `Running`) that borrows it and gives it back when it ends. So std reaches the kernel, the arguments and the atomic words without an obligation. Programs can
 import neither `runtime` nor `plat` (E0101). The prelude is the
@@ -49,7 +48,7 @@ import neither `runtime` nor `plat` (E0101). The prelude is the
 | `std.fmt` | `Display` for `u8..u64 usize i8..i64 isize bool char f32 f64`; `write_u64`, `write_i64`, `write_char`, `f64_text`, `f32_text` → `Text` (`len as_str write_to`, at most `TEXT_CAP` bytes); `Dec` |
 | `std.num` | integer bounds (`I8_MIN..ISIZE_MAX`, `U8_MIN..USIZE_MAX`); `parse_u64 parse_i64 parse_u32 parse_i32 parse_usize parse_f64 parse_f32` (all `-> Option<_>`) |
 | `std.math` | pure-Stave IEEE-754 float constants (`PI TAU FRAC_PI_2 FRAC_PI_4 E LN_2 LN_10 LOG2_E LOG10_E SQRT_2 INF NEG_INF NAN`, plus `*_F32`), bit-deterministic helpers (`f64` + `*_f32`: `is_nan is_inf is_finite abs copysign floor ceil trunc round min max clamp sqrt`, with `round` ties-to-even, `min`/`max` propagating NaN and ordering `-0.0 < +0.0`, `clamp` asserting `lo <= hi`), transcendentals (`f64` + `*_f32`: `sin cos tan asin acos atan atan2 exp exp2 ln log2 log10 pow hypot`), and integer helpers (`ilog2_u32 ilog2_u64 ilog2_usize` asserting `x > 0`, `abs_diff_i32 abs_diff_i64 abs_diff_u32 abs_diff_u64 abs_diff_usize` returning unsigned difference without overflow) |
-| `std.gpu` | CUDA host types (`Device Stream Buf Launch Grid1 Grid2`, `Error`, `probe()`) and the kernel-side types and ops (witnesses `Thread1 Thread2`, `In Out AtomicOut Shared Tile Tile2 WarpMask`, warp and block reductions and shuffles, `fast_*` math); the rules are contracts/gpu-lang.md |
+| `std.gpu` | CUDA host types (`Device Stream Buf Launch Grid1 Grid2`, `Error`, `probe()`) using owned `DeviceMem`, `StreamBox`, and `StreamLock`, and the kernel-side types and ops (witnesses `Thread1 Thread2`, `In Out AtomicOut Shared Tile Tile2 WarpMask`, warp and block reductions and shuffles, `fast_*` math); the rules are contracts/gpu-lang.md |
 | `std.pow10` | generated 128-bit power-of-ten table shared by fmt and num |
 
 ## What the containers promise

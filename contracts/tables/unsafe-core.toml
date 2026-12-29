@@ -92,7 +92,6 @@ files = [
     "std/hash.stv",
     "std/mem.stv",
     "std/path.stv",
-    "std/plat-gpu/os.stv",
     "std/slice.stv",
     "std/slots.stv",
     "std/string.stv",
@@ -147,7 +146,6 @@ files = [
     "runtime-wasm/atomic.stv",
     "runtime-wasm/word.stv",
     "std/atomic.stv",
-    "std/plat-gpu/word.stv",
 ]
 default = ["runtime-wasm/atomic.stv", "runtime/atomic.stv", "runtime/word.stv"]
 core = ["runtime/word.stv", "runtime-wasm/word.stv"]
@@ -176,9 +174,6 @@ files = [
     "runtime/thread.stv",
     "runtime-wasm/atomic.stv",
     "runtime-wasm/host.stv",
-    "std/plat-gpu/atomic.stv",
-    "std/plat-gpu/futex.stv",
-    "std/plat-gpu/host.stv",
     "std/sync.stv",
     "runtime/windows/os.stv",
     "runtime/windows/wait.stv",
@@ -343,7 +338,6 @@ files = [
     "runtime/thread.stv",
     "runtime/x86_64/sys.stv",
     "runtime-wasm/os.stv",
-    "std/plat-gpu/os.stv",
     "std/process.stv",
     "runtime/windows/clock.stv",
     "runtime/windows/errors.stv",
@@ -358,7 +352,7 @@ files = [
     "runtime/windows/files_console.stv",
     "runtime/windows/paths.stv",
 ]
-default = ["runtime/macos/aarch64/sys.stv", "runtime/macos/child.stv", "runtime/macos/files.stv", "runtime/macos/fscall.stv", "runtime/macos/os.stv", "runtime/macos/proc.stv", "runtime/macos/wait.stv", "runtime/none/aarch64/sys.stv", "runtime/none/os.stv", "runtime/os.stv", "runtime/windows/aarch64/cpu.stv", "runtime/windows/child.stv", "runtime/windows/clock.stv", "runtime/windows/errors.stv", "runtime/windows/files.stv", "runtime/windows/files_console.stv", "runtime/windows/handles.stv", "runtime/windows/mem.stv", "runtime/windows/os.stv", "runtime/windows/paths.stv", "runtime/windows/proc.stv", "runtime/windows/wait.stv", "runtime/x86_64/sys.stv", "std/plat-gpu/os.stv"]
+default = ["runtime/macos/aarch64/sys.stv", "runtime/macos/child.stv", "runtime/macos/files.stv", "runtime/macos/fscall.stv", "runtime/macos/os.stv", "runtime/macos/proc.stv", "runtime/macos/wait.stv", "runtime/none/aarch64/sys.stv", "runtime/none/os.stv", "runtime/os.stv", "runtime/windows/aarch64/cpu.stv", "runtime/windows/child.stv", "runtime/windows/clock.stv", "runtime/windows/errors.stv", "runtime/windows/files.stv", "runtime/windows/files_console.stv", "runtime/windows/handles.stv", "runtime/windows/mem.stv", "runtime/windows/os.stv", "runtime/windows/paths.stv", "runtime/windows/proc.stv", "runtime/windows/wait.stv", "runtime/x86_64/sys.stv"]
 core = []
 sites = 294
 lines = 311
@@ -381,7 +375,6 @@ files = [
     "runtime/x86_64/cpu.stv",
     "runtime-wasm/cpu.stv",
     "runtime-wasm/start.stv",
-    "std/plat-gpu/start.stv",
     "runtime/windows/aarch64/ctx.stv",
     "runtime/windows/start.stv",
     "runtime/windows/x86_64/ctx.stv",
@@ -529,12 +522,31 @@ theorems = []
 assumes = []
 
 [[primitive]]
+name = "stream"
+contract = "A stream record lives while its count is above 0, and its state is touched only under its lock."
+files = ["std/gpu.stv"]
+core = ["std/gpu.stv"]
+sites = 12
+lines = 20
+outside = false
+basis = "lean"
+theorems = [
+    "Core/Stream.retain_preserves_live",
+    "Core/Stream.release_frees_at_most_once",
+    "Core/Stream.live_handle_never_reads_freed",
+    "Core/Stream.lock_serializes_state",
+    "Core/Stream.poison_retires_in_range",
+]
+assumes = []
+
+[[primitive]]
 name = "gpu"
 contract = "The driver and the device touch only the memory that a call names."
-files = ["runtime-wasm/gpu_driver.stv", "runtime-wasm/gpu_launch.stv"]
+files = ["runtime/gpu_driver.stv", "runtime/gpu_launch.stv", "runtime/gpu_module.stv", "runtime-wasm/gpu_driver.stv", "runtime-wasm/gpu_launch.stv", "std/gpu.stv"]
+default = ["std/gpu.stv"]
 core = []
-sites = 6
-lines = 6
+sites = 80
+lines = 120
 outside = true
 basis = "assumption"
 theorems = []
@@ -547,24 +559,6 @@ files = ["compiler/"]
 core = []
 sites = 255
 lines = 618
-outside = false
-basis = "author"
-theorems = []
-assumes = []
-
-[[primitive]]
-name = "gpu-host"
-contract = "Nobody has sorted these markers yet: each text is a promise of its own."
-files = [
-    "runtime/gpu_driver.stv",
-    "runtime/gpu_launch.stv",
-    "runtime/gpu_module.stv",
-    "runtime/gpu_probe.stv",
-    "std/gpu.stv",
-]
-core = []
-sites = 261
-lines = 704
 outside = false
 basis = "author"
 theorems = []
@@ -624,23 +618,6 @@ assumes = []
     "sort_u32_by_key_raw number base",
 ]
 "runtime-gpu/core/src/alloc_core.stv" = ["AllocCore.init number heap_base"]
-"runtime-gpu/gpu_driver.stv" = [
-    "mem_free number dptr",
-    "memcpy_dtoh number dst_host",
-    "memcpy_dtoh number src_dev",
-    "memcpy_dtoh_async number dst_host",
-    "memcpy_dtoh_async number src_dev",
-    "memcpy_htod number dst_dev",
-    "memcpy_htod number src_host",
-    "memcpy_htod_async number dst_dev",
-    "memcpy_htod_async number src_host",
-    "memset_d8 number dst_dev",
-]
-"runtime-gpu/gpu_launch.stv" = [
-    "free_error_record number dptr",
-    "read_error_record number dptr",
-    "reset_error_record number dptr",
-]
 "runtime-gpu/shim/src/mem.stv" = ["StagingBuffer.alloc index size"]
 "runtime-gpu/shim/src/ops_fs.stv" = [
     "dispatch_fs_worker number slot_addr",
@@ -699,29 +676,6 @@ assumes = []
     "q_store64 number addr",
     "run_task pointer t",
 ]
-"runtime/gpu_driver.stv" = [
-    "memcpy_dtoh text",
-    "memcpy_dtoh_async text",
-    "memcpy_htod text",
-    "memcpy_htod_async text",
-    "memset_d8 text",
-]
-"runtime/gpu_launch.stv" = [
-    "free_error_record number dptr",
-    "read_error_record number dptr",
-    "reset_error_record number dptr",
-]
-"runtime/gpu_module.stv" = ["resolve_func_log pointer desc", "site_at pointer desc"]
-"runtime/gpu_probe.stv" = ["env_matches_visible_devices number entry"]
-"std/gpu.stv" = [
-    "Device.alloc_raw number host_ptr",
-    "Stream.async_copy number dptr",
-    "Stream.async_copy number host_ptr",
-    "retire_dropped_seq pointer inner",
-    "stream_release pointer inner",
-    "stream_retain pointer inner",
-    "string_from_raw number ptr",
-]
 
 [known_paths]
 absent = [
@@ -730,11 +684,9 @@ absent = [
     "runtime.start.windows_entry",
     "runtime.start.windows_fault",
 ]
-runtime = ["runtime.atomic.lock_word", "runtime.atomic.unlock_word", "runtime.start.c_entry"]
+runtime = ["runtime.start.c_entry"]
 runtime-gpu = ["runtime.gpu.start.entry", "runtime.thread.run_queued"]
 runtime-wasm = [
-    "runtime.atomic.lock_word",
-    "runtime.atomic.unlock_word",
     "runtime.panic.stave_last_panic_len",
     "runtime.panic.stave_last_panic_ptr",
     "runtime.start.entry_wasm",

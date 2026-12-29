@@ -18,7 +18,7 @@ The GPU program device runtime, written in Stave (`name = "runtime"`, `kind = "l
 | `runtime.state` | `state.stv` | Device runtime `State` and per-thread/per-warp `Block` table |
 | `runtime.cpu` | `cpu.stv` | Feature word reporting `CUDA` (`1 << 23`) |
 | `runtime.config` | `config.stv` | Stack constants matching `runtime.config` |
-| `runtime.gpu_*` | `gpu_{driver,launch,module,probe}.stv` | Device-side `std.gpu` support (`CUDA_SUCCESS` on device 0, device heap alloc/copy, `ErrorRecord` decode) |
+| `runtime.gpu_*` | `gpu_{driver,launch,module,probe}.stv` | Device-side `std.gpu` support (`CUDA_SUCCESS` on device 0, typed `DeviceMem` device heap alloc/copy in `gpu_driver`, `ErrorRecord` decode) |
 | `core/` | `core/src/*.stv` | Pure-Stave wire layouts, `AllocCore`, and `QueueCore` shared between `runtime-gpu` and CPU unit tests (`tests/`) |
 
 ## Host Channel & Memory Rules
@@ -26,3 +26,4 @@ The GPU program device runtime, written in Stave (`name = "runtime"`, `kind = "l
 - Device polls device memory only (`ReplySlot.reply_seq` and `ControlBlock.stop` via `ld.acquire.sys` with `nanosleep` backoff capped at 20 us).
 - Device writes mapped host `ReqSlot` payloads and commits with `st.release.sys` on `req_seq`.
 - Buffers outside the global device heap range (`heap_base..heap_base+heap_max`) are transparently routed through `inline_out` or temporary heap bounce buffers so host DMA (`cuMemcpyHtoD`/`cuMemcpyDtoH`) never receives `.local` stack or `.rodata` pointers.
+- `runtime-gpu` provides `plat.{word,atomic,futex,host,start,os}` directly for `std` on `gpu-sm86`, and `gpu_driver` exposes typed `DeviceMem`.
