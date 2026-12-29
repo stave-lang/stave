@@ -4,6 +4,7 @@ import runtime.panic;
 import std.bytes;
 import std.core;
 import std.mem;
+import std.slice;
 import std.slots;
 
 pub struct AllocError {}
@@ -165,14 +166,7 @@ impl<T: view> Vec<T> {
 
     pub fn swap(&mut self, i: usize, j: usize) {
         if i >= self.len || j >= self.len { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
-        if i == j { return; }
-        let a = mem.at(self.ptr, i);
-        let b = mem.at(self.ptr, j);
-        unsafe("slots: i != j, both below len: two slots that hold values, each moved out and refilled") {
-            let x = a.read();
-            a.write(b.read());
-            b.write(x);
-        }
+        let _ = slice.swap(self.as_mut_slice(), i, j);
     }
 
     pub fn swap_remove(&mut self, i: usize) -> T from copy self {
@@ -205,18 +199,21 @@ impl<T: view> Vec<T> {
     }
 
     pub fn get(&self, i: usize) -> Option<&T> from self {
-        if i >= self.len { return Option.None; }
-        return Option.Some(unsafe("i < len: an initialized element owned by self") &*mem.at(self.ptr, i));
+        let s = self.as_slice();
+        if i >= s.len() { return Option.None; }
+        return Option.Some(&s[i]);
     }
 
     pub fn get_ref(&self, i: usize) -> &T from self {
-        if i >= self.len { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
-        return unsafe("i < len: an initialized element owned by self") &*mem.at(self.ptr, i);
+        let s = self.as_slice();
+        if i >= s.len() { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
+        return &s[i];
     }
 
     pub fn get_mut(&mut self, i: usize) -> &mut T from self {
-        if i >= self.len { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
-        return unsafe("i < len: an initialized element owned exclusively through self") &mut *mem.at(self.ptr, i);
+        let s = self.as_mut_slice();
+        if i >= s.len() { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
+        return &mut s[i];
     }
 
     pub fn spare_ptr(&mut self) -> *mut T {

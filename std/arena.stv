@@ -91,9 +91,9 @@ impl Arena {
     }
 
     pub fn alloc<T: Copy>(&self, v: T) -> &mut T from self {
-        let p = self.take::<T>(1);
-        if (p as usize) == 0 { oom(); }
-        return unsafe("take gave this slot out here, once; reset needs &mut self") slots.shared(self, p, 1).one(v);
+        let s = self.slots::<T>(1);
+        if s.room() == 0 { oom(); }
+        return s.one(v);
     }
 
     pub fn alloc_slice<T: Copy>(&self, n: usize, v: T) -> &mut [T] from self {

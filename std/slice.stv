@@ -3147,8 +3147,7 @@ fn insertion_sort<T: view>(xs: &mut [T], less: fn(&T, &T) -> bool) {
     while i < n {
         let mut j = i;
         while j > 0 && less(&xs[j], &xs[j - 1]) {
-            let p = mem.slice_ptr_mut(xs);
-            unsafe("slots: xs[j] and xs[j - 1] were tested just above: two separate elements of xs") { mem.swap(&mut *mem.at(p, j), &mut *mem.at(p, j -% 1)); }
+            let _ = swap(xs, j, j - 1);
             j = j - 1;
         }
         i = i + 1;
@@ -3205,8 +3204,7 @@ fn partition<T: view>(xs: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> bo
         while i <= j && less(&xs[i], &xs[lo]) { i = i + 1; }
         while i <= j && less(&xs[lo], &xs[j]) { j = j - 1; }
         if i >= j { break; }
-        let p = mem.slice_ptr_mut(xs);
-        unsafe("slots: i < j, and the second loop ends with i <= j only after it tested xs[j]: two separate elements of xs") { mem.swap(&mut *mem.at(p, i), &mut *mem.at(p, j)); }
+        let _ = swap(xs, i, j);
         i = i + 1;
         j = j - 1;
     }

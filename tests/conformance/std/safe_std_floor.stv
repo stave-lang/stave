@@ -1,0 +1,94 @@
+//~ STDOUT safe_std_floor.stdout
+import std.arena;
+import std.core;
+import std.io;
+import std.map;
+import std.slice;
+import std.slots;
+import std.string;
+import std.vec;
+
+fn read_vec(v: &vec.Vec<i32>, i: usize) -> i32 without(alloc) {
+    return match v.get(i) {
+        Option.Some(p) => *p,
+        Option.None => -1,
+    };
+}
+
+fn lt_str(a: &string.String, b: &string.String) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let n = if ab.len() < bb.len() then ab.len() else bb.len();
+    for i in 0..n {
+        if ab[i] != bb[i] { return ab[i] < bb[i]; }
+    }
+    return ab.len() < bb.len();
+}
+
+fn lt_ref(a: &&i32, b: &&i32) -> bool {
+    return **a < **b;
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<i32>.new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    let g1 = read_vec(&v, 1);
+    let g9 = read_vec(&v, 9);
+    let r2 = *v.get_ref(2);
+    *v.get_mut(0) = 99;
+    v.swap(0, 2);
+    v.swap(1, 1);
+    let v_ok = g1 == 20 && g9 == -1 && r2 == 30 && *v.get_ref(0) == 30 && *v.get_ref(1) == 20 && *v.get_ref(2) == 99;
+
+    let mut words = vec.Vec::<string.String>.new();
+    let raw: [&str; 20] = [
+        "pear", "apple", "fig", "banana", "cherry",
+        "date", "elderberry", "apricot", "grape", "kiwi",
+        "lemon", "mango", "nectarine", "orange", "plum",
+        "quince", "raspberry", "berry", "melon", "lime",
+    ];
+    for i in 0..raw.len() {
+        words.push(string.String.from_str(raw[i]));
+    }
+    slice.sort_by(words.as_mut_slice(), lt_str);
+    let s_drop_ok = slice.is_sorted_by(words.as_slice(), lt_str)
+        && words[0].as_str().eq("apple")
+        && words[19].as_str().eq("raspberry");
+
+    let n1: i32 = 42;
+    let n2: i32 = 7;
+    let n3: i32 = 19;
+    let mut refs: [&i32; 3] = [&n1, &n2, &n3];
+    slice.sort_by(&mut refs, lt_ref);
+    let s_view_ok = *refs[0] == 7 && *refs[1] == 19 && *refs[2] == 42;
+
+    let mut sv = vec.Vec::<i32>.with_capacity(4);
+    let mut one_val: i32 = 0;
+    sv.append_by(1, fn(s: slots.Slots<i32>) -> slots.Slots<i32> {
+        let (a, b) = s.split(0);
+        let p = b.one(123);
+        *p = 456;
+        one_val = *p;
+        return a;
+    });
+    let one_ok = sv.len() == 0 && one_val == 456;
+
+    let a = arena.Arena.new(64);
+    let x = a.alloc(77i64);
+    *x = *x + 3;
+    let y = a.alloc(5u8);
+    let arena_ok = *x == 80 && *y == 5;
+
+    let mut m = map.HashMap::<i32, i32>.new();
+    for i in 1i32..10 {
+        let _ = m.insert(i, i * 10);
+    }
+    let mut sum: i32 = 0;
+    m.for_each(fn(_k: &i32, val: &i32) { sum = sum + *val; });
+    let map_ok = sum == 450;
+
+    io.print(f"{v_ok} {s_drop_ok} {s_view_ok} {one_ok} {arena_ok} {map_ok}\n");
+    return 0;
+}
