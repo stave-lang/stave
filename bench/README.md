@@ -80,7 +80,7 @@ Columns (wall clock of the whole process, median of `--runs`, default 5):
 
 Every compile column produces a runnable executable: C times include the system linker, Stave
 writes the ELF itself. Stave times include compiling `std` and `runtime` (about 20,000 lines;
-a hello world takes 37 ms on all threads and 50 ms on one), which every Stave build does.
+a hello world takes 36 ms on all threads and 48 ms on one), which every Stave build does.
 
 ## Why two compile columns
 
@@ -120,8 +120,8 @@ flags above.
   `--release` lowers only what `main` reaches, reads each slice's address and length once,
   keeps values that cross blocks in registers,
   folds addresses into loads and stores, puts cold code last, and packs the image. It
-  inlines small functions, but does not hoist loop-invariant code or build vector code from
-  scalar loops, so it is expected to lose to `-O2`, and it does.
+  inlines small functions and moves arithmetic on unchanged values out of loops, but does not
+  build vector code from scalar loops, so it is expected to lose to `-O2`, and it does.
 - Stave binaries are large: statically linked, with the runtime and its panic reports in every
   program. C binaries are dynamically linked, so their sizes exclude libc.
 - The corpus run time measures calls and branches more than arithmetic; the kernels measure
