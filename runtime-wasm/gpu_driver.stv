@@ -21,14 +21,26 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
 pub const CU_JIT_ERROR_LOG_BUFFER: u32 = 5;
 pub const CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: u32 = 6;
 
-pub fn dl_supported() -> bool { return false; }
-
-pub unsafe("src is 0 or a valid NUL-terminated C string readable for the copy")
-fn copy_cstr(dst: &mut [u8], src: usize) -> usize {
-    let _ = dst;
-    let _ = src;
-    return 0;
+pub struct DeviceMem {
+    dptr: u64,
+    bytes: usize,
 }
+
+impl DeviceMem {
+    pub fn none() -> DeviceMem {
+        return DeviceMem.{ dptr: 0, bytes: 0 };
+    }
+
+    pub fn dptr(&self) -> u64 {
+        return self.dptr;
+    }
+
+    pub fn len(&self) -> usize {
+        return self.bytes;
+    }
+}
+
+pub fn dl_supported() -> bool { return false; }
 
 pub fn ensure_probe_loaded(err_buf: &mut [u8], err_len: &mut usize) -> bool {
     let _ = err_buf;
@@ -100,51 +112,68 @@ pub fn ensure_ctx(ctx: usize, ctx_id: u64) -> i32 {
     return CUDA_ERROR_NO_DEVICE;
 }
 
-pub fn mem_alloc(dptr_out: &mut u64, bytes: usize) -> i32 {
-    *dptr_out = 0;
+pub fn mem_alloc(out: &mut DeviceMem, bytes: usize) -> i32 {
+    *out = DeviceMem.none();
     let _ = bytes;
     return CUDA_ERROR_NO_DEVICE;
 }
 
-pub fn mem_free(dptr: u64) -> i32 {
-    let _ = dptr;
+pub fn mem_free(mem: DeviceMem) -> i32 {
+    let _ = mem;
     return CUDA_ERROR_NO_DEVICE;
 }
 
-pub fn memcpy_htod(dst_dev: u64, src_host: usize, bytes: usize) -> i32 {
-    let _ = dst_dev;
-    let _ = src_host;
-    let _ = bytes;
+pub fn memcpy_htod<T: Flat>(dst: &mut DeviceMem, src: &[T]) -> i32 {
+    let esz = size_of::<T>();
+    if esz > 0 && src.len() > 0xFFFF_FFFF_FFFF_FFFF / esz {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if src.len() *% esz != dst.bytes {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return CUDA_ERROR_NO_DEVICE;
 }
 
-pub fn memcpy_dtoh(dst_host: usize, src_dev: u64, bytes: usize) -> i32 {
-    let _ = dst_host;
-    let _ = src_dev;
-    let _ = bytes;
+pub fn memcpy_dtoh<T: Flat>(dst: &mut [T], src: &DeviceMem) -> i32 {
+    let esz = size_of::<T>();
+    if esz > 0 && dst.len() > 0xFFFF_FFFF_FFFF_FFFF / esz {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if dst.len() *% esz != src.bytes {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return CUDA_ERROR_NO_DEVICE;
 }
 
-pub fn memcpy_htod_async(dst_dev: u64, src_host: usize, bytes: usize, stream: usize) -> i32 {
-    let _ = dst_dev;
-    let _ = src_host;
-    let _ = bytes;
+pub unsafe("src stays live and unmodified until stream is synchronized")
+fn memcpy_htod_async<T: Flat>(dst: &mut DeviceMem, src: &[T], stream: usize) -> i32 {
     let _ = stream;
+    let esz = size_of::<T>();
+    if esz > 0 && src.len() > 0xFFFF_FFFF_FFFF_FFFF / esz {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if src.len() *% esz != dst.bytes {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return CUDA_ERROR_NO_DEVICE;
 }
 
-pub fn memcpy_dtoh_async(dst_host: usize, src_dev: u64, bytes: usize, stream: usize) -> i32 {
-    let _ = dst_host;
-    let _ = src_dev;
-    let _ = bytes;
+pub unsafe("dst stays live and unaliased until stream is synchronized")
+fn memcpy_dtoh_async<T: Flat>(dst: &mut [T], src: &DeviceMem, stream: usize) -> i32 {
     let _ = stream;
+    let esz = size_of::<T>();
+    if esz > 0 && dst.len() > 0xFFFF_FFFF_FFFF_FFFF / esz {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if dst.len() *% esz != src.bytes {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return CUDA_ERROR_NO_DEVICE;
 }
 
-pub fn memset_d8(dst_dev: u64, val: u8, bytes: usize) -> i32 {
-    let _ = dst_dev;
+pub fn memset_d8(dst: &mut DeviceMem, val: u8) -> i32 {
+    let _ = dst;
     let _ = val;
-    let _ = bytes;
     return CUDA_ERROR_NO_DEVICE;
 }
 

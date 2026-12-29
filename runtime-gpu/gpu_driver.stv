@@ -7,6 +7,7 @@
 import runtime.alloc;
 import runtime.atomic;
 import runtime.gpu.channel;
+import std.bytes;
 
 pub const CUDA_SUCCESS: i32 = 0;
 pub const CUDA_ERROR_INVALID_VALUE: i32 = 1;
@@ -30,28 +31,29 @@ pub const CU_JIT_ERROR_LOG_BUFFER: u32 = 5;
 pub const CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: u32 = 6;
 
 const DEV_MEM_ALIGN: usize = 256;
-const DEV_MEM_PAD: usize = 256;
 static mut NEXT_STREAM_ID: u64 = 1;
+
+pub struct DeviceMem {
+    dptr: u64,
+    bytes: usize,
+}
+
+impl DeviceMem {
+    pub fn none() -> DeviceMem {
+        return DeviceMem.{ dptr: 0, bytes: 0 };
+    }
+
+    pub fn dptr(&self) -> u64 {
+        return self.dptr;
+    }
+
+    pub fn len(&self) -> usize {
+        return self.bytes;
+    }
+}
 
 pub fn dl_supported() -> bool {
     return false;
-}
-
-pub unsafe("src is 0 or a valid NUL-terminated C string readable for the copy")
-fn copy_cstr(dst: &mut [u8], src: usize) -> usize {
-    if src == 0 || dst.len() == 0 {
-        return 0;
-    }
-    let mut i: usize = 0;
-    while i < dst.len() {
-        let ch = unsafe("src points to a NUL-terminated C string (caller)") *((src + i) as *const u8);
-        if ch == 0 {
-            break;
-        }
-        dst[i] = ch;
-        i = i + 1;
-    }
-    return i;
 }
 
 pub fn ensure_probe_loaded(err_buf: &mut [u8], err_len: &mut usize) -> bool {
@@ -94,8 +96,7 @@ pub fn device_get_name(buf: &mut [u8], cu_dev: i32) -> i32 {
     if cu_dev != 0 {
         return CUDA_ERROR_INVALID_DEVICE;
     }
-    let name = "NVIDIA GPU (gpu-sm86)";
-    let nb = unsafe("&str and &[u8] share (ptr, len)") *(&name as *const &str as *const &[u8]);
+    let nb = bytes.of_str("NVIDIA GPU (gpu-sm86)");
     let n = if buf.len() > 0 then (if nb.len() < buf.len() then nb.len() else buf.len() - 1) else 0;
     for i in 0..n {
         buf[i] = nb[i];
@@ -166,83 +167,93 @@ pub fn ensure_ctx(ctx: usize, ctx_id: u64) -> i32 {
     return CUDA_SUCCESS;
 }
 
-pub fn mem_alloc(dptr_out: &mut u64, bytes: usize) -> i32 {
-    *dptr_out = 0;
-    let total = if bytes <= 0xFFFF_FFFF_FFFF_FFFF - DEV_MEM_PAD then bytes + DEV_MEM_PAD else 0;
-    if total == 0 {
-        return CUDA_ERROR_OUT_OF_MEMORY;
+pub fn mem_alloc(out: &mut DeviceMem, bytes: usize) -> i32 {
+    *out = DeviceMem.none();
+    if bytes == 0 {
+        return CUDA_SUCCESS;
     }
-    let p = alloc.try_alloc(total, DEV_MEM_ALIGN);
+    let p = alloc.try_alloc(bytes, DEV_MEM_ALIGN);
     if (p as usize) == 0 {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    let base = p as usize;
-    unsafe("base..base+DEV_MEM_PAD lies inside the freshly allocated block") {
-        *((base + DEV_MEM_PAD - 8) as *mut usize) = total;
-    }
-    *dptr_out = (base + DEV_MEM_PAD) as u64;
+    *out = DeviceMem.{ dptr: p as usize as u64, bytes: bytes };
     return CUDA_SUCCESS;
 }
 
-pub fn mem_free(dptr: u64) -> i32 {
-    if dptr == 0 {
+pub fn mem_free(mem: DeviceMem) -> i32 {
+    if mem.dptr == 0 || mem.bytes == 0 {
         return CUDA_SUCCESS;
     }
-    let user = dptr as usize;
-    let base = user - DEV_MEM_PAD;
-    let total = unsafe("mem_alloc stored total bytes at user - 8") *((user - 8) as *const usize);
-    unsafe("base was allocated by mem_alloc with total and DEV_MEM_ALIGN") {
-        alloc.free(base as *mut u8, total, DEV_MEM_ALIGN);
+    unsafe("mem.dptr was allocated by mem_alloc with mem.bytes and DEV_MEM_ALIGN") {
+        alloc.free(mem.dptr as usize as *mut u8, mem.bytes, DEV_MEM_ALIGN);
     }
     return CUDA_SUCCESS;
 }
 
-pub fn memcpy_htod(dst_dev: u64, src_host: usize, bytes: usize) -> i32 {
-    if bytes == 0 {
-        return CUDA_SUCCESS;
-    }
-    if dst_dev == 0 || src_host == 0 {
+pub fn memcpy_htod<T: Flat>(dst: &mut DeviceMem, src: &[T]) -> i32 {
+    let esz = size_of::<T>();
+    if esz > 0 && src.len() > 0xFFFF_FFFF_FFFF_FFFF / esz {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    unsafe("dst_dev and src_host are live device-heap ranges on gpu-sm86") {
-        alloc.copy_bytes((dst_dev as usize) as *mut u8, src_host as *const u8, bytes);
-    }
-    return CUDA_SUCCESS;
-}
-
-pub fn memcpy_dtoh(dst_host: usize, src_dev: u64, bytes: usize) -> i32 {
-    if bytes == 0 {
-        return CUDA_SUCCESS;
-    }
-    if dst_host == 0 || src_dev == 0 {
+    if src.len() *% esz != dst.bytes {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    unsafe("dst_host and src_dev are live device-heap ranges on gpu-sm86") {
-        alloc.copy_bytes(dst_host as *mut u8, (src_dev as usize) as *const u8, bytes);
+    if dst.bytes == 0 {
+        return CUDA_SUCCESS;
+    }
+    if dst.dptr == 0 || src.len() == 0 {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    let p = &src[0] as *const T as *const u8;
+    unsafe("dst holds dst.bytes allocated device bytes and src has dst.bytes readable bytes") {
+        alloc.copy_bytes(dst.dptr as usize as *mut u8, p, dst.bytes);
     }
     return CUDA_SUCCESS;
 }
 
-pub fn memcpy_htod_async(dst_dev: u64, src_host: usize, bytes: usize, stream: usize) -> i32 {
+pub fn memcpy_dtoh<T: Flat>(dst: &mut [T], src: &DeviceMem) -> i32 {
+    let esz = size_of::<T>();
+    if esz > 0 && dst.len() > 0xFFFF_FFFF_FFFF_FFFF / esz {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if dst.len() *% esz != src.bytes {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if src.bytes == 0 {
+        return CUDA_SUCCESS;
+    }
+    if src.dptr == 0 || dst.len() == 0 {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    let p = &mut dst[0] as *mut T as *mut u8;
+    unsafe("dst has src.bytes writable bytes and src holds src.bytes allocated device bytes") {
+        alloc.copy_bytes(p, src.dptr as usize as *const u8, src.bytes);
+    }
+    return CUDA_SUCCESS;
+}
+
+pub unsafe("src stays live and unmodified until stream is synchronized")
+fn memcpy_htod_async<T: Flat>(dst: &mut DeviceMem, src: &[T], stream: usize) -> i32 {
     let _ = stream;
-    return memcpy_htod(dst_dev, src_host, bytes);
+    return memcpy_htod(dst, src);
 }
 
-pub fn memcpy_dtoh_async(dst_host: usize, src_dev: u64, bytes: usize, stream: usize) -> i32 {
+pub unsafe("dst stays live and unaliased until stream is synchronized")
+fn memcpy_dtoh_async<T: Flat>(dst: &mut [T], src: &DeviceMem, stream: usize) -> i32 {
     let _ = stream;
-    return memcpy_dtoh(dst_host, src_dev, bytes);
+    return memcpy_dtoh(dst, src);
 }
 
-pub fn memset_d8(dst_dev: u64, val: u8, bytes: usize) -> i32 {
-    if bytes == 0 {
+pub fn memset_d8(dst: &mut DeviceMem, val: u8) -> i32 {
+    if dst.bytes == 0 {
         return CUDA_SUCCESS;
     }
-    if dst_dev == 0 {
+    if dst.dptr == 0 {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    let base = dst_dev as usize;
-    for i in 0..bytes {
-        unsafe("base..base+bytes is valid allocated device memory") {
+    let base = dst.dptr as usize;
+    for i in 0..dst.bytes {
+        unsafe("base..base+dst.bytes is valid allocated device memory") {
             *((base + i) as *mut u8) = val;
         }
     }
@@ -315,7 +326,7 @@ fn launch_kernel(
 }
 
 fn copy_str(dst: &mut [u8], s: &str) -> usize {
-    let b = unsafe("&str and &[u8] share (ptr, len)") *(&s as *const &str as *const &[u8]);
+    let b = bytes.of_str(s);
     let n = if b.len() < dst.len() then b.len() else dst.len();
     for i in 0..n {
         dst[i] = b[i];
