@@ -1,0 +1,55 @@
+//~ EXIT 0
+//~ STDOUT slots_one.stdout
+import std.arena;
+import std.core;
+import std.io;
+import std.mem;
+import std.slots;
+import std.vec;
+
+struct Part { n: u64 }
+impl core.Drop for Part {
+    fn drop(&mut self) {
+        let n = self.n;
+        io.print(f"drop {n}\n");
+    }
+}
+
+struct Mark {}
+impl core.Drop for Mark {
+    fn drop(&mut self) { io.print("drop mark\n"); }
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<Part>.with_capacity(4);
+    v.append_by(4, fn(s: slots.Slots<Part>) -> slots.Slots<Part> {
+        let (a, b) = s.split(1);
+        let mut kept = a;
+        let mut rest = b;
+        let _ = kept.put(Part.{ n: 1 });
+        let _ = rest.put(Part.{ n: 2 });
+        let _ = rest.put(Part.{ n: 3 });
+        let p = rest.one(Part.{ n: 4 });
+        let first = p.n;
+        io.print(f"one {first}\n");
+        let old = mem.replace(p, Part.{ n: 5 });
+        let (was, now) = (old.n, p.n);
+        io.print(f"was {was} now {now}\n");
+        return kept;
+    });
+    let n = v.len();
+    io.print(f"len {n}\n");
+    let mut marks = vec.Vec::<Mark>.with_capacity(1);
+    marks.append_by(1, fn(s: slots.Slots<Mark>) -> slots.Slots<Mark> {
+        let (a, b) = s.split(0);
+        *b.one(Mark.{}) = Mark.{};
+        return a;
+    });
+    let a = arena.Arena.new(16);
+    let x = a.alloc(7u64);
+    let y = a.alloc(8u64);
+    *x = *x + 10;
+    let (xv, yv, used) = (*x, *y, a.used());
+    io.print(f"{xv} {yv} {used}\n");
+    return 0;
+}
