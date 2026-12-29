@@ -128,6 +128,43 @@ test fn unrolled_loads_become_one() {
     check(unrolled(4, "t8", LITTLE, SUM), 1, 0, "sums without a carry");
 }
 
+fn parts_first(n: u32, more: u32, ty: &str) -> read.Loaded {
+    let mut t = Text.new();
+    let head = f"fn @0 app.f(t4) -> {ty} \{\nb0(%0: t4):\n";
+    t.b.push_str(&head);
+    t.n = 1;
+    let p = t.put("slice.ptr t5 %0");
+    let l = t.put("slice.len t0 %0");
+    let m = n + more;
+    let c = t.put(&f"lt t2 %{l} {m}");
+    t.line(&f"cbr %{c} b1() b2()\nb1():\n  ret 0\nb2():");
+    let mut parts = vec.Vec::<u32>.new();
+    for k in 0..m {
+        t.line(&f"check.bounds () {k} %{l} !0");
+        let a = t.put(&f"addr.elem t6 %{p} {k}");
+        let x = t.put(&f"load t1 %{a}");
+        if k >= n { continue; }
+        let z = t.put(&f"cast {ty} %{x}");
+        let by = k * 8;
+        parts.push(if k == 0 then z else t.put(&f"shl {ty} %{z} {by} !0"));
+    }
+    let mut acc = parts.as_slice()[0];
+    for k in 1..parts.len() {
+        let part = parts.as_slice()[k];
+        acc = t.put(&f"or {ty} %{acc} %{part}");
+    }
+    t.line(&f"ret %{acc}\n\}");
+    return finished(t);
+}
+
+test fn loads_before_the_join_stay_whole() {
+    check(parts_first(2, 0, "t8"), 1, 0, "two bytes in a u32");
+    check(parts_first(2, 2, "t8"), 3, 0, "two bytes in a u32 with two more loads before the join");
+    check(parts_first(2, 6, "t9"), 7, 0, "two bytes in a u64 with six more loads before the join");
+    check(parts_first(4, 4, "t9"), 5, 0, "four bytes in a u64 with four more loads before the join");
+    check(parts_first(4, 1, "t8"), 2, 0, "four bytes with one more load before the join");
+}
+
 test fn loads_that_stay() {
     check(unrolled(2, "t8", LITTLE, WRITE), 2, 0, "a write between the loads");
     check(unrolled(4, "t8", LITTLE, WRITE), 3, 0, "the two bytes before the write become one load");

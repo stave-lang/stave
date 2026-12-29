@@ -22,6 +22,8 @@ struct Hit {
     addr: u32,
     dead_lo: u32,
     dead_n: u32,
+    vals: [u32; 3],
+    slots: [u32; 3],
 }
 
 impl Copy for Hit {}
@@ -265,7 +267,7 @@ impl Find {
             if !baudit.never_writes(m.ins_op.as_slice()[k as usize]) { return false; }
         }
         let low = if step == 1 then at[0] else at[n - 1];
-        self.hits.push(Hit.{ f: self.f as% u32, root: i, bytes: n as% u8, swap: step != 1, addr: m.opnd_id.as_slice()[m.ins_opnd_lo.as_slice()[low as usize] as usize], dead_lo: 0, dead_n: 0 });
+        self.hits.push(Hit.{ f: self.f as% u32, root: i, bytes: n as% u8, swap: step != 1, addr: m.opnd_id.as_slice()[m.ins_opnd_lo.as_slice()[low as usize] as usize], dead_lo: 0, dead_n: 0, vals: [NONE; 3], slots: [NONE; 3] });
         return true;
     }
 
@@ -289,9 +291,18 @@ impl Find {
                     let d = self.dead.as_slice()[j];
                     self.taken.as_mut_slice()[(d - lo) as usize] = true;
                 }
-                let h = self.hits.len() - 1;
-                self.hits.as_mut_slice()[h].dead_lo = mark as% u32;
-                self.hits.as_mut_slice()[h].dead_n = (self.dead.len() - mark) as% u32;
+                let last = self.hits.len() - 1;
+                let h = &mut self.hits.as_mut_slice()[last];
+                h.dead_lo = mark as% u32;
+                h.dead_n = (self.dead.len() - mark) as% u32;
+                let mut n: usize = 0;
+                for j in mark..self.dead.len() {
+                    let d = self.dead.as_slice()[j] as usize;
+                    if d == i as usize || n == 3 { continue; }
+                    h.vals[n] = m.ins_res.as_slice()[d];
+                    h.slots[n] = m.ins_opnd_lo.as_slice()[d];
+                    n = n + 1;
+                }
             }
         }
     }
@@ -335,36 +346,27 @@ fn emit(m: &mut model.Module, o: &mut Out, vlo: u32, op: u16, t: u32, v: u32, sl
     o.to = to + 1;
 }
 
-fn write_load(m: &mut model.Module, h: Hit, dead: &[u32], to: usize) -> usize {
+fn write_load(m: &mut model.Module, h: Hit, to: usize) -> usize {
     let root = h.root as usize;
     let whole = m.ins_ty.as_slice()[root];
     let res = m.ins_res.as_slice()[root];
     let mut o = Out.{ to: to, site: NONE, intr: NONE };
-    let mut vals = [NONE; 3];
-    let mut slots = [m.ins_opnd_lo.as_slice()[root]; 4];
-    let mut n: usize = 0;
-    for k in 0..dead.len() {
-        let d = dead[k] as usize;
-        if d == root || n == 3 { continue; }
-        vals[n] = m.ins_res.as_slice()[d];
-        slots[n + 1] = m.ins_opnd_lo.as_slice()[d];
-        n = n + 1;
-    }
+    let slot = m.ins_opnd_lo.as_slice()[root];
     let w = if h.bytes == 2 then types.W_16 else if h.bytes == 4 then types.W_32 else types.W_64;
     let part = m.types.int(false, w);
     let same = m.types.int_bits(whole) == h.bytes as u32 * 8;
     let t = if same then whole else part;
     let p = m.types.mk_ptr(false, t);
     let vlo = m.fn_val_lo.as_slice()[h.f as usize];
-    emit(m, &mut o, vlo, ops.IR_T_KW_CAST, p, vals[0], slots[0], h.addr);
-    let mut last = if same && !h.swap then res else vals[1];
-    emit(m, &mut o, vlo, ops.IR_T_KW_LOAD, t, last, slots[1], vals[0]);
+    emit(m, &mut o, vlo, ops.IR_T_KW_CAST, p, h.vals[0], slot, h.addr);
+    let mut last = if same && !h.swap then res else h.vals[1];
+    emit(m, &mut o, vlo, ops.IR_T_KW_LOAD, t, last, h.slots[0], h.vals[0]);
     if h.swap {
-        let v = if same then res else vals[2];
-        emit(m, &mut o, vlo, ops.IR_T_KW_BSWAP, t, v, slots[2], last);
+        let v = if same then res else h.vals[2];
+        emit(m, &mut o, vlo, ops.IR_T_KW_BSWAP, t, v, h.slots[1], last);
         last = v;
     }
-    if !same { emit(m, &mut o, vlo, ops.IR_T_KW_CAST, whole, res, slots[3], last); }
+    if !same { emit(m, &mut o, vlo, ops.IR_T_KW_CAST, whole, res, h.slots[2], last); }
     return o.to;
 }
 
@@ -390,7 +392,7 @@ fn apply(m: &mut model.Module, f: usize, hits: &[Hit], dead: &[u32]) {
             let k = hit_at.as_slice()[row - base];
             if k != NONE {
                 let h = hits[k as usize];
-                to = write_load(m, h, &dead[h.dead_lo as usize..(h.dead_lo + h.dead_n) as usize], to);
+                to = write_load(m, h, to);
             } else if !gone.as_slice()[row - base] {
                 if to != row { move_row(m, to, row); }
                 to = to + 1;

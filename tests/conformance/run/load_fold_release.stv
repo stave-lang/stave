@@ -65,6 +65,27 @@ fn sum(xs: &[u64]) -> u64 {
     return s;
 }
 
+fn four(b: &[u8], at: usize) -> u32 {
+    let b0 = b[at] as u32;
+    let b1 = (b[at + 1usize] as u32) << 8u32;
+    let b2 = (b[at + 2usize] as u32) << 16u32;
+    let b3 = (b[at + 3usize] as u32) << 24u32;
+    return b0 | b1 | b2 | b3;
+}
+
+fn low_half(b: &[u8], at: usize) -> u32 {
+    return four(b, at) & 0xffffu32;
+}
+
+fn halves(b: &[u8]) -> u64 {
+    let mut h: u64 = 0;
+    for i in 0..b.len() - 7usize {
+        h = mix(h, low_half(b, i) as u64);
+        h = mix(h, (low_half(b, i + 4usize) ^ four(b, i)) as u64);
+    }
+    return h;
+}
+
 fn main() -> i32 {
     let xs: [u64; 8] = [0, 1, 7, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff, 12345, 99, 1 << 40];
     let ys: [i64; 8] = [0, -1, 7, -9223372036854775807, 9223372036854775807, -12345, 99, 1 << 40];
@@ -75,11 +96,18 @@ fn main() -> i32 {
     let s1 = swap_in(&mut c, 2);
     let small: [u64; 4] = [1, 2, 3, 0x7fff_ffff_ffff_0000];
     let s2 = sum(&small);
+    let mut b: [u8; 16] = [0u8; 16];
+    for i in 0..16usize {
+        b[i] = (i * 17usize + 3usize) as% u8;
+    }
+    let low = low_half(&b, 5usize);
+    let hh = halves(&b);
     io.print(f"ints {ho}\n");
     io.print(f"floats {hf}\n");
     let cv = c.v;
     let cw = c.w;
     io.print(f"swap {s1} {cv} {cw}\n");
     io.print(f"sum {s2}\n");
+    io.print(f"low {low} {hh}\n");
     return 0;
 }
