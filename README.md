@@ -148,7 +148,7 @@ Pre-alpha builds for x86-64 and AArch64 Linux are on the
 runtimes, nothing else needed.
 
 ```sh
-tag=v0.1.0-alpha.6
+tag=v0.1.0-alpha.7
 name=stave-${tag#v}-$(uname -m)-linux
 gh release download $tag --repo stave-lang/stave
 sha256sum -c SHA256SUMS
@@ -176,34 +176,35 @@ tools/ci-step/run.sh check                                # compiler build, test
 
 ## Benchmark
 
-Measured with the v0.1.0-alpha.1 compiler, which is written in Stave and built by itself. One
+Measured with the v0.1.0-alpha.7 compiler, which is written in Stave and built by itself. One
 generated 101,042-line program, written identically in Stave and C99 (same checksum in every
 build), and three small scalar kernels. Milliseconds, wall clock; C at 16 threads = 81 files built
 with `xargs -P 16`, then linked. Details, flags, and caveats: [bench/README.md](bench/README.md).
 
 | compiler | compile, 1 thread | compile, 16 threads | binary, MB | corpus run | nbody | hashmix | sieve |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| stave | 1806 | 490 | 6.2 | 169 | 243 | 279 | 925 |
-| stave --release | 2253 | 559 | 4.4 | 96 | 98 | 141 | 306 |
-| tcc | 83 | 34 | 3.1 | 175 | 331 | 317 | 778 |
-| gcc -O0 | 6432 | 813 | 2.8 | 153 | 305 | 306 | 883 |
-| gcc -O2 | 35698 | 3762 | 1.4 | 40 | 88 | 119 | 215 |
-| clang -O0 | 3321 | 578 | 2.9 | 158 | 325 | 299 | 995 |
-| clang -O2 | 21072 | 2347 | 2.0 | 31 | 88 | 120 | 259 |
+| stave | 1418 | 444 | 6.2 | 167 | 243 | 264 | 1113 |
+| stave --release | 2788 | 646 | 4.0 | 81 | 92 | 143 | 308 |
+| tcc | 84 | 34 | 3.1 | 175 | 332 | 319 | 905 |
+| gcc -O0 | 6427 | 814 | 2.8 | 153 | 304 | 309 | 1077 |
+| gcc -O2 | 35676 | 3781 | 1.4 | 40 | 89 | 119 | 217 |
+| clang -O0 | 3307 | 589 | 2.9 | 158 | 330 | 294 | 854 |
+| clang -O2 | 21365 | 2362 | 2.0 | 31 | 88 | 122 | 258 |
 
 i7-10700F (8 cores / 16 threads), Debian 13, gcc 14.2.0, clang 19.1.7, tcc 0.9.27; corpus seed 1;
 median of 5. C binaries exclude libc (dynamically linked).
 
-- **Compile time.** On one thread Stave compiles 3.6x faster than `gcc -O0`, 1.8x faster than
-  `clang -O0`, and 22x slower than tcc. On 16 threads the lead over parallel C builds shrinks to
-  1.7x and 1.2x. A `--release` build takes 25% longer than a debug build on one thread, and is 16x
+- **Compile time.** On one thread Stave compiles 4.5x faster than `gcc -O0`, 2.3x faster than
+  `clang -O0`, and 17x slower than tcc. On 16 threads the lead over parallel C builds shrinks to
+  1.8x and 1.3x. A `--release` build takes twice as long as a debug build on one thread, and is 13x
   faster than `gcc -O2`.
-- **Run time.** A debug build runs at about `-O0` speed. A `--release` build is 1.1x (nbody) to 1.4x
-  (sieve) slower than `gcc -O2` on the kernels, and 2.4x slower on the call-heavy corpus.
-- **The compiler itself**, about 300,000 lines, builds in 1.8 s (debug) or 2.3 s (`--release`) on 16
-  threads, and in 6.3 s or 8.9 s on one.
-- **Hello world** builds in 37 ms, nearly all of it spent on `std` and the runtime, which every build
-  compiles from source. The executable is 130 KB, or 62 KB with `--release`.
+- **Run time.** A debug build runs at about `-O0` speed. A `--release` build is level with
+  `gcc -O2` on nbody, 1.2x slower on hashmix and 1.4x on sieve, and 2.1x slower on the call-heavy
+  corpus.
+- **The compiler itself**, about 360,000 lines, builds in 2.0 s (debug) or 3.0 s (`--release`) on 16
+  threads, and in 6.5 s or 12.2 s on one.
+- **Hello world** builds in 36 ms, nearly all of it spent on `std` and the runtime, which every build
+  compiles from source. The executable is 144 KB, or 59 KB with `--release`.
 
 ### SIMD kernels
 
@@ -214,21 +215,22 @@ Details: [bench/simd/README.md](bench/simd/README.md).
 
 | build | sum | dot | minmax | filter | bytesearch | prefix | histogram | matmul4 | utf8 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| stave x86_64-linux-v3 --release | 140 | 145 | 293 | 249 | 48 | 122 | 161 | 70 | 57 |
-| stave x86_64-linux --release | 141 | 170 | 573 | 746 | 102 | 135 | 244 | 130 | 92 |
-| gcc -O2 | 140 | 142 | 1119 | 325 | 464 | 188 | 50 | 75 | 490 |
-| gcc -O3 | 140 | 142 | 1120 | 321 | 464 | 187 | 50 | 45 | 493 |
-| clang -O2 | 140 | 143 | 1120 | 299 | 284 | 169 | 50 | 96 | 508 |
+| stave x86_64-linux-v3 --release | 140 | 146 | 292 | 259 | 49 | 113 | 153 | 48 | 33 |
+| stave x86_64-linux --release | 141 | 159 | 583 | 710 | 100 | 139 | 225 | 88 | 63 |
+| gcc -O2 | 139 | 142 | 1119 | 324 | 464 | 187 | 50 | 74 | 491 |
+| gcc -O3 | 140 | 143 | 1119 | 321 | 455 | 188 | 51 | 45 | 483 |
+| clang -O2 | 140 | 142 | 1119 | 298 | 287 | 173 | 50 | 96 | 508 |
 
 What the table compares: vector code written by hand in Stave with what a C compiler makes of a
 scalar loop. C with hand-written intrinsics is not measured.
 
 - gcc vectorizes the twins of sum, dot and matmul4 by itself (and one of the two bytesearch
-  loops). There Stave is level with `gcc -O2`, and 1.6x behind `gcc -O3` on matmul4.
+  loops). There Stave is level with `gcc -O2` on sum and dot. On matmul4 it is 1.5x faster than
+  `gcc -O2` and 6% behind `gcc -O3`.
 - gcc leaves minmax, filter, prefix, utf8 and the bytesearch search loop scalar. There the
-  explicit vector code is 1.3x to 9.6x faster than `gcc -O2`. The utf8 twin is a scalar decoder, a
+  explicit vector code is 1.2x to 15x faster than `gcc -O2`. The utf8 twin is a scalar decoder, a
   different algorithm from the table-driven vector one.
-- histogram is 3.2x slower. AVX2 has no scatter, so the vector form runs lane by lane inside
+- histogram is 3x slower. AVX2 has no scatter, so the vector form runs lane by lane inside
   `emulate { }`; on this target a scalar loop is the right code.
 - The `x86_64-linux` row uses 128-bit SSE4.2 vectors, a smaller instruction set than the C rows.
 
