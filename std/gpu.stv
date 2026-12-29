@@ -11,6 +11,7 @@ import runtime.gpu_module;
 import runtime.gpu_probe;
 import runtime.panic;
 import std.atomic;
+import std.bytes;
 import std.cell;
 import std.core;
 import std.debug;
@@ -991,15 +992,22 @@ fn rt_launch(
     n_user_params: usize,
 ) -> Result<Launch, Error> {
     let inner = s.sref.box.get();
-    let Option.Some(desc) = gpu_module.desc_info(k_idx) else {
-        return driver_fail("gpuModule", gpu_driver.CUDA_ERROR_INVALID_VALUE);
-    };
-    let shared_bytes = desc.shared_bytes;
-    let is_2d_kernel = (desc.flags & gpu_module.FLAG_2D) != 0;
-    let uses_warp = (desc.flags & gpu_module.FLAG_COLLECTIVE) != 0;
+    let mut kname = bytes.of_str("");
+    let mut flags: u32 = 0;
+    let mut shared_bytes: u32 = 0;
+    match gpu_module.desc_info(k_idx) {
+        Option.Some(d) => {
+            kname = d.name;
+            flags = d.flags;
+            shared_bytes = d.shared_bytes;
+        }
+        Option.None => { return driver_fail("gpuModule", gpu_driver.CUDA_ERROR_INVALID_VALUE); }
+    }
+    let is_2d_kernel = (flags & gpu_module.FLAG_2D) != 0;
+    let uses_warp = (flags & gpu_module.FLAG_COLLECTIVE) != 0;
 
     if is_2d_grid != is_2d_kernel {
-        return config_fail(desc.name, Limit.GridShape, 0, 0);
+        return config_fail(kname, Limit.GridShape, 0, 0);
     }
     let max_threads = inner.max_threads as u64;
     let shared_mem = inner.shared_mem as u64;
@@ -1008,23 +1016,23 @@ fn rt_launch(
     let bdy64 = by as u64;
     let block_threads = bdx64 * bdy64;
     if bx == 0 || by == 0 || block_threads > max_threads {
-        return config_fail(desc.name, Limit.BlockSize, block_threads, max_threads);
+        return config_fail(kname, Limit.BlockSize, block_threads, max_threads);
     }
     if uses_warp && warp_size > 0 && (block_threads % warp_size) != 0 {
-        return config_fail(desc.name, Limit.WarpMultiple, block_threads, warp_size);
+        return config_fail(kname, Limit.WarpMultiple, block_threads, warp_size);
     }
     let gdx64 = ceil_div(nx, bx);
     let gdy64 = if is_2d_grid then ceil_div(ny, by) else 1u64;
     let max_threads_limit: u64 = (1u64 << 40) - 1u64;
     if gdx64 > 0xFFFF_FFFFu64 || gdy64 > 0xFFFF_FFFFu64 {
-        return config_fail(desc.name, Limit.GridSize, 0xFFFF_FFFF_FFFF_FFFFu64, max_threads_limit);
+        return config_fail(kname, Limit.GridSize, 0xFFFF_FFFF_FFFF_FFFFu64, max_threads_limit);
     }
     let blocks_xy = gdx64 * gdy64;
     if blocks_xy > 0 && block_threads > max_threads_limit / blocks_xy {
-        return config_fail(desc.name, Limit.GridSize, blocks_xy *| block_threads, max_threads_limit);
+        return config_fail(kname, Limit.GridSize, blocks_xy *| block_threads, max_threads_limit);
     }
     if (shared_bytes as u64) > shared_mem {
-        return config_fail(desc.name, Limit.SharedMem, shared_bytes as u64, shared_mem);
+        return config_fail(kname, Limit.SharedMem, shared_bytes as u64, shared_mem);
     }
     if gdx64 == 0 || gdy64 == 0 {
         return Result.Ok(Launch.{ sref: StreamRef.{ box: s.sref.box.clone_ref(), seq: 0 }, seq: 0, deferred: Option.None });
