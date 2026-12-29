@@ -1,4 +1,5 @@
 import A64Safe.Lin
+import A64Safe.Lead
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -36,12 +37,15 @@ def Bits (p : Nat × Nat) (v : Nat) : Prop := ∀ j, (p.1.testBit j = true → v
 def AV.on (ρ : Env) (i : Nat) (v : AV) : Prop :=
   sig ρ i = zx v.w (of64 v.w (v.l.val (sig ρ))) ∧ Rng.has v.r (sig ρ i).toNat
 
+def Filled (σ : Sub) (p : Nat × Lin) (j : Nat) : Prop :=
+  if p.1 < 2 ^ 64 then p.1 ≤ j ∧ j < p.1 + nat .x (p.2.val σ) else nat .x (p.2.val σ) ≤ j ∧ j < p.1 - 2 ^ 64
+
 structure Abs.on (A : Abs) (ρ : Env) (m : Mem) : Prop where
   vs : ∀ p ∈ A.vs, p.2.on ρ p.1
   fs : ∀ f ∈ A.fs, f.on (sig ρ)
   z : ∀ j, A.z.testBit j = true → (m (BitVec.ofNat 64 j)).isSome = true
   ds : ∀ p ∈ A.ds, ρ p.1 = Val.mk p.2.1 (p.2.2.ev ρ p.2.1)
-  up : ∀ p ∈ A.up, ∀ j, p.1 ≤ j → j < p.1 + nat .x (p.2.val (sig ρ)) → (m (BitVec.ofNat 64 j)).isSome = true
+  up : ∀ p ∈ A.up, ∀ j, Filled (sig ρ) p j → (m (BitVec.ofNat 64 j)).isSome = true
   lt : ∀ p ∈ A.lt, nat p.1 (p.2.1.val (sig ρ)) = 0 ∨ nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ))
   le : ∀ p ∈ A.le, nat p.1 (p.2.1.val (sig ρ)) ≤ nat p.1 (p.2.2.val (sig ρ))
   bit : ∀ p ∈ A.bit, Bits p.2 (sig ρ p.1).toNat
@@ -410,81 +414,6 @@ def shiR (w : Width) (o : ShiftKind) (r : Rng) (k : Nat) : Rng :=
   | .lsr => (r.1 / 2 ^ k, r.2 / 2 ^ k)
   | .asr => if r.2 < 2 ^ w.bits / 2 then (r.1 / 2 ^ k, r.2 / 2 ^ k) else full w
   | .ror => full w
-
-theorem clzLoop_go_le (v : BitVec 64) (bits : Nat) : ∀ k i acc, bits - i ≤ k → i ≤ bits →
-    A64.clzLoop.go v bits i acc ≤ acc + (bits - i)
-  | 0, i, acc, h, _ => by
-    unfold A64.clzLoop.go
-    have : i ≥ bits := by omega
-    simp [this]
-  | k + 1, i, acc, h, hi => by
-    unfold A64.clzLoop.go
-    split
-    · omega
-    · split
-      · omega
-      · have ih := clzLoop_go_le v bits k (i + 1) (acc + 1) (by omega) (by omega)
-        omega
-
-theorem clzLoop_le (v : BitVec 64) (bits : Nat) : A64.clzLoop v bits ≤ bits := by
-  have h := clzLoop_go_le v bits bits 0 0 (by omega) (by omega)
-  simpa [A64.clzLoop] using h
-
-theorem clzLoop_go_lt (v : BitVec 64) (bits j : Nat) (hj : j < bits) (hb : v.getLsbD j = true) :
-    ∀ k i acc, bits - i ≤ k → i ≤ bits - 1 - j →
-    A64.clzLoop.go v bits i acc < acc + (bits - i)
-  | 0, i, acc, h, hi => by omega
-  | k + 1, i, acc, h, hi => by
-    unfold A64.clzLoop.go
-    have hlt : ¬ i ≥ bits := by omega
-    simp only [hlt, ite_false]
-    by_cases he : i = bits - 1 - j
-    · have : bits - 1 - i = j := by omega
-      simp only [this, hb, ite_true]
-      omega
-    · split
-      · omega
-      · have ih := clzLoop_go_lt v bits j hj hb k (i + 1) (acc + 1) (by omega) (by omega)
-        omega
-
-theorem clz_bound (w : Width) (x : BitVec w.bits) :
-    (evBit .clz w x).toNat ≤ w.bits ∧ (0 < x.toNat → (evBit .clz w x).toNat ≤ w.bits - 1) := by
-  have hval : (evBit .clz w x).toNat = A64.clzLoop (zx w x) w.bits := by
-    cases w
-    · have hle := clzLoop_le (x.setWidth 64) 32
-      show ((BitVec.ofNat 64 (A64.clzLoop (x.setWidth 64) 32)).setWidth 32).toNat = A64.clzLoop (x.setWidth 64) 32
-      simp only [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
-      omega
-    · have hle := clzLoop_le x 64
-      show (BitVec.ofNat 64 (A64.clzLoop x 64)).toNat = A64.clzLoop x 64
-      simp only [BitVec.toNat_ofNat]
-      omega
-  rw [hval]
-  refine ⟨clzLoop_le _ _, fun hpos => ?_⟩
-  have hex : ∃ j, j < w.bits ∧ (zx w x).getLsbD j = true := by
-    apply Classical.byContradiction
-    intro hall
-    have hx0 : x = 0#w.bits := by
-      apply BitVec.eq_of_getLsbD_eq
-      intro j hj
-      rw [BitVec.getLsbD_zero]
-      cases hg : x.getLsbD j
-      · rfl
-      · exfalso
-        apply hall
-        refine ⟨j, hj, ?_⟩
-        cases w
-        · show (x.setWidth 64).getLsbD j = true
-          rw [BitVec.getLsbD_setWidth]
-          have hj' : j < 64 := by change j < 32 at hj; omega
-          simp [hj', hg]
-        · exact hg
-    subst hx0
-    simp at hpos
-  obtain ⟨j, hj, hb⟩ := hex
-  have hlt := clzLoop_go_lt (zx w x) w.bits j hj hb w.bits 0 0 (by omega) (by omega)
-  change A64.clzLoop (zx w x) w.bits < 0 + (w.bits - 0) at hlt
-  omega
 
 def ae (A : Abs) : E → Width → AE
   | .lit n, w => ⟨some (.num (n % 2 ^ w.bits)), (n % 2 ^ w.bits, n % 2 ^ w.bits)⟩

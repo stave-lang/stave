@@ -48,6 +48,16 @@ theorem run_mono {rw : Width} {C' C : Calls} (hc : Below C' C) {F' F : Blocks rw
     simp only [Prog.run, Option.bind_eq_some_iff] at h ⊢
     obtain ⟨m', h1, h2⟩ := h
     exact ⟨m', h1, ih _ _ _ r h2⟩
+  | loadN hf o k ih =>
+    intro n ρ m r h
+    simp only [Prog.run, Option.bind_eq_some_iff] at h ⊢
+    obtain ⟨v, h1, h2⟩ := h
+    exact ⟨v, h1, ih _ _ _ r h2⟩
+  | storeN hf s o v k ih =>
+    intro n ρ m r h
+    simp only [Prog.run, Option.bind_eq_some_iff] at h ⊢
+    obtain ⟨m', h1, h2⟩ := h
+    exact ⟨m', h1, ih _ _ _ r h2⟩
 
 theorem iter_mono {u : A64Run.Fn} {ps : List Prog} {C' C : Calls} (hc : Below C' C) (k : Nat) :
     ∀ h as m r, iter u ps C' k h as m = some r → iter u ps C k h as m = some r := by

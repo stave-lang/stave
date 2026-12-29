@@ -102,7 +102,7 @@ theorem out_d (s : State) (r : Reg) (x : BitVec 64) (q : BitVec 32) :
   have h : (x &&& 0xffffffffffffffff#64) = x := by
     rw [show (0xffffffffffffffff#64) = BitVec.allOnes 64 from by decide, BitVec.and_allOnes]
   unfold advance State.setPc putD ofArch Arm64.writeFpScalar Arm64.writeVreg
-  simp only [toArch, State.mk.injEq, true_and, Arm64.FpPrec.widthMask, h]
+  simp only [toArch, State.mk.injEq, true_and, and_true, Arm64.FpPrec.widthMask, h]
   funext i
   by_cases hi : i.val = r.toNat
   · rw [ite_eq_left hi]
@@ -345,7 +345,7 @@ theorem readGpr_w {s : State} {n : Reg} {ρ : Env} {e : E} (h : s.readGpr n .w =
   rw [← h, readGpr_eq]
   rfl
 
-theorem floatV_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hc : Core u ρ s0 st s) {i : Arm64.SimdFpInst}
+theorem floatV_ok {rbase : Nat → BitVec 64} {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hc : Core u ρ s0 st s rbase) {i : Arm64.SimdFpInst}
     {src : FSrc} {t : FDst} (h : floatV (rdE st) (rdD st) (known st.fl) i = some (src, t)) :
     execFp s i = some (advance (effF ρ s (src.ev ρ) t)) := by
   have D {r : Reg} {e : E} (h : rdD st r = some e) := rdD_ok hc.vec h
@@ -450,9 +450,9 @@ theorem effF_congr {ρ ρ' : Env} (s : State) (x : BitVec 64) {t : FDst} (h : �
     rw [h c k rfl]
   | _ => rfl
 
-theorem putF_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hc : Core u ρ s0 st s) {e : E} {x : BitVec 64} (n : Nat)
+theorem putF_ok {rbase : Nat → BitVec 64} {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hc : Core u ρ s0 st s rbase) {e : E} {x : BitVec 64} (n : Nat)
     (t : FDst) (hx : x = e.ev ρ .x ∧ x.setWidth 32 = e.ev ρ .w) :
-    Core u ρ s0 (putF { st with n := n } e t) (effF ρ s x t) := by
+    Core u ρ s0 (putF { st with n := n } e t) (effF ρ s x t) rbase := by
   cases t with
   | d r =>
     exact hc.of_same (regs_vec hc.regs r fun _ => rfl) hc.fl (hc.vec.set r (fun r' => rfl) (dRV_ok hx.1)) hc.sp hc.spLe rfl rfl
@@ -477,9 +477,9 @@ theorem putF_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hc : Cor
 
 theorem putF_n (st : St) (e : E) (t : FDst) : (putF st e t).n = st.n := by cases t <;> rfl
 
-theorem floatI_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} {C : Calls} (hf : FloatOk C) {pc : Nat}
-    {w : BitVec 32} {k : St → Res} {p : Prog} (h : floatI pc w st k = .ok p) (hr : Rel u s0 ρ st m s) :
-    ∃ s', (decodeFp w).bind (execFp s) = some (advance s') ∧ s'.pc = s.pc ∧ ∃ st' ρ' p', k st' = .ok p' ∧ Rel u s0 ρ' st' m s' ∧
+theorem floatI_ok {rbase : Nat → BitVec 64} {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} {C : Calls} (hf : FloatOk C) {pc : Nat}
+    {w : BitVec 32} {k : St → Res} {p : Prog} (h : floatI pc w st k = .ok p) (hr : Rel u s0 ρ st m s rbase) :
+    ∃ s', (decodeFp w).bind (execFp s) = some (advance s') ∧ s'.pc = s.pc ∧ ∃ st' ρ' p', k st' = .ok p' ∧ Rel u s0 ρ' st' m s' rbase ∧
       ∀ F : Blocks u.sig.ret, p.run C F st.n ρ m = p'.run C F st'.n ρ' m := by
   unfold floatI at h
   split at h
@@ -492,14 +492,14 @@ theorem floatI_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : Stat
     | g r => exact write_mem _ _ _ _
     | _ => rfl
   have cong {src : FSrc} {t : FDst} (hv : floatV (rdE st) (rdD st) (known st.fl) i = some (src, t)) {ρ' : Env}
-      (hc : Core u ρ' s0 st s) (x : BitVec 64) : effF ρ' s x t = effF ρ s x t := by
+      (hc : Core u ρ' s0 st s rbase) (x : BitVec 64) : effF ρ' s x t = effF ρ s x t := by
     refine effF_congr s x fun c k' ht => ?_
     subst ht
     obtain ⟨c', hc'⟩ := floatV_cc hv
     rw [known_ok hc.fl hc', known_ok hcore.fl hc']
   have fresh {src : FSrc} {t : FDst} (hv : floatV (rdE st) (rdD st) (known st.fl) i = some (src, t)) {v : Width}
       {x : BitVec v.bits} (hx : zx v x = src.ev ρ) :
-      Rel u s0 (ρ.set st.n (Val.mk v x)) (putF { st with n := st.n + 1 } (.var v st.n) t) m (effF ρ s (src.ev ρ) t) := by
+      Rel u s0 (ρ.set st.n (Val.mk v x)) (putF { st with n := st.n + 1 } (.var v st.n) t) m (effF ρ s (src.ev ρ) t) rbase := by
     refine ⟨fun ρ' hρ => ?_, hr.zone.of_mem (mem _ _)⟩
     rw [putF_n] at hρ
     obtain ⟨hag, hn⟩ := Agree.set hρ
@@ -526,7 +526,7 @@ theorem floatI_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : Stat
             rw [← hp]
             rfl
           exact (h5 _ (effF_pc _ _ _ _)).symm.trans (h4.trans (h5 _ (effF_pc _ _ _ _)))
-        show Core u ρ' s0 _ (effF ρ s (e.ev ρ .x) t)
+        show Core u ρ' s0 _ (effF ρ s (e.ev ρ .x) t) rbase
         rw [← h2]
         exact putF_ok hc st.n t (atom_ev ha _ rfl)
       · rw [putF_n]
@@ -544,9 +544,9 @@ theorem floatI_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : Stat
     show q.run C F (st.n + 1) (ρ.set st.n (Val.mk v (onTop (C.t v (fbase + j) (argVals ρ as))))) m = _
     rw [onTop_eq, Nat.add_comm fbase j, hf v j _]
 
-theorem fixI_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} {C : Calls} (hf : FloatOk C) {pc : Nat}
-    {w : BitVec 32} {k : St → Res} {p : Prog} {rd rn : Reg} {j : Nat} (h : fixI pc w st k rd rn j = .ok p) (hr : Rel u s0 ρ st m s) :
-    ∃ s', execV s (.fix rd rn j) = some (advance s') ∧ s'.pc = s.pc ∧ ∃ st' ρ' p', k st' = .ok p' ∧ Rel u s0 ρ' st' m s' ∧
+theorem fixI_ok {rbase : Nat → BitVec 64} {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} {C : Calls} (hf : FloatOk C) {pc : Nat}
+    {w : BitVec 32} {k : St → Res} {p : Prog} {rd rn : Reg} {j : Nat} (h : fixI pc w st k rd rn j = .ok p) (hr : Rel u s0 ρ st m s rbase) :
+    ∃ s', execV s (.fix rd rn j) = some (advance s') ∧ s'.pc = s.pc ∧ ∃ st' ρ' p', k st' = .ok p' ∧ Rel u s0 ρ' st' m s' rbase ∧
       ∀ F : Blocks u.sig.ret, p.run C F st.n ρ m = p'.run C F st'.n ρ' m := by
   unfold fixI at h
   split at h
@@ -588,9 +588,9 @@ theorem fixI_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State}
     · cases h
   · cases h
 
-theorem maskI_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} {C : Calls} (hf : FloatOk C) {pc : Nat}
-    {w : BitVec 32} {k : St → Res} {p : Prog} {gt : Bool} {rd rn rm : Reg} (h : maskI pc w st k gt rd rn rm = .ok p) (hr : Rel u s0 ρ st m s) :
-    ∃ s', execV s (.mask gt rd rn rm) = some (advance s') ∧ s'.pc = s.pc ∧ ∃ st' ρ' p', k st' = .ok p' ∧ Rel u s0 ρ' st' m s' ∧
+theorem maskI_ok {rbase : Nat → BitVec 64} {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} {C : Calls} (hf : FloatOk C) {pc : Nat}
+    {w : BitVec 32} {k : St → Res} {p : Prog} {gt : Bool} {rd rn rm : Reg} (h : maskI pc w st k gt rd rn rm = .ok p) (hr : Rel u s0 ρ st m s rbase) :
+    ∃ s', execV s (.mask gt rd rn rm) = some (advance s') ∧ s'.pc = s.pc ∧ ∃ st' ρ' p', k st' = .ok p' ∧ Rel u s0 ρ' st' m s' rbase ∧
       ∀ F : Blocks u.sig.ret, p.run C F st.n ρ m = p'.run C F st'.n ρ' m := by
   unfold maskI at h
   split at h
@@ -644,6 +644,13 @@ theorem next1_fp {s s' : State} {w : BitVec 32} (ha : s.pc.toNat % 4 = 0) (hw : 
     exact ha
   have h1 : step s = .unmodeled w s := by
     simp only [step, this, Bool.not_true, Bool.false_eq_true, ite_false, hw, hd]
-  simp only [runN, next1, h1, execX, hm, hv, Option.bind_some, hs]
+  cases hf : decodeFp w with
+  | none =>
+    rw [hf] at hs
+    cases hs
+  | some i =>
+    rw [hf] at hs
+    simp only [runN, next1, h1, execY, execX, hm, hv, hf, Option.bind_some] at hs ⊢
+    simp only [hs, Option.bind_some]
 
 end A64Run

@@ -44,6 +44,8 @@ def oFlow (cs : List Callee) (ks : Kinds) (ms : Marks) : Prog → Marked → Lis
   | .store w _ o v k, vs => match ks.area.key w o with
     | some c => (.cell c, [oE vs.opn v]) :: oFlow cs ks ms k vs
     | none => oFlow cs ks ms k vs
+  | .loadN _ _ k, vs => oFlow cs ks ms k (vs.push .bits false)
+  | .storeN _ _ _ _ k, vs => oFlow cs ks ms k vs
 
 def oStep (cs : List Callee) (ks : Kinds) (ps : List Prog) (ms : Marks) : Marks :=
   let js := (ps.zip (ks.heads.zip ms.heads)).flatMap fun (p, k, m) => oFlow cs ks ms p ⟨k.toArray, m.toArray⟩

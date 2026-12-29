@@ -14,13 +14,13 @@ WHOLE, PART, BLOCK = 500, 250, 60
 NOT_LIFTER = ('float operation', 'the result depends on the bits of a NaN', 'division', 'frame', 'shift', 'name', 'offset', 'recursion')
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
-import objects, outside, safety
+import border, extra, known, objects, outside, own, safety, verdict
 printer = __import__('print')
 
 ABOUT = '''From an old AArch64 object file to Stave source, its IR, and one Lean file with the proof that both compute the same.
 Steps: 1 lift and print, 2 emit the IR and build the program from the IR text, 3 compare and write the Lean file, 4 let Lean check it,
-5 with --safety: search and prove what can stop or hide a trap (needs a64safe).
-Needs: python3, Lean of formal/lean-toolchain, a stave compiler with its std folder, and once `cd formal; lake build A64Stave a64print a64join a64safe`.
+5 with --safety: search and prove what can stop or hide a trap (needs a64safe; for functions with pointers or calls of unknown code also a64outside, a64var, a64need and a64pass).
+Needs: python3, Lean of formal/lean-toolchain, a stave compiler with its std folder, and once `cd formal; lake build A64Stave A64Safe a64print a64join a64safe a64outside a64var a64need a64pass`.
 With --vm NAME step 2 runs in that lima machine, and --stave and --std name files there.
 A function that was refused stays in ops.stv, below a line that begins with "// not proved:".
 A folder in place of the object file means every .o file in it. More than %d functions are worked on in blocks (--block), each in a folder of its own,
@@ -304,8 +304,12 @@ def sound(text):
     return {m[1]} if m and set((m[2] or '').replace(',', ' ').split()) <= AXIOMS else set()
 
 
-def run_lean(a, path):
-    env = dict(os.environ, LEAN_NUM_THREADS=str(a.threads), LEAN_PATH=os.path.join(FORMAL, '.lake', 'build', 'lib', 'lean'))
+def full(out, code):
+    return code < 0 or code != 0 and bool(re.search(r'out of memory|excessive memory|bad_alloc', out))
+
+
+def run_lean(a, path, more='', olean=None):
+    env = dict(os.environ, LEAN_NUM_THREADS=str(a.threads), LEAN_PATH=os.pathsep.join([os.path.join(FORMAL, '.lake', 'build', 'lib', 'lean'), *([more] if more else [])]))
     with open(path) as f:
         src = f.read().splitlines()
     now, where = '', []
@@ -315,8 +319,11 @@ def run_lean(a, path):
             now = m[1]
         where.append(now)
     try:
-        r = subprocess.run([a.lean, '--json', path], env=env, capture_output=True, text=True, timeout=a.lean_limit, cwd=FORMAL)
+        r = subprocess.run([a.lean, '--json', *(['-M', str(a.lean_memory)] if a.lean_memory else []), *(['-R', os.path.dirname(path), '-o', olean] if olean else []), path], env=env, capture_output=True, text=True, timeout=a.lean_limit, cwd=FORMAL)
         out, code = r.stdout + r.stderr, r.returncode
+        if full(out, code):
+            print(f'{path}: Lean stopped with exit {code}, probably over the limit of {a.lean_memory} MB; taken as late', file=sys.stderr)
+            code = None
     except subprocess.TimeoutExpired as e:
         out, code = (e.stdout or b'').decode(errors='replace'), None
     good, errors = set(), {}
@@ -351,7 +358,7 @@ def weak_text(names):
     return f'rests on the body of {", ".join(names)} in the given objects; the symbol is weak, so another object can replace it at link time'
 
 
-def safety_step(a, order, refused, where, more, loose={}):
+def safety_step(a, order, refused, where, more, loose={}, second=lambda table: ([], []), third=lambda table: (table, []), starts=()):
     job = safety.Safety(a, order, os.path.join(BIN, 'a64safe'), library(), run_lean)
     job.search()
     keys = None if a.no_lean else job.check()
@@ -360,14 +367,32 @@ def safety_step(a, order, refused, where, more, loose={}):
     failed_safe = {t[0]: t[5] for t in table if t[2] == 'model'}
     rows, bad = more(failed_safe)
     table = safety.merge_outside(table, rows)
+    closed = verdict.closed(table)
+    settled, late = second([t for t in table if t[0] not in closed])
+    done = {t[0] for t in settled if t[2] == 'all' and t[3] == 'proved'}
+    table, slow = third(verdict.without(table, closed | done) + settled)
     table += [[n, '', 'weak', 'hint', '', weak_text(l)] for n, l in loose.items() if n not in failed_safe]
+    table += [[n, '', 'border', 'hint', '', text] for n, text in starts]
+    verdict.through(table)
     for t in table:
+        t[5] += known.files.tell(verdict.names_of(t[5]))
         t.append(where(t[0], int(t[1].removeprefix('+'), 16) if t[1] else 0))
     rows = os.path.join(a.out, a.name + '.safety.tsv')
     with open(rows, 'w') as f:
         f.write(''.join('\t'.join(t) + '\n' for t in [safety.HEAD, *table]))
     print('safety', rows, file=sys.stderr)
-    return table, list(dict.fromkeys([*job.broken, *bad]))
+    return table, list(dict.fromkeys([*job.broken, *late, *bad, *slow]))
+
+
+def cover_table(a, program, wanted, table, where, loose):
+    rows = {}
+    for t in table:
+        rows.setdefault(t[0], []).append(t)
+    out = verdict.table(program, objects.files(a.object) if a.all else None, wanted, rows, where, loose)
+    path = os.path.join(a.out, a.name + '.cover.tsv')
+    verdict.write(path, out)
+    print('cover', path, file=sys.stderr)
+    return out
 
 
 def machine(ap):
@@ -509,6 +534,10 @@ def main():
     ap.add_argument('symbols', nargs='*')
     ap.add_argument('--all', action='store_true', help='every function of the object file or the folder; one with a type that is not lifted gets a row that says so')
     ap.add_argument('--sigs', help='functions.json with argument and result types; "object" in an entry tells functions of one name apart; it wins over the debug information')
+    ap.add_argument('--source-root', metavar='DIR', help='folder with the C text, in place of the folder that the object records when the text is not there; for an object without a digest of the text it is an assumption that this is the text '
+                    'of the object, and rows name it source:given')
+    ap.add_argument('--given', nargs='+', action='extend', metavar='FILE', help='JSON with the types and the contract of functions that no object holds, by name; "*" holds a list for function pointers by their type, and an entry with '
+                    '"holds" says what the words of a global are. Such a contract is an assumption of the theorem, given:NAME or pointer:NAME, and its text stands in the row. The table of covered functions shows how many rest on given:NAME; a proof that rests on pointer:NAME is a class of its own and not covered')
     ap.add_argument('--args', help='argument types of the symbols, for example u32,u64')
     ap.add_argument('--ret', help='result type of the symbols')
     ap.add_argument('--with', dest='more', nargs='+', action='extend', default=[], help='more object files for callees')
@@ -523,6 +552,7 @@ def main():
     ap.add_argument('--limit', type=int, default=180, help='seconds for each compiler run')
     ap.add_argument('--tool-limit', type=int, default=300, help='seconds for a64print and for each run of a64join')
     ap.add_argument('--lean-limit', type=int, default=580, help='seconds for each Lean file; what is left of a late file is tried again, one function at a time')
+    ap.add_argument('--lean-memory', type=int, default=8000, metavar='MB', help='memory of each Lean of --safety, 0 for no limit; a file that needs more is taken as late')
     ap.add_argument('--threads', type=int, default=4)
     ap.add_argument('--no-lean', action='store_true', help='stop before step 4: nothing is proved then')
     ap.add_argument('--safety', action='store_true',
@@ -549,7 +579,7 @@ def main():
     pkg = os.path.join(a.out, a.name)
     os.makedirs(a.out, exist_ok=True)
     clean(a, pkg)
-    program, wanted, order, refused = objects.collect(objects.files(a.object), a.more, a.symbols, a.all, a.sigs, a.args, a.ret)
+    program, wanted, order, refused = objects.collect(objects.files(a.object), a.more, a.symbols, a.all, a.sigs, a.args, a.ret, a.source_root and os.path.abspath(a.source_root))
     with open(os.path.join(a.out, a.name + '.requests'), 'w') as f:
         f.write(''.join(l + '\n' for l in objects.request(order)))
     with open(os.path.join(a.out, a.name + '.sigs.json'), 'w') as f:
@@ -579,12 +609,15 @@ def main():
         lines += joined_summary(row, every, sizes)
     if a.safety or a.only_safety:
         who = {**{n: order[n][0] for n in order}, **wanted}
-        rest = {n: w for n, w in refused.items() if n not in order}
-        table, bad = safety_step(a, order, refused, where, lambda failed: outside.run(a, program, who, {**rest, **failed}, os.path.join(BIN, 'a64outside'), library, run_lean), loose)
+        table, bad = safety_step(a, order, refused, where, lambda failed: outside.run(a, program, who, failed, os.path.join(BIN, 'a64outside'), library, run_lean), loose,
+                                 lambda table: extra.settle(a, program, who, table, os.path.join(BIN, 'a64outside'), library(), run_lean),
+                                 lambda table: own.settle(a, program, who, table, os.path.join(BIN, 'a64pass'), library(), run_lean),
+                                 ((n, text) for n, d in who.items() if d and (text := border.told(program.objects[d.path].debug, d.section, d.value))))
         broken += bad
         more, groups = safety.summary(table, every, sizes)
-        left |= len(groups['all proved']) < len(every)
-        lines += more
+        cover = cover_table(a, program, wanted, table, where, loose)
+        left |= any(r[4] != 'proved' or r[3] != 'yes' for r in cover)
+        lines += more + verdict.summary(cover)
     if lines and lines[0][0] != 'what':
         lines = [['what', 'functions', 'rows', 'kind', 'reason', 'smallest'], *(l for l in lines if l[0] != 'what')]
     with open(os.path.join(a.out, a.name + '.summary.tsv'), 'w') as f:

@@ -495,6 +495,8 @@ def need (c : Ctx) (p : Prog) (st : St) : Need :=
     match stC c st w off v with
     | some Z => bif Nat.beq size c.size then .step k { st with Z := Z } else .bad (.store st.n)
     | none => .bad (.store st.n)
+  | .loadN _ _ _ => .bad (.load st.n)
+  | .storeN _ _ _ _ _ => .bad (.store st.n)
   | .ite q x y =>
     match (xC st.S st.D q).bind litB with
     | some z => .step (bif z then x else y) st
@@ -710,6 +712,8 @@ def _root_.A64Run.Prog.cellFree : Prog → Bool
   | .callP _ _ _ k => k.cellFree
   | .load _ _ _ => false
   | .store _ _ _ _ _ => false
+  | .loadN _ _ _ => false
+  | .storeN _ _ _ _ _ => false
   | _ => true
 
 def exactOk (u : A64Run.Fn) (ps : List Prog) : Bool :=

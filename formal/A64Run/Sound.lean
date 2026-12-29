@@ -1,7 +1,10 @@
 import A64Run.FloatSound
+import A64Run.AnyOk
 import A64Run.Forms
 import A64Run.PtrI
+import A64Run.VMemI
 import A64Run.SignSound
+import A64Run.TableSound
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -104,7 +107,7 @@ theorem beq_zx (w : Width) (a : BitVec w.bits) : (zx w a == 0#64) = (a == 0#w.bi
   · rintro rfl
     cases w <;> rfl
 
-theorem bit_ok {ρ : Env} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s) {rt : Reg} {b : BitVec 6} {a : E}
+theorem bit_ok {rbase : Nat → BitVec 64} {ρ : Env} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase) {rt : Reg} {b : BitVec 6} {a : E}
     (ha : rdE st rt (if b.toNat < 32 then Width.w else Width.x) = some a) :
     (a.ev ρ (if b.toNat < 32 then Width.w else Width.x)).getLsbD b.toNat = (s.readGpr rt .x).getLsbD b.toNat := by
   have key (w : Width) (hw : w = .w → b.toNat < 32) (ha : rdE st rt w = some a) :
@@ -285,6 +288,8 @@ theorem lowOf_ok {ρ : Env} {rv : RV} {v v' : BitVec 128} (h : v'.setWidth 64 = 
   | roPage _ _ _ => trivial
   | ro _ _ => trivial
   | gpage _ _ => trivial
+  | quad _ _ => trivial
+  | spot _ => trivial
   | junk => trivial
 
 theorem fres_ok {ρ : Env} {n : Nat} {t : State} {w : Width} {r : BitVec w.bits} {v : BitVec 128}
@@ -553,7 +558,7 @@ theorem page_low (a : BitVec 64) : pageOf a + (a &&& 0xfff#64) = a := by
     simp
 
 theorem page_base (hu : Setup img base callee u C s0) {data : Nat → BitVec 64} (hpl : Placed img base u.code callee data)
-    {ρ : Env} {st : St} {s : State} (hcore : Core u ρ s0 st s) {rn : Reg} {i key : Nat} (hreg : getR st.regs rn.toNat = .page i)
+    {ρ : Env} {st : St} {s : State} (hcore : Core u ρ s0 st s) {rn : Reg} {i key : Nat} (hreg : pgOf (getR st.regs rn.toNat) = some i)
     (hkey : pageKey u i = some key) (hrn : rn ≠ 31#5) : s.readGprSp rn .x = pageOf (data key) := by
   have hrn' : rn.toNat < 31 := by
     have h5 : rn.toNat ≠ 31 := fun c => hrn (BitVec.eq_of_toNat_eq c)
@@ -570,11 +575,70 @@ theorem page_base (hu : Setup img base callee u C s0) {data : Nat → BitVec 64}
       exact g3
     · cases hkey
   have h5 := (hcore.regs rn.toNat hrn').1
-  rw [hreg] at h5
-  rw [← hpage, ← (show gpr s rn.toNat = pageAt s0 i from h5)]
+  have h6 : gpr s rn.toNat = pageAt s0 i := by
+    unfold pgOf at hreg
+    split at hreg <;> rename_i hv <;> first | (cases hreg; rw [hv] at h5; exact h5) | cases hreg
+  rw [← hpage, ← h6]
   unfold State.readGprSp gpr
   rw [dite_eq_left hrn', dite_eq_left hrn']
   rfl
+
+theorem dataD_step (hu : Setup img base callee u C s0) {data : Nat → BitVec 64} (hpl : Placed img base u.code callee data)
+    (hval : Holds img u.data data) {ρ : Env} {st : St} {m : Mem} {s : State} {pc key i : Nat} {rt rn : Reg} {v : BitVec 64}
+    (hreg : pgOf (getR st.regs rn.toNat) = some i) (hv : u.data[key]? = some v) (hkey : pageKey u i = some key) (hrn : rn ≠ 31#5)
+    (hr : Rel u s0 ρ st m s) (hpc : s.pc = pcOf base pc) (hslot : SlotAt img callee data (pcOf base pc) (.loadD rt rn key)) :
+    ∃ s', runN 1 s = some (advance s') ∧ s'.pc = s.pc ∧ s'.mem = s.mem ∧ Rel u s0 ρ { st with regs := putR st.regs (vkey rt) (.full (.lit v.toNat)) } m s' := by
+  have hcore := hr.core ρ (Agree.refl _ _)
+  have hal : s.pc.toNat % 4 = 0 := by rw [hpc]; exact pc_aligned hu.al pc
+  obtain ⟨w, imm, h1, h2, h3, h4⟩ := hslot
+  have hload := word_loaded h1 (loaded hu hcore)
+  rw [← hpc] at hload
+  have hbase := page_base hu hpl hcore hreg hkey hrn
+  have hread : readMem s .x (data key) = some v := by
+    have h5 := ld64_shift img s 0#64 (data key) v (hval key v hv)
+      (fun x b hx => by rw [BitVec.zero_add]; exact loaded hu hcore x b hx)
+    rwa [BitVec.zero_add] at h5
+  have hne : (rn == Reg.sp) = false := beq_eq_false_iff_ne.2 hrn
+  have haddr : evalAddr s .x (.unsignedOff rn imm) = .ok (data key, none) := by
+    simp only [evalAddr, hne, Bool.and_false, Bool.false_and, Bool.false_eq_true, ite_false, hbase]
+    rw [show imm.setWidth 64 <<< MemWidth.scale .x = data key &&& 0xfff#64 from h4, page_low]
+  have hexec : execDM s (.ldr rt (.unsignedOff rn imm)) = some (advance (putD s rt v)) := by
+    simp only [execDM, haddr, hread, Option.map_some]
+    rfl
+  have hlit (ρ' : Env) : VOk ρ' s0 (.full (.lit v.toNat)) (v.setWidth 128) := by
+    show v.setWidth 128 = BitVec.ofNat 128 v.toNat
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+  have hrel : Rel u s0 ρ { st with regs := putR st.regs (vkey rt) (.full (.lit v.toNat)) } m (putD s rt v) :=
+    ⟨fun ρ' hρ => dreg_write (hr.core ρ' hρ) rt (hlit ρ') st.n, hr.zone.of_mem rfl⟩
+  exact ⟨_, next1_dm hal hload h2 h3 hexec, rfl, rfl, hrel⟩
+
+theorem dataQ_step (hu : Setup img base callee u C s0) {data : Nat → BitVec 64} (hpl : Placed img base u.code callee data)
+    (hval : Holds img u.data data) {ρ : Env} {st : St} {m : Mem} {s : State} {pc key i : Nat} {rt rn : Reg} {lo hi : BitVec 64}
+    (hreg : pgOf (getR st.regs rn.toNat) = some i) (hlo : u.data[key]? = some lo) (hhi : u.data[key + 1]? = some hi) (hkey : pageKey u i = some key) (hrn : rn ≠ 31#5)
+    (hr : Rel u s0 ρ st m s) (hpc : s.pc = pcOf base pc) (hslot : SlotAt img callee data (pcOf base pc) (.loadQ rt rn key)) :
+    ∃ s', runN 1 s = some (advance s') ∧ s'.pc = s.pc ∧ s'.mem = s.mem ∧ Rel u s0 ρ { st with regs := putR st.regs (vkey rt) (.full (.lit (hi ++ lo).toNat)) } m s' := by
+  have hcore := hr.core ρ (Agree.refl _ _)
+  have hal : s.pc.toNat % 4 = 0 := by rw [hpc]; exact pc_aligned hu.al pc
+  obtain ⟨w, off, h1, h2, h3, h4, h5, h6⟩ := hslot
+  have hload := word_loaded h1 (loaded hu hcore)
+  rw [← hpc] at hload
+  have hbase := page_base hu hpl hcore hreg hkey hrn
+  have hread {a v : BitVec 64} (ha : dwordAt img a = some v) : readMem s .x a = some v := by
+    have h5 := ld64_shift img s 0#64 a v ha (fun x b hx => by rw [BitVec.zero_add]; exact loaded hu hcore x b hx)
+    rwa [BitVec.zero_add] at h5
+  have hne : (rn == Reg.sp) = false := beq_eq_false_iff_ne.2 hrn
+  have hadd : s.readGprSp rn .x + off = data key := by rw [hbase, h5, page_low]
+  have hexec : execV s (.ldq rt rn off) = some (advance (putQ s rt (hi ++ lo))) := by
+    unfold execV
+    dsimp only
+    rw [hne, Bool.false_and, ite_eq_right Bool.false_ne_true, hadd, hread (hval key lo hlo), ← h6, hread (hval (key + 1) hi hhi)]
+    rfl
+  have hrel : Rel u s0 ρ { st with regs := putR st.regs (vkey rt) (.full (.lit (hi ++ lo).toNat)) } m (putQ s rt (hi ++ lo)) := by
+    refine ⟨fun ρ' hρ => ?_, hr.zone.of_mem rfl⟩
+    have hc := hr.core ρ' hρ
+    exact hc.of_same (regs_vec hc.regs rt fun _ => rfl) hc.fl (hc.vec.set rt (fun _ => rfl) (lit128 _)) hc.sp hc.spLe rfl rfl
+  exact ⟨_, next1_vec hal hload h2 h3 h4 hexec, rfl, rfl, hrel⟩
 
 theorem dataI_ok (hu : Setup img base callee u C s0) {data : Nat → BitVec 64} (hpl : Placed img base u.code callee data)
     (hval : Holds img u.data data) {k : Nat → St → Res} (hk : Cont u base C s0 k)
@@ -785,16 +849,26 @@ theorem lift_ok (hu : Setup img base callee u C s0) (f : Nat) : ∀ (first : Boo
         exact weak (tail_ok hu h hr hpc (hpl pc _ hg))
       · rename_i rd rn k' hg
         simp [addLoI, hrmap, lookupRMap] at h
+      · rename_i rd rn k' _ _ _ hg
+        have h : tabLo u pc st rd rn k' (liftCore u.noRo (jumpTo u.heads) f false (pc + 1)) = .ok p := h
+        obtain ⟨s', st', h1, h2, h3, h4, h5⟩ := tabLo_ok hu.entry hu.code hpl (loaded hu hcore) hu.al hg h hr hpc
+        exact weak (Out.after (a := 1) (one h1) (hk (pc + 1) st' p ρ m s' h2 h3 h4) fun F => by rw [h5])
       · rename_i rd k' hg
         simp [adrAtI, hrmap, lookupRMap] at h
       · rename_i op rt rn k' hg
         simp [memLoI, hrmap, lookupRMap] at h
       · rename_i op rt k' hg
         simp [litAtI, hrmap, lookupRMap] at h
+      · cases h
+      · cases h
       · rename_i w hw
         have hal : s.pc.toNat % 4 = 0 := by rw [hpc]; exact pc_aligned hu.al pc
         have hload := word_loaded (show wordAt img (pcOf base pc) = some w from hpl pc _ hw) (loaded hu hcore)
         rw [← hpc] at hload
+        split at h
+        · rename_i st' he
+          obtain ⟨t, h1, h2, h3, h4⟩ := effAt_ok he hr hal hload
+          exact weak (Out.after (a := 1) h1 (hk (pc + 1) st' p ρ m t h h4 (by rw [h2, hpc, pc_next])) fun F => by rw [h3])
         split at h
         · rename_i hd
           split at h
@@ -826,17 +900,25 @@ theorem lift_ok (hu : Setup img base callee u C s0) (f : Nat) : ∀ (first : Boo
               rw [h2, hpc, pc_next]
             · rename_i v _ _ hv
               rw [hzone] at h
-              rcases vecI_ok hu.world h hr with ⟨s', h1, h2, st', p', m', h3, h4, h5⟩ | ⟨h1, h2⟩
-              · refine weak (Out.after (a := 1) (next1_vec hal hload hd hdm hv h1) (hk (pc + 1) st' p' ρ m' _ h3 (h4.pc _) ?_)
+              rcases vecJ_ok hu.world h hr with ⟨s', h1, h2, st', ρ', p', m', h3, h4, h5⟩ | ⟨h1, h2⟩
+              · refine weak (Out.after (a := 1) (next1_vec hal hload hd hdm hv h1) (hk (pc + 1) st' p' ρ' m' _ h3 (h4.pc _) ?_)
                   fun F => h5 C F)
                 show s'.pc + 4#64 = _
                 rw [h2, hpc, pc_next]
               · exact weak (.inr ⟨fun F => h1 C F, fun hx => absurd (hu.world.exact hx) h2⟩)
         · rename_i i hi
           have hno : roRes u.noRo pc st i (liftCore u.noRo (jumpTo u.heads) f false (pc + 1)) = none := by simp [roRes, hblobs, hrmap]
-          unfold instrIRo at h
-          rw [hno] at h
-          exact weak (instr_ok hu hk h hr hpc (next1_word hal hload hi))
+          split at h
+          · rename_i r hq
+            subst h
+            have hq : tabI u lost pc st i (liftCore u.noRo (jumpTo u.heads) f false) = some (.ok p) := hq
+            rcases tabI_ok (rw := u.sig.ret) (C := C) hu.entry hu.code hpl (loaded hu hcore) lost_none hq hr hpc with
+              ⟨s', pc', st', q, h1, h2, h3, h4, _, h6⟩ | ⟨h1, h2⟩
+            · exact weak (Out.after (a := 1) (one ((next1_word hal hload hi).trans h1)) (hk pc' st' q ρ m s' h2 h3 h4) h6)
+            · exact weak (.inr ⟨h1, fun hx => by rw [h2] at hx; cases hx⟩)
+          · unfold instrIRo at h
+            rw [hno] at h
+            exact weak (instr_ok hu hk h hr hpc (next1_word hal hload hi))
 where
   findHead_ok {hs : List Head} {i pc j : Nat} (h : findHead hs i pc = some j) :
       ∃ t : Head, hs[j - i]? = some t ∧ t.pc = pc := by
@@ -2186,7 +2268,7 @@ theorem page_ok_ro {rbase : Nat → BitVec 64} (hu : RoSetup img base callee rba
 theorem page_base_ro {rbase : Nat → BitVec 64} (hu : RoSetup img base callee rbase u C s0)
     {data : Nat → BitVec 64} (hpl : Placed img base u.code callee data)
     {ρ : Env} {st : St} {s : State} (hcore : Core u ρ s0 st s rbase) {rn : Reg} {i key : Nat}
-    (hreg : getR st.regs rn.toNat = .page i) (hkey : pageKey u i = some key) (hrn : rn ≠ 31#5) :
+    (hreg : pgOf (getR st.regs rn.toNat) = some i) (hkey : pageKey u i = some key) (hrn : rn ≠ 31#5) :
     s.readGprSp rn .x = pageOf (data key) := by
   have hrn' := toNat_lt hrn
   have hpage : pageAt s0 i = pageOf (data key) := by
@@ -2200,8 +2282,10 @@ theorem page_base_ro {rbase : Nat → BitVec 64} (hu : RoSetup img base callee r
       exact g3
     · cases hkey
   have h5 := (hcore.regs rn.toNat hrn').1
-  rw [hreg] at h5
-  rw [← hpage, ← (show gpr s rn.toNat = pageAt s0 i from h5)]
+  have h6 : gpr s rn.toNat = pageAt s0 i := by
+    unfold pgOf at hreg
+    split at hreg <;> rename_i hv <;> first | (cases hreg; rw [hv] at h5; exact h5) | cases hreg
+  rw [← hpage, ← h6]
   unfold State.readGprSp gpr
   rw [dite_eq_left hrn', dite_eq_left hrn']
   rfl
@@ -2281,12 +2365,6 @@ theorem dataQ_ok_ro {rbase : Nat → BitVec 64} (hu : RoSetup img base callee rb
     · cases h
   · cases h
 
-theorem okRV_nonro {as : List (Width × E)} {t c : RV} (htj : t ≠ .junk)
-    (h : okRV as t c = true) : isRo t = false ∧ isRo c = false := by
-  cases t with
-  | junk => exact absurd rfl htj
-  | _ => cases c <;> simp [okRV, isRo] at h ⊢
-
 theorem okRV_ok_ro {rbase : Nat → BitVec 64} {ρ ρ' : Env} {as : List (Width × E)} {s0 : State} {bt : BitVec 64} {t c : RV} {v : BitVec 64}
     (h : okRVRo as t c = true) (hv : RVok ρ s0 bt c v rbase)
     (ha : ∀ (j : Nat) (w : Width) (e : E), as[j]? = some (w, e) → ρ' j = Val.mk w (e.ev ρ w)) : RVok ρ' s0 bt t v rbase := by
@@ -2306,8 +2384,7 @@ theorem okRV_ok_ro {rbase : Nat → BitVec 64} {ρ ρ' : Env} {as : List (Width 
     exact hv
   · by_cases htj : t = .junk
     · subst htj; trivial
-    · obtain ⟨ht, hc⟩ := okRV_nonro htj h
-      exact rvok_rbase_irrel ht (okRV_ok h (rvok_rbase_irrel hc hv) ha)
+    · exact okRV_ok h hv ha
 
 theorem jump_ok_ro {rbase : Nat → BitVec 64} (hu : RoSetup img base callee rbase u C s0)
     {h pc : Nat} {t : Head} {st : St} {p : Prog} {ρ : Env} {m : Mem} {s : State}
@@ -2373,7 +2450,7 @@ theorem jump_ok_ro {rbase : Nat → BitVec 64} (hu : RoSetup img base callee rba
           | some cv =>
             rw [hf] at h1
             have hcell := findCell_mem hf
-            have hcw : ∀ {o : Nat} {wd : Width} {cs : List Cell} {v : RV}, findCell o wd cs = some v →
+            have hcw : ∀ {o : Nat} {wd : MemWidth} {cs : List Cell} {v : RV}, findCell o wd cs = some v →
                 ∃ d ∈ cs, d.off = o ∧ d.wd = wd ∧ d.rv = v := by
               intro o wd cs v h
               induction cs with

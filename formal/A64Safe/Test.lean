@@ -1,8 +1,37 @@
 import A64Safe
 import A64Safe.Main
 import A64Safe.OutTest
+import A64Safe.AnyTest
+import A64Safe.KnowTest
+import A64Safe.KnowAimTest
 import A64Safe.OutSlip
 import A64Safe.OutRow
+import A64Safe.MemTest
+import A64Safe.HeapTest
+import A64Safe.HeapRelTest
+import A64Safe.RowTest
+import A64Safe.TableTest
+import A64Run.Rec
+import A64Safe.NeedTest
+import A64Safe.UbTest
+import A64Safe.MachTest
+import A64Safe.PassTest
+import A64Safe.GiveTest
+import A64Safe.RangeTest
+import A64Safe.RegionTest
+import A64Safe.SumTest
+import A64Safe.ChkTest
+import A64Safe.ChkCalmTest
+import A64Safe.WholeTest
+import A64Safe.AddrTest
+import A64Safe.EndTest
+import A64Safe.ExclTest
+import A64Safe.OneTest
+import A64Safe.EdgeTest
+import A64Safe.FixedTest
+import A64Safe.LendTest
+import A64Safe.VarTest
+import A64Safe.OutArithTest
 
 set_option autoImplicit false
 set_option maxRecDepth 100000
@@ -472,7 +501,8 @@ def rawRows (l : String) : List String := ((last [l]).filter (·.1 == "unwritten
 #guard tableOf "ro_oob w 1 w 0 %page:1:0 %memlo:w:1:1:0 1ac10800 d65f03c0 *2a000000 @0:0:4" == none
 
 #guard tableOf "pac_ok w 1 w 0 d503233f 11000400 d50323bf d65f03c0" == some [("wrap", "hint")]
-#guard tableOf "pacib_no w 1 w 0 d503237f d65f03c0" == none
+#guard tableOf "pacib_ok w 1 w 0 d503237f 11000400 d50323ff d65f03c0" == some [("wrap", "hint")]
+#guard tableOf "pacib_no w 1 w 0 dac10420 d65f03c0" == none
 
 def noted (done : List (String × Main.Item)) (request : String) : Option (Main.Item × Bool) :=
   (Main.read done (request.splitOn " ")).toOption.map fun i =>
@@ -576,7 +606,7 @@ def walk (rest : String) : String :=
   s!"fn walk w 0 0 %page:0:0 %addlo:0:0:0 %page:1:1 %addlo:1:1:1 52800002 b8404403 0b030042 eb01001f 54ffffa1 2a0203e0 d65f03c0 $8 $4 #0:0:0 #1:1:0{rest}"
 
 #guard says "fn uaf w 2 p4@1 w 1 !free a9be7bfd a9014ff4 910003fd 2a0103f4 aa0003f3 @0 34000074 b9400260 14000002 2a1f03e0 a9414ff4 a8c27bfd d65f03c0"
-  "assumes of free: it returns, keeps x19-x30, sp, d8-d15, the caller's frame and the code, and leaves everything mapped, so a use after free does not show"
+  "contract\tunknown\t\tfree is given a pointer that is not known to come from malloc"
 
 #guard says under "+0x4\toutside\tinput" && says under "at a0 + 17179869180 with a0 -> 0 bytes, a1 = 0"
 #guard says (pair "") "outside\tinput" && says (pair "") "at g0 + 4 with g0 -> 4 bytes"

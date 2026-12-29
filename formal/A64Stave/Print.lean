@@ -131,6 +131,8 @@ def zFlow (vs : Vars) : Prog → List (Nat × List Nat)
   | .callP w _ _ k => zFlow (vs.push ⟨w, 0⟩ .bits) k
   | .load w _ k => zFlow (vs.push ⟨w, 0⟩ .bits) k
   | .store _ _ _ _ k => zFlow vs k
+  | .loadN _ _ k => zFlow (vs.push ⟨.w, 0⟩ .bits) k
+  | .storeN _ _ _ _ k => zFlow vs k
   | .jump h as => [(h, as.map fun a => zeros vs a.2)]
   | .ret _ => []
 
@@ -413,6 +415,8 @@ def pP (c : Cx) (ret : Cls) (ind : String) (t : Nat) (vs : Vars) (p : Prog) (out
   | .store w size off v k => do
     if size != c.size then .error "a store names another frame size"
     pP c ret ind (t + 1) vs k (← pStore c ind t vs w off v out)
+  | .loadN _ _ _ => .error "a load of a byte or halfword of the stack area"
+  | .storeN _ _ _ _ _ => .error "a store of a byte or halfword of the stack area"
 
 def params (ws : List (Width × Cls)) (os : List Bool) (zs : List Nat := []) : Vars :=
   ws.zipIdx.foldl (fun vs ((w, q), i) => vs.push ⟨w, zs.getD i 0⟩ q (os.getD i false)) ⟨#[], #[], #[]⟩

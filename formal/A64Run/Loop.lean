@@ -314,6 +314,18 @@ theorem run_shape {rw : Width} (C : Calls) (p : Prog) : ∀ (n : Nat) (ρ : Env)
     cases stW size m (off.ev ρ .x) w (v.ev ρ w) with
     | none => exact .inl ⟨none, fun _ => rfl⟩
     | some v => exact ih _ _ _
+  | loadN h off k ih =>
+    intro n ρ m
+    simp only [Prog.run]
+    cases ldN m (off.ev ρ .x) h with
+    | none => exact .inl ⟨none, fun _ => rfl⟩
+    | some v => exact ih _ _ _
+  | storeN h size off v k ih =>
+    intro n ρ m
+    simp only [Prog.run]
+    cases stN size m (off.ev ρ .x) h (v.ev ρ .w) with
+    | none => exact .inl ⟨none, fun _ => rfl⟩
+    | some v => exact ih _ _ _
 
 def AllArgs : List Width → (List Val → Prop) → Prop
   | [], P => P []
@@ -537,6 +549,18 @@ theorem pf_load {F : Blocks rw} {n : Nat} {ρ : Env} {m : Mem} (w : Width) (off 
 theorem pf_store {F : Blocks rw} {n : Nat} {ρ : Env} {m : Mem} (w : Width) (size : Nat) (off v : E) (k : Prog)
     (x : Option Mem) (b : Mem → Option (BitVec rw.bits)) (hx : x = stW size m (off.ev ρ .x) w (v.ev ρ w))
     (hb : ∀ m', b m' = k.run C F n ρ m') : x.bind b = (Prog.store w size off v k).run C F n ρ m := by
+  subst hx
+  exact congrArg _ (funext hb)
+
+theorem pf_loadN {F : Blocks rw} {n : Nat} {ρ : Env} {m : Mem} (h : Bool) (off : E) (k : Prog)
+    (x : Option (BitVec 32)) (b : BitVec 32 → Option (BitVec rw.bits)) (hx : x = ldN m (off.ev ρ .x) h)
+    (hb : ∀ v, b v = k.run C F (n + 1) (ρ.set n (Val.mk .w v)) m) : x.bind b = (Prog.loadN h off k).run C F n ρ m := by
+  subst hx
+  exact congrArg _ (funext hb)
+
+theorem pf_storeN {F : Blocks rw} {n : Nat} {ρ : Env} {m : Mem} (h : Bool) (size : Nat) (off v : E) (k : Prog)
+    (x : Option Mem) (b : Mem → Option (BitVec rw.bits)) (hx : x = stN size m (off.ev ρ .x) h (v.ev ρ .w))
+    (hb : ∀ m', b m' = k.run C F n ρ m') : x.bind b = (Prog.storeN h size off v k).run C F n ρ m := by
   subst hx
   exact congrArg _ (funext hb)
 

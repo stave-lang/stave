@@ -29,6 +29,13 @@ def srcRV : RV → String
   | .roPage k b off => s!".roPage {k} {b} {off}"
   | .ro b e => s!".ro {b} ({srcE e})"
   | .gpage k e => s!".gpage {k} ({srcE e})"
+  | .quad a b => s!".quad ({srcE a}) ({srcE b})"
+  | .spot (.code t) => s!".spot (.code {t})"
+  | .spot (.tab i j) => s!".spot (.tab {i} {j})"
+  | .spot (.rel i j t) => s!".spot (.rel {i} {j} {t})"
+  | .spot .tp => ".spot .tp"
+  | .spot (.tpHi i) => s!".spot (.tpHi {i})"
+  | .spot (.pg i) => s!".spot (.pg {i})"
   | .junk => ".junk"
 
 def srcRegs (l : List (Nat × RV)) : String :=
@@ -36,23 +43,33 @@ def srcRegs (l : List (Nat × RV)) : String :=
   let k := l.length - scratchD.length
   if l.drop k = scratchD then (if k = 0 then "scratchD" else s!"{one (l.take k)} ++ scratchD") else one l
 
-def srcSt (st : St) : String :=
-  s!"⟨{st.n}, {srcRegs st.regs}, .junk, {st.sp}, {ls (fun (c : Cell) => s!"⟨{c.off}, {srcW c.wd}, {srcRV c.rv}⟩") st.cells}⟩"
-
-def srcHead (h : Head) : String :=
-  s!"⟨{h.pc}, {ls srcW h.params}, {srcSt h.st}⟩"
-
 def srcMW : MemWidth → String
   | .b => ".b"
   | .h => ".h"
   | .w => ".w"
   | .x => ".x"
 
+def srcSt (st : St) : String :=
+  s!"⟨{st.n}, {srcRegs st.regs}, .junk, {st.sp}, {ls (fun (c : Cell) => s!"⟨{c.off}, {srcMW c.wd}, {srcRV c.rv}⟩") st.cells}⟩"
+
+def srcHead (h : Head) : String :=
+  s!"⟨{h.pc}, {ls srcW h.params}, {srcSt h.st}⟩"
+
 def srcLoMem : LoMem → String
   | .ldr mw signed w => s!".ldr {srcMW mw} {signed} {srcW w}"
   | .str mw w => s!".str {srcMW mw} {srcW w}"
   | .fldr => ".fldr"
   | .fstr => ".fstr"
+
+def packed (l : List Nat) : List (Nat × Nat) :=
+  l.foldr (fun e out => match out with
+    | (x, n) :: t => if x = e then (x, n + 1) :: t else (e, 1) :: out
+    | [] => [(e, 1)]) []
+
+def srcRuns (l : List Nat) : String :=
+  let ps := packed l
+  if ps.length * 2 < l.length then "(" ++ " ++ ".intercalate (ps.map fun (e, n) => s!"List.replicate {n} {e}") ++ ")"
+  else ls toString l
 
 def srcSlot : Slot → String
   | .word w => s!".word 0x{String.ofList (Nat.toDigits 16 w.toNat)}#32"
@@ -63,8 +80,11 @@ def srcSlot : Slot → String
   | .tail k => s!".tail {k}"
   | .addLo rd rn k => s!".addLo {rd.toNat} {rn.toNat} {k}"
   | .adrAt rd k => s!".adrAt {rd.toNat} {k}"
+  | .tls hi rd rn k => s!".tls {hi} {rd.toNat} {rn.toNat} {k}"
+  | .gotLo rt rn g k => s!".gotLo {rt.toNat} {rn.toNat} {g} {k}"
   | .memLo op rt rn k => s!".memLo ({srcLoMem op}) {rt.toNat} {rn.toNat} {k}"
   | .litAt op rt k => s!".litAt ({srcLoMem op}) {rt.toNat} {k}"
+  | .tabLo rd rn k mw rel es => s!".tabLo {rd.toNat} {rn.toNat} {k} {srcMW mw} {rel} {srcRuns es}"
 
 def srcSig (g : Sig) : String :=
   s!"⟨{ls srcW g.args}, {srcW g.ret}, {g.depth}, {ls toString g.keep}, {g.exact}, {ls toString g.locs}, {g.fret}⟩"

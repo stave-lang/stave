@@ -612,6 +612,8 @@ theorem run_near {hs : List Nat} {wss : List (List Width)} {rw : Width} {rc : Cl
         trivial
       · rw [show A64Run.stW s mm (o.ev σ .x) .x (v.ev ρ .x) = some a from h4, show A64Run.stW s mm' (o.ev σ .x) .x (v.ev σ .x) = some b from h5]
         exact ih _ _ _ _ _ _ _ h2 h hz (by rw [hw]; exact h6)
+  | loadN _ _ _ _ => exact fun _ _ _ _ _ _ _ hc => by cases hc
+  | storeN _ _ _ _ _ _ => exact fun _ _ _ _ _ _ _ hc => by cases hc
 
 theorem iter_near {ps : List Prog} {hs : List Nat} {wd : Area8}
     (hm : marksOk u.callees ls hs (u.heads.map (·.params)) u.sig.ret (resCls u.sig) wd 0 hs (u.heads.map (·.params)) ps = true) (k : Nat) :

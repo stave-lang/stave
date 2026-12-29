@@ -34,7 +34,7 @@ theorem right : refused c_word.unit c_word.progs = false ∧ refused c_part.unit
     refused c_below.unit c_below.progs = false ∧ refused c_unread.unit c_unread.progs = false := by
   decide +kernel
 
-theorem high_half : stop (slot c_word.unit 3 0xb9400fe1#32) 0 = some (.badFrame 3) := by
+theorem high_half : refused (slot c_word.unit 3 0xb9400fe1#32) c_word.progs = true := by
   decide +kernel
 
 theorem high_half_in_model :
@@ -50,10 +50,10 @@ theorem low_half_overwritten : refused (slot c_word.unit 2 0xb9000be1#32) c_word
 theorem never_written : stop (slot c_word.unit 1 0xd503201f#32) 0 = some (.badFrame 3) := by
   decide +kernel
 
-theorem second_byte : (stop (slot c_part.unit 3 0x394027e2#32) 0).map Stop.pc = some 3 := by
+theorem second_byte : refused (slot c_part.unit 3 0x394027e2#32) c_part.progs = true := by
   decide +kernel
 
-theorem signed_byte : (stop (slot c_part.unit 3 0x398023e2#32) 0).map Stop.pc = some 3 := by
+theorem signed_byte : refused (slot c_part.unit 3 0x398023e2#32) c_part.progs = true := by
   decide +kernel
 
 theorem half_for_byte : refused (slot c_part.unit 3 0x794013e2#32) c_part.progs = true := by
@@ -76,7 +76,15 @@ def area (lo size : Nat) : Fn := { c_below.unit with lo, size }
 theorem address_in_area : stop (area 0 48) 0 = some (.badFrame 2) := by
   decide +kernel
 
-theorem area_starts_late : stop (area 24 24) 0 = some (.badFrame 6) := by
+def modelOf (u : Fn) (x y : BitVec 64) : Option (Option (BitVec 64)) :=
+  match u.block 0 with
+  | .ok p => some (p.run (rw := .x) noCalls (fun _ _ _ => none) 2 (envOf [.x x, .x y]) noMem)
+  | .error _ => none
+
+theorem area_starts_late : refused (area 24 24) c_below.progs = true ∧ modelOf (area 24 24) 4 7 = some none := by
+  decide +kernel
+
+theorem area_starts_early : modelOf (area 16 32) 4 7 = some (some 7) ∧ modelOf (area 16 32) 5 7 = some (some 0) := by
   decide +kernel
 
 theorem area_ends_early : refused (area 16 16) c_below.progs = true := by
@@ -103,8 +111,8 @@ def planned (code : List Slot) (args : List Width) (ret : Width) : Option (List 
 #print axioms c_below.correct
 #print axioms c_unread.correct
 #print axioms c_step.correct
-#print axioms partI_ok
-#print axioms part_read
+#print axioms cutCell_ok
+#print axioms getCell_ok
 
 end A64Run.TestCells
 

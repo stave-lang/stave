@@ -46,6 +46,11 @@ def condHolds (c : Cond) (f : Nzcv) : Bool :=
 
 end Nzcv
 
+structure Unsaid where
+  word : BitVec 32 → (Fin 31 → BitVec 64) → (Fin 32 → BitVec 128) → Nzcv → BitVec 128 := fun _ _ _ _ => 0#128
+  fails : BitVec 64 → BitVec 64 → (Fin 31 → BitVec 64) → (Fin 32 → BitVec 128) → Nzcv → (BitVec 64 → Option (BitVec 8)) → (SysReg → BitVec 64) → Bool :=
+    fun _ _ _ _ _ _ _ => false
+
 structure State where
   gprs : Fin 31 → BitVec 64
   sp : BitVec 64
@@ -54,6 +59,7 @@ structure State where
   mem : BitVec 64 → Option (BitVec 8)
   sysregs : SysReg → BitVec 64
   vregs : Fin 32 → BitVec 128 := fun _ => 0#128
+  unsaid : Unsaid := {}
 
 namespace State
 

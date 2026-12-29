@@ -1,4 +1,4 @@
-import A64
+import A64Run.VMemM
 import Arm64.SimdFp
 
 set_option autoImplicit false
@@ -46,6 +46,7 @@ inductive V where
   | dup4 (rd rn : Reg)
   | pair (op : VPair) (rd rn rm : Reg)
   | mask (gt : Bool) (rd rn rm : Reg)
+  | mem (m : VM)
   deriving DecidableEq, Repr
 
 def rep8 (b : BitVec 8) : BitVec 64 := b.setWidth 64 * 0x0101010101010101#64
@@ -95,9 +96,7 @@ def decodeV (w : BitVec 32) : Option V :=
   else if w &&& 0xffe0fc00#32 = 0x7e60e400#32 then some (.mask false rt rn (w.extractLsb' 16 5))
   else if w &&& 0xffe0fc00#32 = 0x7ee0e400#32 then some (.mask true rt rn (w.extractLsb' 16 5))
   else if w &&& 0xffff8000#32 = 0x1e438000#32 then some (.fix rt rn (64 - (w.extractLsb' 10 6).toNat))
-  else none
-
-def vreg (s : State) (r : Reg) : BitVec 128 := s.vregs ⟨r.toNat, r.isLt⟩
+  else (decodeVM w).map .mem
 
 def halves (q : Bool) (v : BitVec 128) : List (BitVec 64) :=
   if q then [v.setWidth 64, (v >>> 64).setWidth 64] else [v.setWidth 64]
@@ -105,9 +104,6 @@ def halves (q : Bool) (v : BitVec 128) : List (BitVec 64) :=
 def putAll (s : State) (a : BitVec 64) : List (BitVec 64) → State
   | [] => s
   | v :: vs => putAll (writeMem s .x a v) (a + 8#64) vs
-
-def putQ (s : State) (r : Reg) (v : BitVec 128) : State :=
-  { s with vregs := fun i => if i.val = r.toNat then v else s.vregs i }
 
 def fixD (k : Nat) (a : BitVec 32) : BitVec 64 :=
   if a.toNat == 0 then 0#64 else (Arm64.fpPackFinite .f64 false (-(k : Int)) a.toNat false 0#2 false).1
@@ -129,6 +125,7 @@ def execV (s : State) : V → Option State
   | .pair op rd rn rm => some (advance (putQ s rd (op.ev (vreg s rn) (vreg s rm))))
   | .mask gt rd rn rm => some (advance (putQ s rd ((maskD gt ((vreg s rn).setWidth 64) ((vreg s rm).setWidth 64)).setWidth 128)))
   | .fix rd rn k => some (advance (putQ s rd ((fixD k ((s.readGpr rn .w).setWidth 32)).setWidth 128)))
+  | .mem m => execVM s m
   | .st rs q rn off =>
     let b := s.readGprSp rn .x
     let vs := rs.flatMap fun r => halves q (vreg s r)

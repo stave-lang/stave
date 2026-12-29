@@ -1,0 +1,493 @@
+family ptrslice
+axes: el=int pl=field ac=index ct=for ca=own id=checksum
+T: u32 u16 u64
+common:
+struct slice { const $T *p; u64 n; };
+helper sum: $T@1, u64 -> u32
+u32 @sum(struct slice s) {
+  u32 r = 0;
+  u64 i;
+  for (i = 0; <%off1:i < s.n%%i <= s.n%>; i++) r += (u32)s.p[i];
+  return r;
+}
+main use: $T@1, u64, u64 -> u32
+u32 @use(const $T *p, u64 n, u64 from) {
+  struct slice s;
+  if (from > n) return 0;
+  s.p = p + from;
+  s.n = <%offset:n - from%%n%>;
+  return @sum(s);
+}
+
+family ptrtake
+axes: el=int pl=field ac=index ct=for ca=own id=filter
+T: u16 u32 u8
+common:
+struct slice { const $T *p; u64 n; };
+helper take: $T@1, u64, u64 -> {"ptr": "$T", "in": 0}
+struct slice @take(struct slice s, u64 k) {
+  <%nocheck:if (k > s.n) k = s.n;%%%>
+  s.n = k;
+  return s;
+}
+main use: $T@1, u64, u64 -> u32
+u32 @use(const $T *p, u64 n, u64 k) {
+  struct slice s = {p, n}, t = @take(s, k);
+  u32 r = 0;
+  u64 i;
+  for (i = 0; i < t.n; i++) r += (u32)t.p[i];
+  return r ^ (u32)<%^nocheck.2:(t.n ? t.p[0] : 0)%%t.p[0]%>;
+}
+
+family ptrmany
+axes: el=int pl=arg ac=index ct=for ca=own id=checksum
+T: u32 u8 u16
+K: 6 9 5
+helper mix: $T@1, u32, $T@3, u32, $T@5, u32, $T@7, u32, $T@9, u32 -> u32
+u32 @mix(const $T *a, u32 an, const $T *b, u32 bn, const $T *c, u32 cn, const $T *d, u32 dn, const $T *e, u32 en) {
+  u32 i, r = 0;
+  for (i = 0; i < an; i++) r += (u32)a[i];
+  for (i = 0; i < bn; i++) r ^= (u32)b[i];
+  for (i = 0; i < cn; i++) r += (u32)c[i];
+  for (i = 0; i < dn; i++) r ^= (u32)d[i];
+  for (i = 0; <%off1:i < en%%i <= en%>; i++) r += (u32)e[i];
+  return r;
+}
+main use: $T*$K, u32 -> u32
+u32 @use(const $T *a, u32 k) {
+  $T b[3];
+  u32 i;
+  for (i = 0; i < 3; i++) b[i] = ($T)(k >> i);
+  return @mix(a, $K, b, 3, a + 1, $K - 1, b, 2, <%swap:b, 3%%b, $K%>);
+}
+
+family ptrbsearch
+axes: el=int pl=arg ac=index ct=recursion ca=own id=search
+T: u32 u16 u64
+K: 8 15 6
+helper find: $T@1, u32, $T -> u32
+u32 @find(const $T *p, u32 n, $T key) {
+  u32 m = n / 2;
+  <%nocheck:if (!n) return 0;%%%>
+  if (p[m] == key) return 1;
+  if (p[m] < key) return @find(p + m + 1, n - m<%off1: - 1%%%>, key);
+  return @find(p, m, key);
+}
+main use: $T*$K, $T -> u32
+u32 @use(const $T *a, $T key) {
+  return @find(a, <%count:$K%%$K * 2%>, key);
+}
+
+family ptrquick
+axes: el=int pl=arg ac=index ct=recursion ca=own id=sort
+T: u32 u16 i32
+K: 6 9 12
+helper sort: $T@1, u32 -> void
+void @sort($T *p, u32 n) {
+  $T v, t;
+  u32 i, k = 0;
+  if (n < 2) return;
+  v = p[n - 1];
+  for (i = 0; i < n - 1; i++)
+    if (p[i] < v) {
+      t = p[i];
+      p[i] = p[k];
+      p[k] = t;
+      k++;
+    }
+  p[n - 1] = p[k];
+  p[k] = v;
+  @sort(p, k);
+  @sort(p + k + 1, n - k<%off1: - 1%%%>);
+}
+main use: $T*$K, u32 -> $T
+$T @use(const $T *s, u32 k) {
+  $T a[$K];
+  u32 i;
+  for (i = 0; i < $K; i++) a[i] = s[i];
+  @sort(a, <%count:$K%%$K + 1%>);
+  return a[k % $K];
+}
+
+family ptrsift
+axes: el=int pl=arg ac=index ct=while ca=own id=sort
+T: u32 u16 u64
+K: 8 6 10
+helper sift: $T@1, u32, u32 -> void
+void @sift($T *p, u32 n, u32 i) {
+  while (i < n / 2) {
+    u32 c = 2 * i + 1;
+    $T t = p[i];
+    if (<%nocheck:c + 1 < n && %%%>p[c + 1] > p[c]) c++;
+    if (t >= p[c]) return;
+    p[i] = p[c];
+    p[c] = t;
+    i = c;
+  }
+}
+main use: $T*$K, u32 -> $T
+$T @use(const $T *s, u32 k) {
+  $T a[$K], t;
+  u32 i;
+  for (i = 0; i < $K; i++) a[i] = s[i];
+  for (i = $K / 2; i-- > 0;) @sift(a, $K, i);
+  t = a[0];
+  a[0] = a[$K - 1];
+  a[$K - 1] = t;
+  @sift(a, <%count:$K - 1%%$K + 1%>, 0);
+  return a[k % $K];
+}
+
+family ptrinsert
+axes: el=int pl=arg ac=end ct=nested ca=own id=sort
+T: u32 u16 u64
+K: 7 5 10
+helper sort: $T@1, u32 -> void
+void @sort($T *p, u32 n) {
+  u32 i, j;
+  for (i = 1; i < n; i++) {
+    $T v = p[i];
+    for (j = i; <%order:j && p[j - 1] > v%%p[j - 1] > v && j%>; j--) p[j] = p[j - 1];
+    p[j] = v;
+  }
+}
+main use: $T*$K, u32 -> $T
+$T @use(const $T *s, u32 k) {
+  $T a[$K];
+  u32 i;
+  for (i = 0; i < $K; i++) a[i] = s[i] ^ ($T)k;
+  @sort(a, <%elemsize:$K%%sizeof a%>);
+  return a[k % $K];
+}
+
+family ptrmutual
+axes: el=int pl=arg ac=walk ct=recursion ca=own id=checksum
+T: u32 u8 u16
+helper odd: $T@1, u32 -> u32
+u32 @odd(const $T *p, u32 n) {
+  if (!n) return 1;
+  return (u32)p[0] * 3 + @even(p + 1, n - 1);
+}
+helper even: $T@1, u32 -> u32
+u32 @even(const $T *p, u32 n) {
+  <%nocheck:if (n < 2) return n;%%if (!n) return 0;%>
+  return (u32)(p[0] ^ p[1]) + 5 * @odd(p + 2, n - 2);
+}
+main use: $T@1, u32, u32 -> u32
+u32 @use(const $T *p, u32 n, u32 k) {
+  if (!n) return k;
+  return @odd(p + 1, <%offset:n - 1%%n%>) + k;
+}
+
+family ptrbits
+axes: el=int pl=arg ac=mask ct=if ca=own id=bitmap
+T: u32 u64 u8
+K: 4 3 7
+helper set: $T@1, u32, u32 -> u32
+u32 @set($T *b, u32 words, u32 i) {
+  u32 w = 8 * sizeof($T);
+  if (<%off1:i / w >= words%%i / w > words%>) return 0;
+  b[i / w] |= ($T)(($T)1 << (i % w));
+  return 1;
+}
+main use: u32, u32 -> u32
+u32 @use(u32 i, u32 j) {
+  $T b[$K];
+  u32 k;
+  for (k = 0; k < $K; k++) b[k] = 0;
+  k = @set(b, $K, i);
+  k += @set(b, <%count:$K%%$K * 8%>, j);
+  return k + (u32)b[i % $K];
+}
+
+family ptraxpy
+axes: el=float pl=arg ac=index ct=for ca=own id=matrix
+T: f64 f32
+K: 8 5 16
+helper axpy: $T@3, $T@3, $T, u32 -> void
+void @axpy($T *y, const $T *x, $T a, u32 n) {
+  u32 i;
+  for (i = 0; <%off1:i < n%%i <= n%>; i++) y[i] += a * x[i];
+}
+main use: $T*$K, $T -> $T
+$T @use(const $T *x, $T a) {
+  $T y[<%short:$K%%$K - 1%>];
+  u32 i;
+  for (i = 0; i < sizeof y / sizeof y[0]; i++) y[i] = ($T)i;
+  @axpy(y, x, a, $K);
+  return y[0] + y[$K - 2];
+}
+
+family ptrsigned
+axes: el=int pl=arg ac=index ct=if ca=own id=search
+T: u32 u8 i64
+helper at: $T@1, i32, i32 -> $T
+$T @at(const $T *p, i32 n, i32 i) {
+  if (<%signed:i < 0 || %%%>i >= n) return 0;
+  return p[i];
+}
+main use: $T@1, i32, i32, i32 -> $T
+$T @use(const $T *p, i32 n, i32 i, i32 j) {
+  $T a = @at(p, n, i);
+  return a ^ @at(p, <%count:n%%(n < 0 ? 0 : n) | 3%>, j);
+}
+
+family ptrtri
+axes: el=int pl=arg ac=index ct=if ca=own id=matrix
+T: u32 u16 u64
+K: 4 5 6
+helper get: $T*${K*(K+1)//2}, u32, u32 -> $T
+$T @get(const $T *p, u32 i, u32 j) {
+  if (i <%off1:>=%%>%> $K || j >= $K) return 0;
+  if (j > i) return p[j * (j + 1) / 2 + i];
+  return p[i * (i + 1) / 2 + j];
+}
+main use: $T, u32, u32 -> $T
+$T @use($T s, u32 i, u32 j) {
+  $T a[<%short:${K*(K+1)//2}%%${K*(K-1)//2}%>];
+  u32 k;
+  for (k = 0; k < sizeof a / sizeof a[0]; k++) a[k] = s + ($T)k;
+  return @get(a, i, j) + a[k - 1];
+}
+
+family ptrstride
+axes: el=int pl=arg ac=stride ct=nested ca=own id=matrix
+R: 3 4 2
+C: 5 8 6
+helper fill: {"ptr": "u8", "size": {"args": [2, 3], "mul": 1, "add": 0}}, u32, u32, u32, u8 -> void
+void @fill(u8 *p, u32 w, u32 h, u32 stride, u8 v) {
+  u32 x, y;
+  <%nocheck:if (w > stride) return;%%%>
+  for (y = 0; y < h; y++)
+    for (x = 0; x < w; x++) p[(u64)y * stride + x] = v;
+}
+main use: u32, u32 -> u32
+u32 @use(u32 v, u32 k) {
+  u8 a[${R*C}];
+  u32 i;
+  for (i = 0; i < sizeof a; i++) a[i] = (u8)i;
+  @fill(a, 2, <%swap:$R, $C%%$C, $R + 1%>, (u8)v);
+  return a[k % sizeof a];
+}
+
+family ptrcompact
+axes: el=int pl=arg ac=index ct=for ca=own id=filter
+T: u32 u8 u16
+K: 6 8 5
+helper keep: $T@1, u32 -> u32
+u32 @keep($T *p, u32 n) {
+  u32 i, k = 0;
+  for (i = 0; <%off1:i < n%%i <= n%>; i++)
+    if (p[i] & 1) p[k++] = p[i];
+  return k;
+}
+main use: $T*$K, u32 -> u32
+u32 @use($T *p, u32 k) {
+  u32 n = @keep(p, $K);
+  <%div0:if (!n) return 0;%%%>
+  return (u32)p[k % n];
+}
+
+family ptrpairs
+axes: el=int pl=field ac=index ct=for ca=own id=matrix
+T: u32 u16 u64
+K: 6 9 4
+common:
+struct two { const $T *a; const $T *b; u32 n; };
+helper dot: {"ptr": "u64", "count": 3, "type": "struct two", "fields": [{"at": 0, "ptr": "$T", "len_at": 16, "len_type": "u32"}, {"at": 8, "ptr": "$T", "len_at": 16, "len_type": "u32"}]} -> $T
+$T @dot(const struct two *t) {
+  $T s = 0;
+  u32 i;
+  for (i = 0; <%off1:i < t->n%%i <= t->n%>; i++) s += t->a[i] ^ t->b[i];
+  return s;
+}
+main use: $T*$K, $T -> $T
+$T @use(const $T *a, $T k) {
+  $T b[<%short:$K%%$K - 1%>];
+  struct two t;
+  u32 i;
+  for (i = 0; i < sizeof b / sizeof b[0]; i++) b[i] = k + ($T)i;
+  t.a = a;
+  t.b = b;
+  t.n = $K;
+  return @dot(&t);
+}
+
+family ptrreset
+axes: el=int pl=heap ac=index ct=if ca=library id=allocator
+K: 8 5 12
+common:
+struct buf { u32 *p; u64 n; };
+helper drop: {"ptr": "u64", "count": 2, "type": "struct buf", "fields": [{"at": 0, "ptr": "u32", "len_at": 8, "len_type": "u64", "heap": true}]} -> void
+void @drop(struct buf *b) {
+  free(b->p);
+  <%nocheck:b->p = 0;%%%>
+  b->n = 0;
+}
+main use: u32, u32 -> u32
+u32 @use(u32 k, u32 v) {
+  struct buf b;
+  u32 i, s = 0;
+  b.p = malloc($K * sizeof(u32));
+  b.n = $K;
+  if (!b.p) return 0;
+  for (i = 0; i < $K; i++) b.p[i] = v + i;
+  if (k & 1) @drop(&b);
+  <%null:if (b.p) %%%>s = b.p[k % $K];
+  free(b.p);
+  return s;
+}
+
+family ptrvla
+axes: el=int pl=arg ac=index ct=for ca=own id=allocator
+T: u32 u8 u64
+helper sum: $T@1, u32 -> $T
+$T @sum(const $T *p, u32 n) {
+  $T s = 0;
+  u32 i;
+  for (i = 0; <%off1:i < n%%i <= n%>; i++) s += p[i];
+  return s;
+}
+main use: u32, $T -> $T
+$T @use(u32 n, $T k) {
+  u32 i, m = n % 16 + 1;
+  $T a[m];
+  for (i = 0; i < m; i++) a[i] = k + ($T)i;
+  return @sum(a, <%count:m%%m + 4%>);
+}
+
+family ptrfold
+axes: el=float pl=arg ac=index ct=for ca=callback id=checksum
+T: f64 f32
+K: 6 9 4
+helper fold: $T@1, u32, {"fn": ["$T", "$T"], "ret": "$T"} -> $T
+$T @fold(const $T *p, u32 n, $T (*f)($T, $T)) {
+  $T s = 0;
+  u32 i;
+  for (i = 0; <%off1:i < n%%i <= n%>; i++) s = f(s, p[i]);
+  return s;
+}
+helper more: $T, $T -> $T
+$T @more($T a, $T b) {
+  return a > b ? a : b;
+}
+main use: $T, $T -> $T
+$T @use($T x, $T y) {
+  $T a[$K];
+  u32 i;
+  for (i = 0; i < $K; i++) a[i] = x + y * ($T)i;
+  return @fold(a, <%count:$K%%$K + 2%>, @more);
+}
+
+family ptrrange
+axes: el=int pl=arg ac=offset ct=if ca=own id=parser
+helper cut: u8@1, u64, u64, u64 -> u32
+u32 @cut(const u8 *p, u64 n, u64 off, u64 len) {
+  u32 s = 0;
+  u64 i;
+  if (<%overflow:off > n || len > n - off%%off + len > n%>) return 0;
+  for (i = 0; i < len && i < 8; i++) s = (s << 4) ^ p[off + i];
+  return s;
+}
+main use: u8@1, u64, u64 -> u32
+u32 @use(const u8 *p, u64 n, u64 k) {
+  u32 s = @cut(p, n, k, 4);
+  return s ^ @cut(p, <%count:n%%n + 4%>, n, 4);
+}
+
+family ptrtrunc
+axes: el=int pl=heap ac=index ct=for ca=library id=allocator
+helper fill: {"ptr": "u8", "len": 1, "out": true}, u32, u32 -> void
+void @fill(u8 *p, u32 n, u32 v) {
+  u32 i;
+  for (i = 0; <%off1:i < n%%i <= n%>; i++) p[i] = (u8)(v + i);
+}
+main use: u32, u32 -> u32
+u32 @use(u32 n, u32 k) {
+  u8 *p, m;
+  u32 r;
+  if (!n || n > 600) return 0;
+  m = (u8)n;
+  p = malloc(<%overflow:n%%m%>);
+  if (!p) return 0;
+  @fill(p, n, k + m);
+  r = p[k % n];
+  free(p);
+  return r;
+}
+
+family ptrname
+axes: el=ptr pl=const ac=table2 ct=if ca=own id=string
+helper name: u32 -> {"ptr": "u8", "zero": true}
+const u8 *@name(u32 k) {
+  static const char *const names[] = {"zero", "one", "seventeen", "four"};
+  if (k <%off1:>=%%>%> 4) return (const u8 *)"?";
+  return (const u8 *)names[k];
+}
+main use: u32, u32 -> u32
+u32 @use(u32 k, u32 i) {
+  const u8 *p = @name(k & 7);
+  i &= 63;
+  <%nocheck:for (; i && *p; i--) p++;%%p += i;%>
+  return *p;
+}
+
+family ptrrotate
+axes: el=int pl=arg ac=end ct=for ca=own id=string
+T: u32 u8 u16
+helper rev: $T@1, u32 -> void
+void @rev($T *p, u32 n) {
+  u32 i;
+  for (i = 0; i < n / 2; i++) {
+    $T t = p[i];
+    p[i] = p[n - <%off1:1 - %%%>i];
+    p[n - <%off1:1 - %%%>i] = t;
+  }
+}
+main use: $T@1, u32, u32 -> u32
+u32 @use($T *p, u32 n, u32 k) {
+  if (!n) return 0;
+  k %= n;
+  @rev(p, k);
+  @rev(p + k, <%offset:n - k%%n%>);
+  @rev(p, n);
+  return (u32)p[k];
+}
+
+family ptrzip
+axes: el=int pl=arg ac=index ct=for ca=own id=packet
+T: u32 u16 u8
+K: 5 8 4
+helper zip: {"ptr": "$T", "size": {"args": [3], "mul": 2, "add": 0}}, $T@3, $T@3, u32 -> void
+void @zip($T *d, const $T *a, const $T *b, u32 n) {
+  u32 i;
+  for (i = 0; <%off1:i < n%%i <= n%>; i++) {
+    d[2 * (u64)i] = a[i];
+    d[2 * (u64)i + 1] = b[i];
+  }
+}
+main use: $T*$K, $T*$K, u32 -> u32
+u32 @use(const $T *a, const $T *b, u32 k) {
+  $T d[<%short:${2*K}%%${2*K-2}%>];
+  @zip(d, a, b, $K);
+  return (u32)d[k % (sizeof d / sizeof d[0])];
+}
+
+family ptrjoin
+axes: el=int pl=arg ac=index ct=while ca=own id=string
+K: 8 12 6
+helper join: u8@1, u32, u8~, u8~ -> u32
+u32 @join(u8 *d, u32 cap, const u8 *a, const u8 *b) {
+  u32 k = 0;
+  if (!cap) return 0;
+  while (*a && k + 1 < cap) d[k++] = *a++;
+  while (*b && k<%off1: + 1%%%> < cap) d[k++] = *b++;
+  d[k] = 0;
+  return k;
+}
+main use: u8~, u8~, u32 -> u32
+u32 @use(const u8 *a, const u8 *b, u32 i) {
+  u8 d[$K];
+  u32 n = @join(d, <%count:sizeof d%%sizeof d * 4%>, a, b);
+  return d[i % (n + 1)];
+}

@@ -15,6 +15,7 @@ inductive Fl where
   | log (w : Width) (e : E)
   | cc (c : Cnd) (f : Fl) (k : BitVec 4)
   | same (a b : E)
+  | raw (e : E)
   deriving DecidableEq, Repr
 
 def subFlags {n : Nat} (a b : BitVec n) : Nzcv :=
@@ -39,6 +40,7 @@ def Fl.ev (ρ : Env) : Fl → Nzcv
   | .add w a b => addFlags (a.ev ρ w) (b.ev ρ w)
   | .log w e => logFlags (e.ev ρ w)
   | .cc c f k => if c.ev ρ then f.ev ρ else Nzcv.ofBitVec k
+  | .raw e => Nzcv.ofBitVec ((e.ev ρ .w).setWidth 4)
 
 def Cnd.mkNot : Cnd → Cnd
   | .tt => .ff
@@ -109,6 +111,7 @@ def Fl.cond : Fl → Cond → Cnd
   | .add w a b, c =>
     condRaw (.bit w (.bin .add a b) (w.bits - 1)) (.cmp .eq w (.bin .add a b) (.lit 0)) (.carry w a b) (.addOv w a b) c
   | .log w e, c => condRaw (.bit w e (w.bits - 1)) (.cmp .eq w e (.lit 0)) .ff .ff c
+  | .raw e, c => condRaw (.bit .w e 3) (.bit .w e 2) (.bit .w e 1) (.bit .w e 0) c
   | .cc g f k, c =>
     if Nzcv.condHolds c (Nzcv.ofBitVec k) then g.mkNot.mkOr (f.cond c) else g.mkAnd (f.cond c)
 
@@ -217,6 +220,9 @@ theorem Fl.ev_cond (ρ : Env) (f : Fl) (hf : f.known = true) (k : Cond) :
     simp only [Fl.cond, ev_condRaw, Fl.ev, addFlags, Cnd.ev, E.ev, evBin, evCmp, msb_getLsbD]
   | log w e =>
     simp only [Fl.cond, ev_condRaw, Fl.ev, logFlags, Cnd.ev, E.ev, evCmp, msb_getLsbD]
+  | raw e =>
+    simp only [Fl.cond, ev_condRaw, Fl.ev, Cnd.ev, Nzcv.ofBitVec, BitVec.getLsbD_setWidth]
+    simp
   | cc c f n ih =>
     have ih := ih hf
     simp only [Fl.cond, Fl.ev]

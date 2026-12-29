@@ -9,54 +9,6 @@ open A64
 
 def onMem (s0 : State) (mj : Mem) : State := { s0 with mem := mj }
 
-theorem writeMem_all (s : State) (mw : MemWidth) (a v : BitVec 64) : (writeMem s mw a v).mem = wr s.mem a mw.bytes v := by
-  cases mw with
-  | w => exact writeMem_wr s .w (.inl rfl) a v
-  | x => exact writeMem_wr s .x (.inr rfl) a v
-  | b =>
-    funext x
-    show (if x = a then some (v.setWidth 8) else s.mem x) = if (x - a).toNat < 1 then some (byteOf v (x - a).toNat) else s.mem x
-    by_cases h : x = a
-    · subst h
-      simp [byteOf]
-    · rw [ite_eq_right h, ite_eq_right]
-      intro h1
-      apply h
-      have := add_of_sub x a
-      rw [show (x - a).toNat = 0 by omega] at this
-      simpa using this
-  | h =>
-    have e0 : (v.setWidth 16).setWidth 8 = byteOf v 0 := by
-      apply BitVec.eq_of_getLsbD_eq
-      intro j hj
-      rw [getLsbD_byteOf v 0 j hj]
-      simp [hj]
-    have e1 : ((v.setWidth 16) >>> 8).setWidth 8 = byteOf v 1 := by
-      apply BitVec.eq_of_getLsbD_eq
-      intro j hj
-      rw [getLsbD_byteOf v 1 j hj]
-      simp [hj, show 8 + j < 16 by omega]
-    funext x
-    show (if x = a + 1#64 then some (((v.setWidth 16) >>> 8).setWidth 8) else if x = a then some ((v.setWidth 16).setWidth 8) else s.mem x) =
-      if (x - a).toNat < 2 then some (byteOf v (x - a).toNat) else s.mem x
-    rw [e0, e1]
-    by_cases h : x = a + 1#64
-    · subst h
-      have h2 : (a + 1#64 - a).toNat = 1 := by rw [sub_self_add]; rfl
-      rw [ite_eq_left rfl, h2, ite_eq_left (by decide)]
-    · rw [ite_eq_right h]
-      by_cases h' : x = a
-      · subst h'
-        simp
-      · rw [ite_eq_right h', ite_eq_right]
-        intro h1
-        have := add_of_sub x a
-        rcases (show (x - a).toNat = 0 ∨ (x - a).toNat = 1 by omega) with h3 | h3
-        · rw [h3] at this
-          exact h' (by simpa using this)
-        · rw [h3] at this
-          exact h this
-
 theorem push_some {M M' : Mem} {mw : MemWidth} {a v : BitVec 64} (h : push M mw a v = some M') :
     (∀ i, i < mw.bytes → (M (a + BitVec.ofNat 64 i)).isSome = true) ∧ M' = wr M a mw.bytes v := by
   unfold push at h
@@ -72,20 +24,32 @@ structure Lent (img : Mem) (sp : BitVec 64) (depth : Nat) (M mj : Mem) : Prop wh
   code : ∀ a b, img a = some b → mj a = some b
   off : ∀ a, (M a).isSome = true → ¬ InStack sp depth a ∧ img a = none
 
-structure Same (free : Bool) (M mj M' mj' : Mem) : Prop where
-  dom : ∀ a, (M' a).isSome = (M a).isSome
-  rest : free = false → ∀ a, M a = none → mj' a = mj a
+structure Loose where
+  f : Bool
+  h : Bool
+
+structure Same (W : BitVec 64 → Prop) (free : Loose) (M mj M' mj' : Mem) : Prop where
+  dom : free.h = false → ∀ a, (M' a).isSome = (M a).isSome
+  rest : free.f = false → free.h = false → ∀ a, M a = none → mj' a = mj a
   mapped : ∀ a, (mj a).isSome = true → (mj' a).isSome = true
+  grow : ∀ a, (M' a).isSome = true → (M a).isSome = true ∨ W a
 
-theorem Same.refl (free : Bool) (M mj : Mem) : Same free M mj M mj := ⟨fun _ => rfl, fun _ _ _ => rfl, fun _ h => h⟩
+theorem Same.refl {W : BitVec 64 → Prop} (free : Loose) (M mj : Mem) : Same W free M mj M mj :=
+  ⟨fun _ _ => rfl, fun _ _ _ _ => rfl, fun _ h => h, fun _ h => .inl h⟩
 
-theorem Same.trans {free : Bool} {M mj M' mj' M'' mj'' : Mem} (h : Same free M mj M' mj') (h' : Same free M' mj' M'' mj'') :
-    Same free M mj M'' mj'' := by
-  refine ⟨fun a => (h'.dom a).trans (h.dom a), fun hf a ha => ?_, fun a ha => h'.mapped a (h.mapped a ha)⟩
-  rw [h'.rest hf a, h.rest hf a ha]
-  have := h.dom a
-  rw [ha] at this
-  exact Option.isSome_eq_false_iff.1 this |> Option.isNone_iff_eq_none.1
+theorem Same.up {W W' : BitVec 64 → Prop} {free : Loose} {M mj M' mj' : Mem} (h : Same W free M mj M' mj') (hw : ∀ a, W a → W' a) :
+    Same W' free M mj M' mj' := ⟨h.dom, h.rest, h.mapped, fun a ha => (h.grow a ha).imp id (hw a)⟩
+
+theorem Same.trans {W W' : BitVec 64 → Prop} {free : Loose} {M mj M' mj' M'' mj'' : Mem} (h : Same W free M mj M' mj') (h' : Same W' free M' mj' M'' mj'')
+    (hw : ∀ a, W a → W' a) : Same W' free M mj M'' mj'' := by
+  refine ⟨fun hh a => (h'.dom hh a).trans (h.dom hh a), fun hf hh a ha => ?_, fun a ha => h'.mapped a (h.mapped a ha), fun a ha => ?_⟩
+  · rw [h'.rest hf hh a, h.rest hf hh a ha]
+    have := h.dom hh a
+    rw [ha] at this
+    exact Option.isSome_eq_false_iff.1 this |> Option.isNone_iff_eq_none.1
+  · rcases h'.grow a ha with h1 | h1
+    · exact (h.grow a h1).imp id (hw a)
+    · exact .inr h1
 
 theorem wr_isSome {M : Mem} {a v : BitVec 64} {n : Nat} (h : ∀ i, i < n → (M (a + BitVec.ofNat 64 i)).isSome = true) (x : BitVec 64) :
     (wr M a n v x).isSome = (M x).isSome := by
@@ -98,16 +62,16 @@ theorem wr_isSome {M : Mem} {a v : BitVec 64} {n : Nat} (h : ∀ i, i < n → (M
     rfl
   · rfl
 
-theorem lent_push {img : Mem} {sp : BitVec 64} {depth : Nat} {M mj M' : Mem} {mw : MemWidth} {a v : BitVec 64}
-    (hl : Lent img sp depth M mj) (h : push M mw a v = some M') (free : Bool) :
-    Lent img sp depth M' (wr mj a mw.bytes v) ∧ Same free M mj M' (wr mj a mw.bytes v) ∧
+theorem lent_push {W : BitVec 64 → Prop} {img : Mem} {sp : BitVec 64} {depth : Nat} {M mj M' : Mem} {mw : MemWidth} {a v : BitVec 64}
+    (hl : Lent img sp depth M mj) (h : push M mw a v = some M') (free : Loose) :
+    Lent img sp depth M' (wr mj a mw.bytes v) ∧ Same W free M mj M' (wr mj a mw.bytes v) ∧
       ∀ i, i < mw.bytes → ¬ InStack sp depth (a + BitVec.ofNat 64 i) := by
   obtain ⟨h1, rfl⟩ := push_some h
   have hin (x : BitVec 64) (hx : (x - a).toNat < mw.bytes) : (M x).isSome = true := by
     have := h1 _ hx
     rwa [← add_of_sub x a] at this
   refine ⟨⟨fun x b hb => ?_, fun x b hb => ?_, fun x hx => hl.off x (by rwa [wr_isSome h1] at hx)⟩,
-    ⟨fun x => wr_isSome h1 x, fun _ x hx => ?_, fun x hx => isSome_wr _ _ _ _ _ hx⟩, fun i hi => (hl.off _ (h1 i hi)).1⟩
+    ⟨fun _ x => wr_isSome h1 x, fun _ _ x hx => ?_, fun x hx => isSome_wr _ _ _ _ _ hx, fun x hx => .inl (by rwa [wr_isSome h1] at hx)⟩, fun i hi => (hl.off _ (h1 i hi)).1⟩
   · unfold wr at hb ⊢
     split
     · rename_i hc; rwa [ite_eq_left hc] at hb
@@ -130,9 +94,42 @@ def plain : RV → Bool
   | .page _ => false
   | _ => true
 
-theorem rv_on {ρ : Env} {s0 : State} {mj mj' : Mem} {bt : BitVec 64} {rv : RV} {v : BitVec 64} (hp : plain rv = true)
-    (h : RVok ρ (onMem s0 mj) bt rv v) : RVok ρ (onMem s0 mj') bt rv v := by
-  cases rv <;> first | exact h | cases hp
+def Fast (img : Mem) (base : BitVec 64) : RV → Prop
+  | .spot (.tab i j) | .spot (.rel i j _) => (wordAt img (pcOf base i)).isSome = true ∧ (wordAt img (pcOf base j)).isSome = true
+  | .spot (.tpHi i) | .spot (.pg i) => (wordAt img (pcOf base i)).isSome = true
+  | _ => True
+
+def Spots (img : Mem) (base : BitVec 64) (st : St) : Prop :=
+  (∀ r, Fast img base (getR st.regs r)) ∧ ∀ c ∈ st.cells, Fast img base c.rv
+
+theorem read_both {img mj mj' : Mem} {s0 : State} (h1 : ∀ a b, img a = some b → mj a = some b) (h2 : ∀ a b, img a = some b → mj' a = some b)
+    {a : BitVec 64} (h : (wordAt img a).isSome = true) : (onMem s0 mj).readU32 a = (onMem s0 mj').readU32 a := by
+  obtain ⟨w, hw⟩ := Option.isSome_iff_exists.1 h
+  rw [word_loaded (s := onMem s0 mj) hw h1, word_loaded (s := onMem s0 mj') hw h2]
+
+theorem rv_on {ρ : Env} {img : Mem} {s0 : State} {mj mj' : Mem} {bt : BitVec 64} {rv : RV} {v : BitVec 64}
+    (h1 : ∀ a b, img a = some b → mj a = some b) (h2 : ∀ a b, img a = some b → mj' a = some b) (hp : plain rv = true)
+    (hf : Fast img s0.pc rv) (h : RVok ρ (onMem s0 mj) bt rv v) : RVok ρ (onMem s0 mj') bt rv v := by
+  have hpage {i : Nat} (hi : (wordAt img (pcOf s0.pc i)).isSome = true) : pageAt (onMem s0 mj) i = pageAt (onMem s0 mj') i := by
+    unfold pageAt
+    rw [show (onMem s0 mj).pc = s0.pc from rfl, show (onMem s0 mj').pc = s0.pc from rfl, read_both h1 h2 hi]
+  have hlow {i : Nat} (hi : (wordAt img (pcOf s0.pc i)).isSome = true) : lowAt (onMem s0 mj) i = lowAt (onMem s0 mj') i := by
+    unfold lowAt
+    rw [show (onMem s0 mj).pc = s0.pc from rfl, show (onMem s0 mj').pc = s0.pc from rfl, read_both h1 h2 hi]
+  cases rv with
+  | page i => cases hp
+  | spot a =>
+    have h : v = spotV (onMem s0 mj) a := h
+    show v = spotV (onMem s0 mj') a
+    rw [h]
+    cases a with
+    | code t => rfl
+    | tab i j => unfold spotV; dsimp only; rw [hpage hf.1, hlow hf.2]
+    | rel i j t => unfold spotV; dsimp only; rw [hpage hf.1, hlow hf.2]; rfl
+    | tp => rfl
+    | tpHi i => unfold spotV; dsimp only; rw [hlow hf]; rfl
+    | pg i => unfold spotV; dsimp only; rw [hpage hf]
+  | _ => exact h
 
 theorem v_on {ρ : Env} {s0 : State} {mj mj' : Mem} {rv : RV} {v : BitVec 128}
     (h : VOk ρ (onMem s0 mj) rv v) : VOk ρ (onMem s0 mj') rv v := by
@@ -159,6 +156,7 @@ theorem cell_plain {st : St} (h : noPage st = true) {c : Cell} (hc : c ∈ st.ce
   cases c.rv <;> intro h3 <;> first | rfl | exact h3
 
 theorem rel_swap {u : Fn} {s0 : State} {mj mj' : Mem} {ρ : Env} {st : St} {m : Mem} {s s' : State} (hw : World u (onMem s0 mj))
+    {img : Mem} (h1 : ∀ a b, img a = some b → mj a = some b) (h2 : ∀ a b, img a = some b → mj' a = some b) (hst : Spots img s0.pc st)
     (hr : Rel u (onMem s0 mj) ρ st m s) (hp : noPage st = true) (hs : SameRest s s')
     (hin : ∀ a, InStack s0.sp u.sig.depth a → s'.mem a = s.mem a) (hout : ∀ a, ¬ InStack s0.sp u.sig.depth a → s'.mem a = mj' a)
     (hmap : ∀ a, (mj' a).isSome = true → (s'.mem a).isSome = true) : Rel u (onMem s0 mj') ρ st m s' := by
@@ -166,16 +164,16 @@ theorem rel_swap {u : Fn} {s0 : State} {mj mj' : Mem} {ρ : Env} {st : St} {m : 
   · have hc := hr.core ρ' hρ
     refine ⟨fun r hr31 => ?_, fun c g hk => ?_, fun r => ?_, ?_, hc.spLe, fun c hcc => ?_, hout, hmap⟩
     · rw [hs.gpr]
-      exact ⟨rv_on (getR_plain hp r) (hc.regs r hr31).1, (hc.regs r hr31).2⟩
+      exact ⟨rv_on h1 h2 (getR_plain hp r) (hst.1 r) (hc.regs r hr31).1, (hc.regs r hr31).2⟩
     · rw [hs.nzcv]; exact hc.fl c g hk
     · have h1 := hc.vec r
       have h2 : vreg s' r = vreg s r := by unfold vreg; rw [hs.vregs]
       rw [h2]
       exact ⟨v_on h1.1, h1.2⟩
     · rw [hs.sp]; exact hc.sp
-    · obtain ⟨⟨v, h1, h2⟩, h3, h4⟩ := hc.cells c hcc
-      refine ⟨⟨v, rv_on (cell_plain hp hcc) h1, fun i hi => ?_⟩, h3, h4⟩
-      have h5 := h2 i hi
+    · obtain ⟨⟨v, h7, h8⟩, h3, h4⟩ := hc.cells c hcc
+      refine ⟨⟨v, rv_on h1 h2 (cell_plain hp hcc) (hst.2 c hcc) h7, fun i hi => ?_⟩, h3, h4⟩
+      have h5 := h8 i hi
       rw [← h5]
       exact hin _ (inStack hw (by omega))
   · obtain ⟨h1, h2⟩ := hr.zone o b ho
@@ -192,7 +190,7 @@ theorem rel_swap {u : Fn} {s0 : State} {mj mj' : Mem} {ρ : Env} {st : St} {m : 
 
 theorem commitSt_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s s' : State} {v : VI} (hr : Rel u s0 ρ st m s)
     (H : ∀ ρ', Agree st.n ρ' ρ → ∃ nz, s' = wrt s v (v.r.ev ρ' v.w) nz ∧ FlOk ρ' s v nz) :
-    ∃ ρ', (∀ M ans, runs (commitSt st v).2 ⟨st.n, ρ, M, ans⟩ = .ok ⟨(commitSt st v).1.n, ρ', M, ans⟩) ∧
+    ∃ ρ', (∀ M ans z hp, runs (commitSt st v).2 ⟨st.n, ρ, M, ans, z, hp⟩ = .ok ⟨(commitSt st v).1.n, ρ', M, ans, z, hp⟩) ∧
       Rel u s0 ρ' (commitSt st v).1 m s' ∧ Agree st.n ρ' ρ := by
   have hmem : s'.mem = s.mem := by
     obtain ⟨nz, rfl, _⟩ := H ρ (Agree.refl _ _)
@@ -206,7 +204,7 @@ theorem commitSt_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s s' :
   unfold commitSt
   split
   · rename_i hc
-    refine ⟨ρ, fun _ _ => rfl, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, Agree.refl _ _⟩
+    refine ⟨ρ, fun _ _ _ _ => rfl, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, Agree.refl _ _⟩
     have hcore := hr.core ρ' hρ
     obtain ⟨nz, h1, h2⟩ := H ρ' hρ
     refine hcore.of_same ?_ ?_ (hcore.vec.keep hvr fun _ => ⟨rfl, id, fun _ => id⟩) (hsp.trans hcore.sp) hcore.spLe hmem rfl
@@ -223,7 +221,7 @@ theorem commitSt_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s s' :
   · dsimp only
     split
     · rename_i e he
-      refine ⟨ρ, fun _ _ => rfl, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, Agree.refl _ _⟩
+      refine ⟨ρ, fun _ _ _ _ => rfl, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, Agree.refl _ _⟩
       have hcore := hr.core ρ' hρ
       obtain ⟨nz, h1, h2⟩ := H ρ' hρ
       have hat : e.atom v.w = true ∧ v.r.ev ρ' v.w = e.ev ρ' v.w := by
@@ -245,7 +243,7 @@ theorem commitSt_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s s' :
       · rw [h1]
         exact ruleFlags hcore.fl h2 _ (fun _ => hat.2.symm)
     · have hset : Agree st.n (ρ.set st.n (Val.mk v.w (v.r.ev ρ v.w))) ρ := (Agree.set (Agree.refl _ _)).1
-      refine ⟨ρ.set st.n (Val.mk v.w (v.r.ev ρ v.w)), fun M ans => ?_, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, hset⟩
+      refine ⟨ρ.set st.n (Val.mk v.w (v.r.ev ρ v.w)), fun M ans z hp => ?_, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, hset⟩
       · simp only [runs, Move.run, rhsSimp_ev]
       · obtain ⟨hag, hn⟩ := Agree.set hρ
         have hcore := hr.core ρ' hag
@@ -408,10 +406,10 @@ theorem wb_wrt {s : State} {ρ : Env} {b : Reg} {e : E} (hb : b ≠ 31#5) :
 
 theorem commits_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} {wb : Option (Reg × E)} (hr : Rel u s0 ρ st m s)
     (hb : ∀ b e, wb = some (b, e) → b ≠ 31#5) (he : ∀ ρ', Agree st.n ρ' ρ → wbVal ρ' wb = wbVal ρ wb) :
-    ∃ ρ', (∀ M ans, runs (commits st (wbVI wb)).2 ⟨st.n, ρ, M, ans⟩ = .ok ⟨(commits st (wbVI wb)).1.n, ρ', M, ans⟩) ∧
+    ∃ ρ', (∀ M ans z hp, runs (commits st (wbVI wb)).2 ⟨st.n, ρ, M, ans, z, hp⟩ = .ok ⟨(commits st (wbVI wb)).1.n, ρ', M, ans, z, hp⟩) ∧
       Rel u s0 ρ' (commits st (wbVI wb)).1 m (applyWb s (wbVal ρ wb)) ∧ Agree st.n ρ' ρ := by
   cases wb with
-  | none => exact ⟨ρ, fun _ _ => rfl, hr, Agree.refl _ _⟩
+  | none => exact ⟨ρ, fun _ _ _ _ => rfl, hr, Agree.refl _ _⟩
   | some p =>
     obtain ⟨b, e⟩ := p
     have hb := hb b e rfl
@@ -419,10 +417,10 @@ theorem commits_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : Sta
       refine ⟨s.nzcv, ?_, rfl⟩
       rw [← he ρ' hρ]
       exact wb_wrt hb
-    refine ⟨ρ', fun M ans => ?_, h2, h3⟩
+    refine ⟨ρ', fun M ans z hp => ?_, h2, h3⟩
     show runs ((commitSt st _).2 ++ []) _ = _
     rw [List.append_nil]
-    exact h1 M ans
+    exact h1 M ans z hp
 
 theorem runs_append (l l' : List Move) (q : Now) : runs (l ++ l') q = match runs l q with
     | .ok q' => runs l' q'
@@ -479,6 +477,18 @@ theorem got_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} 
   refine reg_write (hr.core ρ' h1) ?_ _
   rw [maskWidth_eq]
   exact var_ev h2
+
+def TlsAt (u : Fn) (gs : List (BitVec 64)) (gmap : List (Nat × Nat × Nat)) (s : State) : Prop :=
+  ∀ i j rd rn rd' rn' k m off, u.code[i]? = some (.tls true rd rn k) → u.code[j]? = some (.tls false rd' rn' k) → (k, m, off) ∈ gmap →
+    tpOf s + (lowAt s i <<< 12) + lowAt s j = gs.getD m 0#64 + BitVec.ofNat 64 off
+
+theorem TlsAt.nil (u : Fn) (gs : List (BitVec 64)) (s : State) : TlsAt u gs [] s := fun _ _ _ _ _ _ _ _ _ _ _ h => by cases h
+
+theorem TlsAt.none_ {u : Fn} (h : noTls u.code = true) (gs : List (BitVec 64)) (gmap : List (Nat × Nat × Nat)) (s : State) : TlsAt u gs gmap s := by
+  intro i j rd rn rd' rn' k m off h1
+  unfold noTls at h
+  rw [List.all_eq_true] at h
+  cases h _ (List.mem_of_getElem? h1)
 
 def GMapOk (o : OFn) (gs : List (BitVec 64)) (data : Nat → BitVec 64) : Prop :=
   gs.length = o.globs.length ∧

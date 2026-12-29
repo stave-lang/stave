@@ -15,7 +15,7 @@ def baseMark (u : Fn) : Marks := fun st w =>
 
 def basesOf : Nat → Prog → List (Nat × Nat)
   | _, .ret _ | _, .jump _ _ => []
-  | p, .bind _ _ k | p, .callT _ _ _ k | p, .load _ _ k | p, .store _ _ _ _ k => basesOf p k
+  | p, .bind _ _ k | p, .callT _ _ _ k | p, .load _ _ k | p, .store _ _ _ _ k | p, .loadN _ _ k | p, .storeN _ _ _ _ k => basesOf p k
   | p, .ite _ t f => basesOf p t ++ basesOf p f
   | p, .callP _ g as k =>
     if g == mark then match as with
@@ -49,18 +49,20 @@ def spans (c : Cfg) (bs : List (Nat × Nat)) : Abs → Nat → Q → List Site
   | _, _, .ret _ => []
   | A, n, .bind w r k => spans c bs (A.bind c.M n w r) (n + 1) k
   | A, n, .ite g t f =>
-    (match assume c.M A g true with | some A => spans c bs A n t | none => []) ++
-      (match assume c.M A g false with | some A => spans c bs A n f | none => [])
+    (match grasp c.M A g true with | some A => spans c bs A n t | none => []) ++
+      (match grasp c.M A g false with | some A => spans c bs A n f | none => [])
   | _, _, .jump _ _ => []
   | A, n, .callT w g as k => spans c bs (A.push n w (callE c.M A w g as)) (n + 1) k
   | A, n, .callP _ w _ _ k => spans c bs (A.push n w ⟨none, full w⟩) (n + 1) k
-  | A, n, .load pc w _ o k => one A pc w o :: spans c bs (A.push n w ⟨none, full w⟩) (n + 1) k
-  | A, n, .store pc w size o _ k => { one A pc w o with tail := widthBytes w } :: spans c bs (A.write c.M w size o) n k
+  | A, n, .load pc w _ o k => one A pc (widthBytes w) o :: spans c bs (A.push n w ⟨none, full w⟩) (n + 1) k
+  | A, n, .store pc w size o _ k => { one A pc (widthBytes w) o with tail := widthBytes w } :: spans c bs (A.write c.M w size o) n k
+  | A, n, .loadN pc h _ o k => one A pc (nBytes h) o :: spans c bs (A.push n .w (smallE h)) (n + 1) k
+  | A, n, .storeN pc h size o _ k => { one A pc (nBytes h) o with tail := nBytes h } :: spans c bs (A.writeB c.M (nBytes h) size o) n k
   | A, n, .note _ _ k => spans c bs A n k
 where
-  one (A : Abs) (pc : Nat) (w : Width) (o : E) : Site :=
+  one (A : Abs) (pc : Nat) (b : Nat) (o : E) : Site :=
     let r := ar c.M A o .x fun _ => false
-    ⟨pc, r.1, r.2 + widthBytes w, constOf o, (bs.lookup pc).getD (constOf o), isLit o, 0⟩
+    ⟨pc, r.1, r.2 + b, constOf o, (bs.lookup pc).getD (constOf o), isLit o, 0⟩
 
 def dead (I : Inv) : Bool := I.fs.any fun f => f.hi < f.lo
 

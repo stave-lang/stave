@@ -1,0 +1,444 @@
+import os, re, struct
+
+import objects, outside, regions, safety, variadic
+
+HEAD = ['function', 'object', 'symbol', 'covered', 'verdict', 'basis', 'class', 'kind', 'address', 'theorem', 'assumes', 'open', 'cause', 'detail', 'source', 'silent']
+CLASS = {'outside': 'stops', 'access': 'stops', 'null': 'stops', 'brk': 'stops', 'trap': 'stops', 'unwritten': 'unwritten', 'freed': 'heap', 'freed_twice': 'heap',
+         'contract': 'contract', 'end': 'endless', 'div0': 'hides', 'min_div': 'hides', 'shift': 'hides', 'const_write': 'stops', 'falls': 'stops', 'stack': 'stops', 'dangling': 'heap',
+         'heap_unwritten': 'unwritten', 'format': 'contract', 'align': 'hides', 'float_int': 'hides'}
+ORDER = ['stops', 'heap', 'contract', 'unwritten', 'endless', 'other', 'hides']
+LIBRARY = set('memcpy memmove memset memcmp memchr strlen strnlen strcpy strncpy strcat strncat strcmp strncmp strchr strrchr strstr malloc calloc realloc free abort exit '
+              'printf fprintf sprintf snprintf vsnprintf puts ext_read ext_sum ext_log ext_fail'.split())
+SILENT = ('const_write', 'falls', 'stack', 'dangling', 'heap_unwritten', 'format', 'align', 'float_int')
+CUTS = ('shift', 'align', 'float_int')
+NAMED = set('types:debug types:sigs types:clone len:debug len:sigs buffers globals fields links objects:apart one_thread no_pac floats_ok fpcr0 border:debug border:source source:given isa:wide aligned:atomic excl_ends len:ptrdiff top_byte guard:fixed got:fixed tls:block'.split())
+NAMED_OF = ('need', 'words')
+STANDARD = set('memcpy memmove memset memcmp memchr strlen strnlen strcpy strncpy strcat strncat strcmp strncmp strchr strrchr strstr malloc calloc realloc aligned_alloc reallocarray free abort exit '
+               'printf fprintf sprintf snprintf vsnprintf puts __stack_chk_fail'.split())
+ATOMIC = re.compile(r'__aarch64_(?:cas|swp|ldadd|ldclr|ldeor|ldset)[1248]_(?:relax|acq|rel|acq_rel|sync)')
+NAMED_ARG = ('not_null', 'ends')
+STACK = 8 << 20
+FIXED = re.compile(r'\.(?:rodata|data\.rel\.ro)(?:\.\S+)?')
+READ = {'ptr', 'len', 'count', 'fields', 'at', 'type', 'align', 'zero', 'overlap'}
+GIVEN, POINTER = 'given:', 'pointer:'
+STATED, POINTED = 'covered under the stated contract of a foreign function', 'proved under the stated contract of a function that a pointer leads to'
+BY_ALL = ('all', 'whole', 'model', 'outside', 'unwritten', 'access', 'frame', 'callee', 'div0', 'min_div', 'shift', 'end', 'brk')
+SETTLED = ('proved', 'absent')
+PART = 'need'
+TAG = re.compile(r';? ?\[assume ([^\]]*)\]')
+OTHER = re.compile(r'(?:reaches|that) \S+ (?:\+0x[0-9a-f]+ )?(\w+)')
+CUT = 'the machine cuts a shift amount, and the words do not say whether the C text masks it'
+ODD = 'the machine gives a result, and the words do not say whether the C text allows it'
+TEXTS = [(re.compile(r'assumes a CPU without pointer authentication'), 'no_pac'), (re.compile(r'valid pointer slots holding mapped buffers'), 'fields'),
+         (re.compile(r'is a whole section of|no symbol gives the size of'), 'globals'), (re.compile(r'FloatsOk'), 'floats_ok')]
+INVENTED = re.compile(r'invented answer|assumes of [^:;]+: it returns')
+STRANGE = re.compile(r'assumes of ([^:;]+): it returns')
+AIMED = {'the function that a pointer leads to': 'pointer'}
+LENT = re.compile(r'assumes of ([^:;]+): mapped for the whole length')
+
+
+def names_of(detail):
+    out = [n for m in TAG.finditer(detail) for n in m[1].split()]
+    out += [n for rx, n in TEXTS if rx.search(detail)]
+    for m in STRANGE.finditer(detail):
+        out += [f'callee:{AIMED.get(n.strip(), n.strip())}' for n in m[1].split(',')]
+    for m in LENT.finditer(detail):
+        l = [n.strip() for n in m[1].split(',')]
+        out += ['buffers'] * any(n.startswith('a') for n in l) + ['globals'] * any(n.startswith('g') for n in l)
+    return out
+
+
+def bare(detail):
+    return TAG.sub('', detail)
+
+
+def class_of(t):
+    kind = t[2]
+    if kind == 'callee' and (m := OTHER.search(t[5])):
+        kind = m[1]
+    return CLASS.get(kind, 'other')
+
+
+def marks(words):
+    out = []
+    for k, s in enumerate(words):
+        if re.fullmatch(r'[0-9a-f]{1,8}', s):
+            w = int(s, 16) & 0x7fe0fc00
+            kind = {0x1ac00800: 'div0', 0x1ac00c00: 'div0', 0x1ac02000: 'shift', 0x1ac02400: 'shift', 0x1ac02800: 'shift'}.get(w)
+            if kind:
+                out.append((f'+0x{4 * k:x}', kind))
+    return out
+
+
+def floats(words):
+    return any(re.fullmatch(r'[0-9a-f]{1,8}', s) and int(s, 16) >> 24 & 0x5f == 0x1e for s in words)
+
+
+def place(t):
+    return t[2] + ('@' + t[1].split(',')[0] if t[1] else '')
+
+
+def bordered(t, good):
+    return t[2] == 'beside' and any(g[2] in ('beside', 'crosses', 'border') and g[1].split(',')[0] in ('', t[1].split(',')[0]) for g in good)
+
+
+def without(table, done):
+    return [t for t in table if not (t[0] in done and t[3] == 'unknown' and t[2] in BY_ALL)]
+
+
+def closed(table):
+    kinds = {}
+    for t in table:
+        if t[3] == 'proved' and t[4]:
+            kinds.setdefault(t[0], set()).add(t[2])
+    return {n for n, l in kinds.items() if {'outside', 'whole'} <= l}
+
+
+def proof_of(rows, words):
+    good = [t for t in rows if t[3] == 'proved' and t[4] and t[2] != PART]
+    under = [t for t in good if t[2] == 'outside']
+    if not under and any(t[2] == 'whole' for t in good):
+        good = [t for t in good if t[2] != 'whole']
+        rows = [t for t in rows if t[2] != 'whole'] + [[rows[0][0], '', 'outside', 'unknown', '', 'no proof that the accesses stay inside the buffers', '']]
+    full = [t for t in good if t[2] == 'all'] or [t for t in good if t[2] == 'whole'] + under * any(t[2] == 'whole' for t in good)
+    if full:
+        beside = [t for t in rows if t[3] == 'proved' and t[2] not in (*BY_ALL, PART)]
+        return full + beside, [t for t in rows if t[2] not in BY_ALL and t[3] not in SETTLED and not bordered(t, good)]
+    left = [t for t in rows if t[3] not in SETTLED and not bordered(t, good)]
+    if any(t[2] == 'model' for t in rows) and {'outside', 'end'} <= {t[2] for t in good}:
+        have = {(t[1].split(',')[0], t[2]) for t in good}
+        left = [t for t in left if t[2] != 'model']
+        left += [[rows[0][0], at, kind, 'unknown', '', 'no row about this instruction', ''] for at, kind in marks(words) if (at, kind) not in have and ('', kind) not in have]
+    elif {t[2] for t in good if t[2] in BY_ALL} <= {'outside', 'access'}:
+        left.append([rows[0][0], '', 'end', 'unknown', '', 'no row about divisions, shifts, the own frame and the end of the run', ''])
+    return good, left
+
+
+def named(n):
+    head, _, rest = n.partition(':')
+    if n in NAMED:
+        return True
+    if head in NAMED_OF:
+        return bool(rest)
+    if head == GIVEN[:-1]:
+        return bool(rest)
+    if head == 'contract':
+        return rest in STANDARD or bool(ATOMIC.fullmatch(rest))
+    if head == 'stack':
+        return rest.isdecimal() and int(rest) <= STACK
+    if head == 'table':
+        return rest.startswith('fixed:') and bool(FIXED.fullmatch(rest[6:]))
+    return head in NAMED_ARG and bool(re.fullmatch(r'a[0-9]+', rest))
+
+
+def beyond(names, own=()):
+    return [n for n in sorted(names) if not (named(n) or n.startswith('callee:') and n[7:] in own)]
+
+
+def against(names, args):
+    if args is None:
+        return ''
+    if 'objects:apart' in names and any(isinstance(t, dict) and t.get('overlap') for t in args):
+        return 'the proof takes the buffers as apart, the signature allows them to overlap'
+    for n in sorted(names):
+        head, _, rest = n.partition(':')
+        if head in NAMED_ARG and named(n):
+            t = args[int(rest[1:])] if int(rest[1:]) < len(args) else None
+            t = t if isinstance(t, dict) else {}
+            if head == 'not_null' and (not t or t.get('null')):
+                return f'the proof takes argument {rest[1:]} as not null, the signature allows null'
+            if head == 'ends' and not t.get('zero'):
+                return f'the proof takes argument {rest[1:]} as a text that ends, the signature does not say so'
+    return ''
+
+
+def pointed(names, fine):
+    out = set(names)
+    while odd := {n for n in out if any(not x.startswith(POINTER) for x in beyond(names[n], fine | out))}:
+        out -= odd
+    return out
+
+
+def through(table):
+    said = {}
+    for t in table:
+        said.setdefault(t[0], set()).update(names_of(t[5]))
+
+    def passed(names):
+        return {x for n in names if n.startswith('callee:') for x in said.get(n[7:], ()) if x.startswith((GIVEN, POINTER))} - set(names)
+    while more := {n: x for n, l in said.items() if (x := passed(l))}:
+        for n, x in more.items():
+            said[n] |= x
+    for t in table:
+        if more := passed(names_of(t[5])):
+            t[5] += f'; by its own callees [assume {" ".join(sorted(more))}]'
+
+
+def forbidden(t, args):
+    if t[3] != 'input' or not args:
+        return t
+    said = {int(k): int(v) for k, v in re.findall(r'\ba(\d+) = (\d+)', t[5])}
+    flat = re.search(r'; arguments (\d+(?:, \d+)*)(?:;|$)', t[5])
+    if not said and flat:
+        said = dict(enumerate(int(v) for v in flat[1].split(', ')))
+    bad = next((k for k, v in sorted(said.items()) if k < len(args) and args[k] == 'bool' and v & 255 > 1), None)
+    return t if bad is None else [*t[:3], 'unknown', '', f'seen only with the value {said[bad]} for argument {bad}, which is a bool', *t[6:]]
+
+
+def silent(rows):
+    said = {}
+    for t in rows:
+        if t[2] in SILENT and t[3] not in (*SETTLED, 'hint'):
+            said[t[2]] = 'input' if 'input' in (t[3], said.get(t[2])) else t[3]
+    return ','.join(f'{k}:{v}' for k, v in sorted(said.items()))
+
+
+def judge(rows, words):
+    told = [[*t[:3], 'unknown', '', 'seen only with an invented answer of a callee', *t[6:]] if t[3] == 'input' and not t[4] and INVENTED.search(t[5]) else t for t in rows if t[3] != 'hint']
+    told = [t for t in told if t[2] not in SILENT or t[3] == 'input' and t[2] not in CUTS]
+    if not told:
+        return dict(verdict='unknown', cause='no row for this function', detail=next((t[5] for t in rows if t[2:4] == ['all', 'hint']), ''))
+    hits = sorted((t for t in told if t[3] == 'input'), key=lambda t: (ORDER.index(class_of(t)), not t[4]))
+    sure = [t for t in hits if t[4]]
+    real = [t for t in sure if t[2] not in CUTS]
+    if real:
+        t = real[0]
+        return dict(covered='yes', verdict='input', basis='theorem', cls=class_of(t), row=t, used=[t])
+    proof, left = proof_of(told, words)
+    open_ = list(dict.fromkeys(place(t) for t in left))
+    if proof and not left:
+        return dict(covered='yes', verdict='proved', basis='theorem', row=proof[0], used=proof)
+    if hits:
+        t = (sure or hits)[0]
+        why = CUT if t[4] else 'an input was seen in a run of the model, without a theorem'
+        return dict(verdict='input', basis='theorem' if t[4] else 'run', cls=class_of(t), row=t, used=[t], open=open_, cause=why)
+    if proof and all(t[3] == safety.ONE_ARRAY for t in left):
+        return dict(verdict=safety.ONE_ARRAY, basis='theorem', row=left[0], used=proof + left, open=open_, cause='the border between arrays of the own frame is a guess')
+    model = [t for t in left if t[2] == 'model']
+    tried = [t for t in told if t[2] != 'model' and not t[5].startswith('not lifted')]
+    if model and not tried:
+        lost = [t for t in told if t[5].startswith('not lifted')]
+        return dict(verdict='refused', row=(lost or model)[0], open=open_)
+    if not left:
+        return dict(verdict='unknown', row=told[0], cause='only the need of the pointers is proved, nothing about the rest of the function')
+    rest = [t for t in left if t[2] != 'model' and t[3] == 'unknown'] or left
+    own = [t for t in rest if t[2] == 'all'] or [t for t in rest if t[2] != 'callee'] or rest
+    return dict(verdict='unknown', row=own[0], open=open_)
+
+
+def spots(rows):
+    good = [t for t in rows if t[3] == 'proved' and t[4]]
+    return [t for t in rows if t[3] not in (*SETTLED, 'hint') and t[2] not in (*BY_ALL, *SILENT, PART) and not bordered(t, good)]
+
+
+def beneath(above):
+    calls = {}
+    for c, l in above.items():
+        for n in l:
+            calls.setdefault(n, set()).add(c)
+
+    def under(n):
+        out, todo = set(), [n]
+        while todo:
+            for c in calls.get(todo.pop(), ()):
+                if c not in out:
+                    out.add(c)
+                    todo.append(c)
+        return sorted(out - {n})
+    return under
+
+
+def sick(under, rows_of):
+    for c in under:
+        if not rows_of.get(c):
+            return f'calls {c}, and nothing was said about it'
+        if bad := spots(rows_of[c]):
+            return f'calls {c}, where a place of kind {bad[0][2]} is open'
+    return ''
+
+
+def origin(program, d, args):
+    given = bool(program.types.rows.get(d.name)) or objects.place(d) in program.types.given
+    out = ['types:sigs' if given else 'types:clone' if objects.CLONE.fullmatch(d.name) else 'types:debug'] if args is not None else []
+    if any(isinstance(t, dict) and 'ptr' in t for t in args or []):
+        out.append('len:sigs' if given else 'len:debug')
+    return out
+
+
+def unread(args):
+    out = set()
+
+    def walk(t):
+        if isinstance(t, dict) and 'fn' in t and not set(t) - {'fn', 'ret', 'null'}:
+            return
+        if isinstance(t, dict):
+            out.update(k for k, v in t.items() if k not in READ and v is not False)
+            if isinstance(t.get('len'), int) and t['len'] < len(args) and str(args[t['len']]).startswith('i'):
+                out.add('signed len')
+            for v in t.values():
+                walk(v)
+        elif isinstance(t, (list, tuple)):
+            for v in t:
+                walk(v)
+    shapes = getattr(outside, 'shapes', None)
+    if not (shapes and args and shapes.new(args) and shapes.tokens(args) is not None):
+        walk(list(args or []))
+    return sorted(out)
+
+
+def raw(program, d):
+    code = program.objects[d.path].elf.data(d.section, d.value, d.size)
+    return [f'{w:x}' for w, in struct.iter_unpack('<I', code[:len(code) // 4 * 4])]
+
+
+def rests(found):
+    memo = {}
+
+    def why(n, above):
+        if n in above:
+            return f'{n} is recursive, and nothing proves that the calls end'
+        if n not in memo:
+            j, args, calls = found[n]
+            memo[n] = '' if j['verdict'] == 'proved' else 'it is not proved'
+            for c in calls if not memo[n] else ():
+                if c in LIBRARY:
+                    memo[n] = f'the contract of {c} is not used'
+                elif c in found:
+                    w = why(c, [*above, n])
+                    if w or found[c][1] is None or any(isinstance(t, dict) for t in found[c][1]):
+                        memo[n] = f'calls {c}: {w or "it takes a pointer, and nothing proves what the call gives it"}'
+                if memo[n]:
+                    break
+        return memo[n]
+    return why
+
+
+def other_types(program, d):
+    said = program.said.get(objects.place(d))
+    rows = program.types.rows.get(d.name)
+    if not said or said[0].name == d.name or not isinstance(rows, list):
+        return False
+    base = os.path.basename(d.path)
+    mine = [r for r in rows if r[0] == base] or rows
+    return any(list(r[1]) != list(said[1] or []) or r[2] != said[2] for r in mine)
+
+
+def callers(program, todo):
+    out, at = {}, {(d.path, d.section, d.value): n for n, d in todo}
+    for n, d in todo:
+        elf = program.objects[d.path].elf
+        rel = elf.relocs.get(d.section, {})
+        for k, w in enumerate(raw(program, d)):
+            w, pc = int(w, 16), d.value + 4 * k
+            if pc in rel:
+                sym, add = rel[pc][1:3]
+                name, _, section, value, _ = elf.syms[sym]
+                hit = at.get((d.path, section, value + add)) or next((m for m, x in todo if section == 0 and x.name == name), None)
+            elif w >> 26 & 31 == 5:
+                hit = at.get((d.path, d.section, pc + 4 * ((w & 0x3ffffff ^ 0x2000000) - 0x2000000)))
+            else:
+                continue
+            if hit and hit != n:
+                out.setdefault(hit, set()).add(n)
+    return out
+
+
+def table(program, paths, names, rows_of, where, loose):
+    if paths is None:
+        todo = [(n, d) for n, d in names.items() if d is not None]
+    else:
+        todo = [(program.key(d), d) for o in (program.objects[os.path.realpath(p)] for p in paths) for d in [*(d for ds in o.at.values() for d in ds), *o.labels]]
+    found, used = {}, {}
+    for n, d in todo:
+        if n in found:
+            continue
+        words, args = raw(program, d), program.said.get(objects.place(d), (d, None, None))[1]
+        rows = [forbidden(t, args) for t in rows_of.get(n, [])]
+        j = judge(rows, words)
+        a = {x for t in [*j.get('used', []), *(regions.used(args, rows) if j['verdict'] == 'proved' else [])] for x in names_of(t[5])}
+        odd = [*regions.left(args, rows, a), *unread(regions.rest(args))]
+        if j['verdict'] == 'proved' and odd:
+            j.update(covered='no', verdict='unknown', cause=f'the signature says {", ".join(odd)}, which the search does not read')
+        if j['verdict'] == 'proved' and (why := against(a, args)):
+            j.update(covered='no', verdict='unknown', cause=why)
+        if j['verdict'] in ('proved', safety.ONE_ARRAY):
+            a |= {x for t in rows_of.get(n, []) if t[2:4] == ['border', 'hint'] for x in names_of(t[5])}
+            a |= {*origin(program, d, args), *(f'weak:{w}' for w in loose.get(n, ())), *(['fpcr0'] if floats(words) else [])}
+        found[n], used[n] = (j, args, sorted(x[7:] for x in a if x.startswith('callee:'))), a
+    whole = dict(todo)
+    for o in program.objects.values():
+        for ds in o.at.values():
+            for d in ds:
+                whole.setdefault(program.key(d), d)
+    why, above = rests(found), callers(program, list(whole.items()))
+    under = beneath(above)
+    for n, l in variadic.calls(program, whole, above, rows_of, {n for n, (j, _, _) in found.items() if j['verdict'] == 'proved'}).items():
+        used[n] |= {variadic.NAME + c for c, _ in l}
+        if why_not := next((w for _, w in l if w), ''):
+            found[n][0].update(covered='no', verdict='unknown', cause=why_not)
+    lost = {n: w for n, (j, _, _) in found.items() if j['verdict'] == 'proved' and (w := why(n, []) or sick(under(n), rows_of))}
+    for n, (j, _, _) in found.items():
+        if j['verdict'] == 'proved' and n not in lost:
+            needs = [x[5:] for x in used[n] if x.startswith('need:')]
+            open_ = sorted(c for x in needs for c in above.get(x, ()) if c != n and (c not in found or found[c][0]['verdict'] != 'proved' or c in lost))
+            if open_:
+                lost[n] = f'the need of {", ".join(needs)} is not shown for the caller {open_[0]}'
+    fine = {n for n, (j, _, _) in found.items() if j['verdict'] == 'proved' and n not in lost}
+    while odd := {n: l for n in sorted(fine) if (l := beyond(used[n], fine))}:
+        for n, l in odd.items():
+            found[n][0].update(covered='no', cause='it rests on ' + ', '.join(l))
+        fine -= set(odd)
+    for n in fine:
+        if any(x.startswith(GIVEN) for x in used[n]):
+            found[n][0].update(cls='given')
+    for n in pointed({n: used[n] for n, (j, _, _) in found.items() if j['verdict'] == 'proved' and n not in lost and n not in fine}, fine):
+        found[n][0].update(cls='pointer', cause=POINTED)
+    for n, (j, _, _) in found.items():
+        if j['verdict'] == 'input' and j.get('covered') == 'yes' and (l := beyond(used[n], fine)):
+            j.update(covered='no', cause='it rests on ' + ', '.join(l))
+    out = []
+    for n, d in todo:
+        j = found[n][0]
+        if n in lost:
+            j = {**j, 'covered': 'no', 'verdict': 'unknown', 'cause': lost[n]}
+        if j['verdict'] in ('proved', 'input', safety.ONE_ARRAY) and other_types(program, d):
+            j = {**j, 'covered': 'no', 'verdict': 'unknown', 'cause': 'two names of one code with different signatures, and only the first was looked at'}
+        t = j.get('row')
+        yes = j.get('covered') == 'yes'
+        cause = '' if yes else safety.plain(j['cause'], found) if j.get('cause') else (f'{t[2]}: ' if t[2] not in ('model', 'outside') else '') + safety.plain(bare(t[5]), found)
+        out.append([n, os.path.basename(d.path), d.name, j.get('covered', 'no'), j['verdict'], j.get('basis', 'none'), j.get('cls', ''),
+                    t[2] if t else '', t[1].split(',')[0] if t else '', t[4] if t else '', ','.join(sorted(used[n])), ','.join(j.get('open', [])),
+                    cause, bare(t[5]) if t else j['detail'], where(n), silent(rows_of.get(n, []))])
+    return out
+
+
+def write(path, rows):
+    with open(path + '.part', 'w') as f:
+        f.write(''.join('\t'.join(str(x).replace('\t', ' ').replace('\n', ' ') for x in r) + '\n' for r in [HEAD, *rows]))
+    os.replace(path + '.part', path)
+
+
+def summary(rows):
+    yes = [r for r in rows if r[3] == 'yes']
+    count = {}
+    for r in rows:
+        count[r[4]] = count.get(r[4], 0) + 1
+    lines = [['covered', len(yes), len(rows), '', f'{100 * len(yes) / max(1, len(rows)):.1f} percent of all functions', '']]
+    lines += [['verdict ' + v, k, '', '', '', ''] for v, k in sorted(count.items(), key=lambda x: -x[1])]
+    under = sum(any(x.startswith(GIVEN) for x in r[10].split(',')) for r in yes)
+    if under:
+        lines[1:1] = [[STATED, under, len(rows), '', '', ''], ['covered without such a contract', len(yes) - under, len(rows), '', f'{100 * (len(yes) - under) / len(rows):.1f} percent of all functions', '']]
+    apart = [r for r in rows if r[4] == 'proved' and r[3] != 'yes' and r[6] == 'pointer']
+    if apart:
+        lines.append([POINTED, len(apart), '', '', '', ''])
+    more = [r for r in rows if r[4] == 'proved' and r[3] != 'yes' and r[6] != 'pointer']
+    if more:
+        lines.append(['proved, but it rests on a name that does not count', len(more), '', '', '', ''])
+    left = [r for r in yes if r[15]]
+    if left:
+        lines.append(['covered, but a silent kind is open', len(left), '', '', '', ''])
+    why = {}
+    for r in rows:
+        if r[3] != 'yes':
+            why.setdefault((r[7], r[12]), []).append(r[0])
+    return lines + [['why not covered', len(l), '', k, w, min(l, key=len)] for (k, w), l in sorted(why.items(), key=lambda x: (-len(x[1]), x[0]))]

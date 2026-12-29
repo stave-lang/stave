@@ -1,5 +1,6 @@
 import A64Safe.Final
 import A64Safe.Hunt
+import A64Safe.Ties
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -47,12 +48,24 @@ def Quick.parts (q : Quick) (w : Width) : List (Nat × Nat) → Rng × Rng
     else if k ≤ pow2 w then (p, (n.1 + (pow2 w - k) * r.1, n.2 + (pow2 w - k) * r.2))
     else ((p.1 + k * r.1, p.2 + k * r.2), n)
 
-def Quick.wide (q : Quick) (w : Width) (L : Lin) : Rng :=
+def Quick.wide0 (q : Quick) (w : Width) (L : Lin) : Rng :=
   let (P, N) := q.parts w L.l
   let c := L.c % pow2 w
   meet (flat w (P.1 + c, P.2 + c) N) (flat w P (N.1 + (pow2 w - c), N.2 + (pow2 w - c)))
 
-def Quick.bnd (q : Quick) (w : Width) (L : Lin) : Rng :=
+def Quick.wide (q : Quick) (w : Width) (L : Lin) : Rng :=
+  let fs := match w with | .w => q.fw | .x => q.fx
+  let r := q.wide0 w ⟨L.c, L.l.filter fun p => !still w fs p⟩
+  match L.l with
+  | [_] => fs.foldl (fun r f => if twin L f then
+      let k := q.wide0 w ((f.l.sub L).norm w)
+      let r := if r.2 + k.2 < pow2 w then meet r (f.lo - k.2, f.hi - k.1) else r
+      let k := q.wide0 w ((L.sub f.l).norm w)
+      if k.2 + f.hi < pow2 w then meet r (k.1 + f.lo, k.2 + f.hi) else r
+    else r) r
+  | _ => r
+
+def Quick.bnd0 (q : Quick) (w : Width) (L : Lin) : Rng :=
   let fs := match w with
     | .w => q.fw
     | .x => q.fx
@@ -71,28 +84,55 @@ def Quick.bnd (q : Quick) (w : Width) (L : Lin) : Rng :=
       let k := q.wide w ((f.l.add L).norm w)
       meet r (k.1 - f.hi, k.2 - f.lo)
     else r
-  fs.foldl near (fs.foldl use (fs.foldl use (q.wide w L)))
+  let one (L : Lin) (f : Fact) (r : Rng) (c : Bool × Nat) : Rng :=
+    if c.1 then
+      if c.2 * f.hi < pow2 w then
+        let z := q.wide w ((L.add (f.l.scale c.2)).norm w)
+        if r.2 + c.2 * f.hi < pow2 w ∨ c.2 * f.hi ≤ z.1 then meet r (z.1 - c.2 * f.hi, z.2 - c.2 * f.lo) else r
+      else r
+    else if c.2 * f.hi < pow2 w then
+      let z := q.wide w ((L.sub (f.l.scale c.2)).norm w)
+      let r := if z.2 + c.2 * f.hi < pow2 w then meet r (z.1 + c.2 * f.lo, z.2 + c.2 * f.hi) else r
+      let z := q.wide w (((f.l.scale c.2).sub L).norm w)
+      if r.2 + z.2 < pow2 w ∨ z.2 ≤ c.2 * f.lo then meet r (c.2 * f.lo - z.2, c.2 * f.hi - z.1) else r
+    else r
+  let over (r : Rng) (f : Fact) : Rng :=
+    (mults w f.l.l L.l).foldl (fun r c =>
+      if c.1 = 1 then one L f r c.2
+      else if 0 < c.1 ∧ c.1 * r.2 < pow2 w then
+        let q := one (L.scale c.1) f (c.1 * r.1, c.1 * r.2) c.2
+        meet r ((q.1 + (c.1 - 1)) / c.1, q.2 / c.1)
+      else r) r
+  fs.foldl (fun r f => over (near r f) f) (fs.foldl use (fs.foldl use (q.wide w L)))
+
+def Quick.bnd (q : Quick) (w : Width) (L : Lin) : Rng :=
+  let fs := match w with
+    | .w => q.fw
+    | .x => q.fx
+  ((fs.flatMap (swapped w L)).eraseDups).foldl (fun r N => meet r (q.bnd0 w N)) (q.bnd0 w L)
 
 def flow (c : Cfg) (from_ : Nat) : Abs → Nat → Q → List Leap
   | _, _, .ret _ => []
   | A, n, .bind w r k => flow c from_ (A.bind c.M n w r) (n + 1) k
   | A, n, .ite g t f =>
-    (match assume c.M A g true with | some A => flow c from_ A n t | none => []) ++
-      (match assume c.M A g false with | some A => flow c from_ A n f | none => [])
+    (match twice c.M A g true with | some A => flow c from_ A n t | none => []) ++
+      (match twice c.M A g false with | some A => flow c from_ A n f | none => [])
   | A, _, .jump h as => [⟨from_, h, as, as.map (argOf c.M A), A⟩]
   | A, n, .callT w g as k => flow c from_ (A.push n w (callE c.M A w g as)) (n + 1) k
   | A, n, .callP _ w _ _ k => flow c from_ (A.push n w ⟨none, full w⟩) (n + 1) k
   | A, n, .load _ w _ _ k => flow c from_ (A.push n w ⟨none, full w⟩) (n + 1) k
   | A, n, .store _ w size o _ k =>
     flow c from_ (A.write c.M w size o) n k
+  | A, n, .loadN _ h _ _ k => flow c from_ (A.push n .w (smallE h)) (n + 1) k
+  | A, n, .storeN _ h size o _ k => flow c from_ (A.writeB c.M (nBytes h) size o) n k
   | A, n, .note _ _ k => flow c from_ A n k
 
 def gaps (c : Cfg) : Abs → Nat → Q → List Nat
   | _, _, .ret _ => []
   | A, n, .bind w r k => gaps c (A.bind c.M n w r) (n + 1) k
   | A, n, .ite g t f =>
-    (match assume c.M A g true with | some A => gaps c A n t | none => []) ++
-      (match assume c.M A g false with | some A => gaps c A n f | none => [])
+    (match grasp c.M A g true with | some A => gaps c A n t | none => []) ++
+      (match grasp c.M A g false with | some A => gaps c A n f | none => [])
   | _, _, .jump _ _ => []
   | A, n, .callT w g as k => gaps c (A.push n w (callE c.M A w g as)) (n + 1) k
   | A, n, .callP pc w g as k =>
@@ -101,12 +141,22 @@ def gaps (c : Cfg) : Abs → Nat → Q → List Nat
     let r := landing c.M A o w size
     let n' := widthBytes w
     (if r.2 + n' ≤ size then [] else [code .wild pc]) ++
-      (if size < r.1 + n' || (decide (size < 2 ^ 20) && filled c.M A (r.1, min r.2 (size - n')) n') then [] else [code .raw pc]) ++
+      (if size < r.1 + n' || (decide (size < 2 ^ 20) && filled c.M A (r.1, min r.2 (size - n')) n') || reach c.M A o r n' then [] else [code .raw pc]) ++
       gaps c (A.push n w ⟨none, full w⟩) (n + 1) k
   | A, n, .store pc w size o _ k =>
     let r := landing c.M A o w size
     (if r.2 + widthBytes w ≤ size then [] else [code .wild pc]) ++
       gaps c (A.write c.M w size o) n k
+  | A, n, .loadN pc h size o k =>
+    let r := landingN c.M A o h size
+    let n' := nBytes h
+    (if r.2 + n' ≤ size then [] else [code .wild pc]) ++
+      (if size < r.1 + n' || (decide (size < 2 ^ 20) && filled c.M A (r.1, min r.2 (size - n')) n') then [] else [code .raw pc]) ++
+      gaps c (A.push n .w (smallE h)) (n + 1) k
+  | A, n, .storeN pc h size o _ k =>
+    let r := landingN c.M A o h size
+    (if r.2 + nBytes h ≤ size then [] else [code .wild pc]) ++
+      gaps c (A.writeB c.M (nBytes h) size o) n k
   | A, n, .note pc t k => (if noteOk c.M A t then [] else [code t.why pc]) ++ gaps c A n k
 
 def grainOf (p : Nat × Nat) (w : Width) : Nat :=
@@ -116,8 +166,8 @@ def sent (c : Cfg) (far : List Nat) : Abs → Nat → Q → List (Nat × List (R
   | _, _, .ret _ => []
   | A, n, .bind w r k => sent c far (A.bind c.M n w r) (n + 1) k
   | A, n, .ite g t f =>
-    (match assume c.M A g true with | some A => sent c far A n t | none => []) ++
-      (match assume c.M A g false with | some A => sent c far A n f | none => [])
+    (match twice c.M A g true with | some A => sent c far A n t | none => []) ++
+      (match twice c.M A g false with | some A => sent c far A n f | none => [])
   | _, _, .jump _ _ => []
   | A, n, .callT w g as k =>
     (if far.contains g then [(g, as.map fun p => (rangeOf c.M A (argOf c.M A p), p.1, grainOf (kb A 5 p.2 p.1) p.1))] else []) ++ sent c far (A.push n w (callE c.M A w g as)) (n + 1) k
@@ -125,6 +175,8 @@ def sent (c : Cfg) (far : List Nat) : Abs → Nat → Q → List (Nat × List (R
     (if far.contains g then [(g, as.map fun p => (rangeOf c.M A (argOf c.M A p), p.1, grainOf (kb A 5 p.2 p.1) p.1))] else []) ++ sent c far (A.push n w ⟨none, full w⟩) (n + 1) k
   | A, n, .load _ w _ _ k => sent c far (A.push n w ⟨none, full w⟩) (n + 1) k
   | A, n, .store _ w size o _ k => sent c far (A.write c.M w size o) n k
+  | A, n, .loadN _ h _ _ k => sent c far (A.push n .w (smallE h)) (n + 1) k
+  | A, n, .storeN _ h size o _ k => sent c far (A.writeB c.M (nBytes h) size o) n k
   | A, n, .note _ _ k => sent c far A n k
 where
   rangeOf (M : List Nat) (A : Abs) (a : Arg) : Rng := match a.e.l with
@@ -163,11 +215,13 @@ def lits : Prog → List Nat
   | .callP _ _ as k => as.flatMap (fun p => litsE p.2) ++ lits k
   | .load _ o k => litsE o ++ lits k
   | .store _ _ o v k => litsE o ++ litsE v ++ lits k
+  | .loadN _ o k => litsE o ++ lits k
+  | .storeN _ _ o v k => litsE o ++ litsE v ++ lits k
 
 def tests : Prog → List Nat
   | .ret _ | .jump _ _ => []
   | .bind _ (.sel c _ _) k => litsC c ++ tests k
-  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ k | .load _ _ k | .store _ _ _ _ k => tests k
+  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ k | .load _ _ k | .store _ _ _ _ k | .loadN _ _ k | .storeN _ _ _ _ k => tests k
   | .ite c t f => litsC c ++ tests t ++ tests f
 
 def top (w : Width) : Nat := 2 ^ w.bits - 1
@@ -211,11 +265,19 @@ def sided (ws : List Width) (k : Nat) : List Track :=
   let ix := ws.zipIdx
   ix.flatMap fun (v, i) => ix.filterMap fun (w, j) => if i != j && v == .x && w == .x then some ⟨.x, ((Lin.atom j).sub ((Lin.atom i).scale k)).norm .x⟩ else none
 
+def sidedW (ws : List Width) (k : Nat) : List Track :=
+  let ix := ws.zipIdx
+  ix.flatMap fun (v, i) => ix.flatMap fun (w, j) =>
+    if v == .w && w == .x then [⟨.x, ((Lin.atom j).sub ((Lin.atom i).scale k)).norm .x⟩, ⟨.x, (((Lin.atom i).scale k).sub (.atom j)).norm .x⟩]
+    else if v == .w && k == 1 && i != j then [⟨.x, ((Lin.atom j).sub (.atom i)).norm .x⟩] else []
+
 def paced (us : List Nat) (ws : List Width) : List Track :=
   us.flatMap fun u =>
-    if 2 ^ 64 < u then sided ws (u - 2 ^ 64) ++ ws.zipIdx.filterMap fun (w, i) => if w == .x then some ⟨.x, ((Lin.atom i).scale (u - 2 ^ 64)).norm .x⟩ else none
+    if u == 2 ^ 66 then ws.zipIdx.map fun (w, i) => ⟨w, ⟨2 ^ (w.bits - 1), [(i, 1)]⟩⟩
+    else if 2 ^ 65 ≤ u then sidedW ws (u - 2 ^ 65)
+    else if 2 ^ 64 < u then sided ws (u - 2 ^ 64) ++ ws.zipIdx.filterMap fun (w, i) => if w == .x then some ⟨.x, ((Lin.atom i).scale (u - 2 ^ 64)).norm .x⟩ else none
     else if u % 2 == 1 then (tracks ws ++ thin ws).map fun t => ⟨t.w, (t.l.scale (inverse t.w u)).norm t.w⟩
-    else ((ws.zipIdx.map fun (w, i) => (⟨w, Lin.atom i⟩ : Track)) ++ tracks ws ++ thin ws).filterMap fun (t : Track) =>
+    else ((ws.zipIdx.map fun (w, i) => (⟨w, Lin.atom i⟩ : Track)) ++ if 9 < ws.length && 2 ^ 32 ≤ u then [] else tracks ws ++ thin ws).filterMap fun (t : Track) =>
       if (t.w == Width.x) == decide (2 ^ 32 ≤ u) then some ⟨t.w, (t.l.scale u).norm t.w⟩ else none
 
 def joinR (cs : List Nat) (wide : Bool) (w : Width) (a b : Rng) : Rng :=
@@ -243,9 +305,8 @@ def arrive (c : Cfg) (cs : List Nat) (wide : Bool) (ts : List Track) (os : List 
       | some L =>
         let r := q.bnd .x L
         if 2 ^ 20 ≤ r.1 then [] else
-        [r.1, below j.A.z 256 r.1].eraseDups.filterMap fun b =>
-          let p := (b, (o.sub (.num b)).norm .x)
-          if upOk c.M j.A j.av p then some p else none).eraseDups⟩
+        ([r.1, below j.A.z 256 r.1].eraseDups.map (fun b => (b, (o.sub (.num b)).norm .x)) ++
+          [4, 8].map fun n => (2 ^ 64 + r.1 + n, (o.add (.num n)).norm .x)).filter (upOk c.M j.A j.av)).eraseDups⟩
   | some h => ⟨List.zipWith (fun b a => joinR cs wide a.w b (argR q a)) h.bs j.av,
       h.ts.filterMap fun (t, r) => let r' := joinR cs wide t.w r (val t); if r' == full t.w then none else some (t, r'), h.z &&& j.A.sure c.M, h.up.filter (upOk c.M j.A j.av)⟩
 
@@ -258,11 +319,35 @@ def offs (M : List Nat) (n0 : Nat) : Abs → Nat → Q → List Lin
   | A, n, .callP _ w _ _ k => offs M n0 (A.push n w ⟨none, full w⟩) (n + 1) k
   | A, n, .load _ w _ o k => pickO A n o ++ offs M n0 (A.push n w ⟨none, full w⟩) (n + 1) k
   | A, n, .store _ _ _ o _ k => pickO A n o ++ offs M n0 A n k
+  | A, n, .loadN _ h _ o k => pickO A n o ++ offs M n0 (A.push n .w (smallE h)) (n + 1) k
+  | A, n, .storeN _ _ _ o _ k => pickO A n o ++ offs M n0 A n k
   | A, n, .note _ _ k => offs M n0 A n k
 where
   pickO (A : Abs) (_ : Nat) (o : E) : List Lin := match (ae M A o .x).l with
     | some L => if !L.l.isEmpty && L.l.all (·.1 < n0) then [L.norm .x] else []
     | none => []
+
+def ends (M : List Nat) (n0 : Nat) : Abs → Nat → Q → List (Width × Lin)
+  | _, _, .ret _ | _, _, .jump _ _ => []
+  | A, n, .bind w r k => ends M n0 (A.bind M n w r) (n + 1) k
+  | A, n, .ite c t f => (match c with
+      | .cmp _ w a b => match (ae M A a w).l, (ae M A b w).l with
+        | some a, some b => let L := (a.sub b).norm w; if !L.l.isEmpty && L.l.all (·.1 < n0) then [(w, L)] else []
+        | _, _ => []
+      | _ => []) ++ ends M n0 A n t ++ ends M n0 A n f
+  | A, n, .callT w g as k => ends M n0 (A.push n w (callE M A w g as)) (n + 1) k
+  | A, n, .callP _ w _ _ k | A, n, .load _ w _ _ k => ends M n0 (A.push n w ⟨none, full w⟩) (n + 1) k
+  | A, n, .loadN _ h _ _ k => ends M n0 (A.push n .w (smallE h)) (n + 1) k
+  | A, n, .store _ _ _ _ _ k | A, n, .storeN _ _ _ _ _ k | A, n, .note _ _ k => ends M n0 A n k
+
+def turn (t : Width × Lin) : List Nat := match t.2.l with
+  | [(_, k)] =>
+    let h := 2 ^ (t.1.bits - 1)
+    let z := 2 ^ t.1.bits
+    let c := t.2.c % z
+    let (k, c) := if k < h then (k, (z - c) % z) else (z - k, c)
+    if 0 < k && c % k == 0 && c / k < 2 ^ 31 then [c / k] else []
+  | _ => []
 
 def cfgOf (M : List Nat) (cs : List (Option (List Width × Width))) (ps : List (List Width)) (hs : List (Option Head)) : Cfg :=
   { M := M, sk := [], term := false, ps := ps, invs := hs.map fun h => (h.getD default).inv, cs := cs }
@@ -273,7 +358,7 @@ def leapsOf (c : Cfg) (qs : List Q) (hs : List (Option Head)) : List Leap :=
     | some h => let ws := c.ps.getD i []; flow c i (open_ ws h.inv) ws.length (body qs i)
 
 def settle (os : List (List Lin)) (M : List Nat) (cs : List (Option (List Width × Width))) (ps : List (List Width)) (qs : List Q) (ks : List Nat)
-    (f n : Nat) (hs : List (Option Head)) (own : Bool := false) : List (Option Head) :=
+    (f n : Nat) (hs : List (Option Head)) (own : Bool := false) (more : List (List (Width × Lin)) := []) : List (Option Head) :=
   let run (f n : Nat) (hs : List (Option Head)) := go f n hs (hs.map fun _ => []) (hs.map fun _ => true) (hs.map fun _ => n)
   let hs := run f n hs
   run f 4 (again hs)
@@ -283,7 +368,7 @@ where
     let ls := leapsOf c qs hs
     hs.zipIdx.map fun (h, i) =>
       if i == 0 || h.isNone then h
-      else match (ls.filter (·.to == i)).foldl (fun h j => some (arrive c [] false (tracks (ps.getD i []) ++ thin (ps.getD i [])) (os.getD i []) h j)) none with
+      else match (ls.filter (·.to == i)).foldl (fun h j => some (arrive c [] false (tracks (ps.getD i []) ++ thin (ps.getD i []) ++ (more.getD i []).map fun t => ⟨t.1, t.2⟩) (os.getD i []) h j)) none with
         | none => h
         | h => h
   go : Nat → Nat → List (Option Head) → List (List Leap) → List Bool → List Nat → List (Option Head)
@@ -300,7 +385,7 @@ where
       else
         let js := all.filter fun j => j.to == i && moved.getD j.src true
         if js.isEmpty then h
-        else js.foldl (fun h j => some (arrive c (if at_ i < 30 then ks else []) (decide (3 ≤ at_ i)) (tracks (ps.getD i []) ++ thin (ps.getD i [])) (os.getD i []) h j)) h
+        else js.foldl (fun h j => some (arrive c (if at_ i < 30 then ks else []) (decide (3 ≤ at_ i)) (tracks (ps.getD i []) ++ thin (ps.getD i []) ++ (more.getD i []).map fun t => ⟨t.1, t.2⟩) (os.getD i []) h j)) h
     let moved := List.zipWith (fun a b => a != b) new hs
     if !moved.contains true then hs else go f (n + 1) new ls moved (List.zipWith (fun k b => if b then k + 1 else k) turns moved)
 
@@ -408,8 +493,19 @@ where shiftsE : E → List Nat
 
 def shifts : Prog → List Nat
   | .ret _ | .jump _ _ => []
-  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ k | .load _ _ k | .store _ _ _ _ k => shifts k
+  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ k | .load _ _ k | .store _ _ _ _ k | .loadN _ _ k | .storeN _ _ _ _ k => shifts k
   | .ite c t f => shiftsC c ++ shifts t ++ shifts f
+
+def oddC : Cnd → Bool
+  | .bit _ _ 0 => true
+  | .not c => oddC c
+  | .and a b | .or a b => oddC a || oddC b
+  | _ => false
+
+def odds : Prog → Bool
+  | .ret _ | .jump _ _ => false
+  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ k | .load _ _ k | .store _ _ _ _ k | .loadN _ _ k | .storeN _ _ _ _ k => odds k
+  | .ite c t f => oddC c || odds t || odds f
 
 def powers (w : Width) (k : Nat) : List Nat := if 1 ≤ k && k < 32 then [2 ^ (w.bits - k)] else []
 
@@ -429,12 +525,12 @@ def over {α : Type} (ws : List (List Width)) (hs : List (Option Head)) (qs : Li
 def sels : Q → Nat
   | .ret _ | .jump _ _ => 0
   | .bind _ (.sel _ _ _) k => sels k + 1
-  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ _ k | .load _ _ _ _ k | .store _ _ _ _ _ k | .note _ _ k => sels k
+  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ _ k | .load _ _ _ _ k | .store _ _ _ _ _ k | .loadN _ _ _ _ k | .storeN _ _ _ _ _ k | .note _ _ k => sels k
   | .ite _ t f => max (sels t) (sels f)
 
 def leaves : Q → Nat
   | .ret _ | .jump _ _ => 1
-  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ _ k | .load _ _ _ _ k | .store _ _ _ _ _ k | .note _ _ k => leaves k
+  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ _ k | .load _ _ _ _ k | .store _ _ _ _ _ k | .loadN _ _ _ _ k | .storeN _ _ _ _ _ k | .note _ _ k => leaves k
   | .ite _ t f => leaves t + leaves f
 
 abbrev Cell := Nat × Width
@@ -464,6 +560,8 @@ def critical (need : Array (List Cell)) (vs : List (Nat × List Cell)) (st : Lis
   | n, .store _ w _ o v k => match litOf o with
     | some x => critical need vs (((x, w), of_ (Hunt.varsE v)) :: st) n k
     | none => of_ (Hunt.varsE o) ++ critical need vs st n k
+  | n, .loadN _ _ _ o k => of_ (Hunt.varsE o) ++ critical need ((n, []) :: vs) st (n + 1) k
+  | n, .storeN _ _ _ o _ k => of_ (Hunt.varsE o) ++ critical need vs st n k
   | n, .note _ c k => of_ (noteVars c) ++ critical need vs st n k
 where of_ (is : List Nat) : List Cell := (is.flatMap fun i => (vs.lookup i).getD []).eraseDups
 
@@ -471,7 +569,7 @@ def absent (cells : Array (List Cell)) (room : List (Nat × Nat × Nat)) : List 
   | _, .ret _ => []
   | l, .jump h _ => ((cells.getD h []).filter (!l.contains ·)).map (h, ·)
   | l, .ite _ t f => absent cells room l t ++ absent cells room l f
-  | l, .bind _ _ k | l, .callT _ _ _ k | l, .callP _ _ _ _ k | l, .load _ _ _ _ k | l, .note _ _ k => absent cells room l k
+  | l, .bind _ _ k | l, .callT _ _ _ k | l, .callP _ _ _ _ k | l, .load _ _ _ _ k | l, .loadN _ _ _ _ k | l, .note _ _ k => absent cells room l k
   | l, .store pc w _ o _ k =>
     let but (lo hi : Nat) := l.filter fun x => aside lo hi (x.1, x.2, .lit 0)
     match litOf o with
@@ -479,15 +577,26 @@ def absent (cells : Array (List Cell)) (room : List (Nat × Nat × Nat)) : List 
     | none => match room.lookup pc with
       | some r => absent cells room (but r.1 (r.2 + widthBytes w)) k
       | none => absent cells room [] k
+  | l, .storeN pc h _ o _ k =>
+    let but (lo hi : Nat) := l.filter fun x => aside lo hi (x.1, x.2, .lit 0)
+    match litOf o with
+    | some x => absent cells room (but x (x + nBytes h)) k
+    | none => match room.lookup pc with
+      | some r => absent cells room (but r.1 (r.2 + nBytes h)) k
+      | none => absent cells room [] k
 
 def loose : Q → List (Nat × Nat × Nat × Nat)
   | .ret _ | .jump _ _ => []
-  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ _ k | .load _ _ _ _ k | .note _ _ k => loose k
+  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ _ k | .load _ _ _ _ k | .loadN _ _ _ _ k | .note _ _ k => loose k
   | .ite _ t f => loose t ++ loose f
   | .store pc w size o _ k => match o with
     | .lit _ => loose k
     | .bin .add (.lit b) _ | .bin .add _ (.lit b) => (pc, b, widthBytes w, size) :: loose k
     | _ => (pc, 0, widthBytes w, size) :: loose k
+  | .storeN pc h size o _ k => match o with
+    | .lit _ => loose k
+    | .bin .add (.lit b) _ | .bin .add _ (.lit b) => (pc, b, nBytes h, size) :: loose k
+    | _ => (pc, 0, nBytes h, size) :: loose k
 
 def steady (qs : List Q) (ns : List Nat) : Nat → Array (List Cell) → Array (List Cell)
   | 0, need => need
@@ -516,10 +625,12 @@ def findAt (cut : Nat) (u : Fn) (ps : List Prog) (cs : List (Option (List Width 
   let qs := seen {}
   let ws := lay.ps
   let own := !plan.cells.isEmpty
-  let ks := ((ps.flatMap (if own then tests else lits)).flatMap fun n => [n - 1, n, n + 1]).eraseDups ++ [2 ^ 31 - 1, 2 ^ 32 - 1, 2 ^ 63 - 1]
+  let ks := ((ps.flatMap (if own then tests else lits)).flatMap fun n => [n - 1, n, n + 1]).eraseDups ++ [2 ^ 31 - 1, 2 ^ 32 - 2, 2 ^ 32 - 1, 2 ^ 63 - 1, 2 ^ 64 - 2]
   let whole := ws.map fun w => some (⟨w.map full, [], 0, []⟩ : Head)
   let wide := (ps.flatMap shifts).eraseDups.filter fun k => 1 ≤ k && k ≤ 6
-  let pace := stepsOf (leapsOf (cfgOf [] cs ws whole) qs whole) ++ wide.flatMap (fun k => (2 ^ 64 + 2 ^ k) :: powers .x k)
+  let arcs := leapsOf (cfgOf [] cs ws whole) qs whole
+  let arcs' := arcs.map fun j => (⟨j.src, j.to, j.av⟩ : Ties.Arc)
+  let pace := stepsOf arcs ++ wide.flatMap (fun k => (2 ^ 64 + 2 ^ k) :: powers .x k) ++ (if ps.any odds then [2 ^ 31, 2 ^ 63] else [])
   let units := pace.eraseDups ++ strides (ps.flatMap lits)
   let M := pace.eraseDups ++ (2 ^ 64 - 1) :: (2 ^ 32 - 1) :: strides (ps.flatMap lits)
   let first : Head := ⟨(ws.headD []).zipIdx.map fun (w, i) => meet (full w) (pre.rs.getD i (full w)), pre.fs.map (fun f => (⟨f.w, f.l⟩, f.lo, f.hi)), 0, []⟩
@@ -527,7 +638,10 @@ def findAt (cut : Nat) (u : Fn) (ps : List Prog) (cs : List (Option (List Width 
   let os := ws.zipIdx.map fun (ps, i) =>
     let from_ (r : Width → Rng) := offs M ps.length (open_ ps ⟨ps.map r, [], 0, [], []⟩) ps.length (body qs i)
     (from_ full ++ from_ fun w => if w == .w then (2 ^ 20, 2 ^ 31) else full w).eraseDups.take 8
-  let hs := settle os M cs ws qs ks (if own then 60 + 40 * ws.length else 90) 0 start own
+  let stops := ws.zipIdx.map fun (ps, i) => (ends M ps.length (open_ ps ⟨ps.map full, [], 0, [], []⟩) ps.length (body qs i)).eraseDups
+  let more := (Ties.all ws arcs' os).zipIdx.map fun (t, i) => t ++ Ties.held arcs' i ((os.getD i []).map (Width.x, ·) ++ stops.getD i [])
+  let ks := ks ++ ((stops.flatten.flatMap turn).eraseDups.take 12 |>.flatMap fun n => [n - 1, n, n + 1])
+  let hs := settle os M cs ws qs ks (if own then 60 + 40 * ws.length else 90) 0 start own more
   let c := cfgOf M cs ws hs
   let ls := leapsOf c qs hs
   let left := (over ws hs qs (gaps c)).eraseDups
@@ -565,7 +679,7 @@ def lifted (u : Fn) (ps : List Prog) (cs : List (Option (List Width × Width))) 
 
 def fixedLoad : Q → Bool
   | .ret _ | .jump _ _ => false
-  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ _ k | .store _ _ _ _ _ k | .note _ _ k => fixedLoad k
+  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ _ k | .store _ _ _ _ _ k | .loadN _ _ _ _ k | .storeN _ _ _ _ _ k | .note _ _ k => fixedLoad k
   | .ite _ t f => fixedLoad t || fixedLoad f
   | .load _ _ _ o k => (litOf o).isSome || fixedLoad k
 

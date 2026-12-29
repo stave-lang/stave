@@ -1,5 +1,6 @@
 import A64Safe
 import A64Safe.Reach
+import A64Safe.Edges
 import A64Run.Emit
 import A64Run.Why
 
@@ -21,6 +22,9 @@ structure Item where
   args : List Width
   far : Reach.Far := {}
   pac : Bool := false
+  table : Bool := false
+  edges : List Border.Edge := []
+  odd : List Nat := []
 
 def hexNat? (s : String) : Option Nat :=
   if s.isEmpty then none
@@ -41,7 +45,7 @@ def placesOf (l : List String) : List Nat :=
 
 def floatsIn : Prog → List (Width × Nat)
   | .ret _ | .jump _ _ => []
-  | .bind _ _ k | .callP _ _ _ k | .load _ _ k | .store _ _ _ _ k => floatsIn k
+  | .bind _ _ k | .callP _ _ _ k | .load _ _ k | .store _ _ _ _ k | .loadN _ _ k | .storeN _ _ _ _ k => floatsIn k
   | .ite _ a b => floatsIn a ++ floatsIn b
   | .callT w g _ k => (if fbase ≤ g then [(w, g - fbase)] else []) ++ floatsIn k
 
@@ -62,11 +66,13 @@ def isBrk : Slot → Bool
     | _ => false
   | _ => false
 
+def wordsOf (code : List Slot) : List (BitVec 32) := code.filterMap fun s => match s with | .word w => some w | _ => none
+
 def hasPac (code : List Slot) : Bool :=
-  code.any fun s => s == .word 0xd503233f#32 || s == .word 0xd50323bf#32
+  code.any fun s => match s with | .word w => pacHint w | _ => false
 
 def pacNote : String :=
-  "; assumes a CPU without pointer authentication (paciasp/autiasp leave x30 unchanged)"
+  "; assumes a CPU without pointer authentication (hints such as paciasp and autiasp leave x30 unchanged)"
 
 def hex (n : Nat) : String := "+0x" ++ String.ofList (Nat.toDigits 16 n)
 
@@ -97,6 +103,8 @@ def codesQ : Q → List Nat
   | .callP pc _ _ _ k => code .callee pc :: codesQ k
   | .load pc _ _ _ k => code .wild pc :: code .raw pc :: codesQ k
   | .store pc _ _ _ _ k => code .wild pc :: codesQ k
+  | .loadN pc _ _ _ k => code .wild pc :: code .raw pc :: codesQ k
+  | .storeN pc _ _ _ _ k => code .wild pc :: codesQ k
   | .note pc c k => code c.why pc :: codesQ k
   | _ => []
 
@@ -113,7 +121,7 @@ def valSrc (vs : List Val) : String :=
 def roams : Prog → Bool
   | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ k => roams k
   | .ite _ t f => roams t || roams f
-  | .load _ o k | .store _ _ o _ k => !Border.isLit o || roams k
+  | .load _ o k | .store _ _ o _ k | .loadN _ o k | .storeN _ _ o _ k => !Border.isLit o || roams k
   | _ => false
 
 def leanName (n : String) : String :=
@@ -164,11 +172,12 @@ def read (done : List (String × Item)) : List String → Except String Item
     match Plan.plan slots args ret (ds.map fun i => ⟨i.d.lifted.u.sig, i.d.total⟩) (locs := locs) (fret := fret) (data := dataOf raw) (blobs := blobs) (rmap := rmap) with
     | .error e => .error s!"not lifted: {e.text}"
     | .ok l =>
-      if l.bodies.any A64Run.Plan.hasRoCall || (!l.u.blobs.isEmpty && !callees.isEmpty) then
+      if l.bodies.any tested then .error "not lifted: orr puts a value without a known bound on an address of the own frame"
+      else if l.bodies.any A64Run.Plan.hasRoCall || (!l.u.blobs.isEmpty && !callees.isEmpty) then
         .error "dynamic read-only table"
       else
         let cs := if blobs.isEmpty then callsOf ds else .of (roCalls blobs)
-        .ok ⟨⟨name, l, isTotal l⟩, callees, brks, false, true, cs, args, {}, hasPac code || ds.any (·.pac)⟩
+        .ok ⟨⟨name, l, isTotal l⟩, callees, brks, false, true, cs, args, {}, hasPac code || ds.any (·.pac), tableNote (wordsOf code) != "" || ds.any (·.table), Border.edgesOf raw, Border.oddsOf raw⟩
   | _ => .error "bad request"
 
 def saidAt (traps : String → Bool) (p : Reach.Place) : String :=
@@ -232,7 +241,7 @@ def study (done : List (String × Item)) (i : Item) (tries : Nat) : Result := Id
   let cs := me.cs
   let fars := me.ds
   let f := Find.find u ps cs {} (fars.zipIdx.filterMap fun ((_, d), g) => if d.listed.isEmpty then none else some g)
-  let (f, edge) := Border.found u ps f
+  let (f, edge, own, astray) := Border.foundIn i.edges u ps f
   let f := Trim.found u ps f
   let ok := certified u ps f.cfg f.asm
   let ask : Asm := { cross := f.asm.cross, near := edge.reach }
@@ -253,7 +262,7 @@ def study (done : List (String × Item)) (i : Item) (tries : Nat) : Result := Id
     ⟨((left.filter fun c => whyOf c != .wrap).mergeSort fun a b => numOf a ≤ numOf b).map ({ code := · }) ++ Reach.goalsOf fars, !ends && !i.d.total,
       Reach.touchOf fars (Reach.farsOf fars), if hard then max 8 (min 40 (80 / max (Reach.farsOf fars).length 1)) * tries else 0, if hard then 100 * tries else 0, most⟩ ask
   let hit (c : Nat) := h.hits.find? (·.code == c)
-  let mut rows : List Row := []
+  let mut rows : List Row := (i.odd ++ astray).eraseDups.map fun pc => ⟨hex (4 * pc), "crosses", "unknown", "", Border.oddText⟩
   for c in sites do
     let y := whyOf c
     let at_ := hex (4 * pcOf c)
@@ -264,7 +273,7 @@ def study (done : List (String × Item)) (i : Item) (tries : Nat) : Result := Id
         let more := match y with
           | .wild => s!", inside the {u.size} bytes of the own frame area"
           | .cross => match f.asm.cross.lookup spot with
-            | some r => s!" the index stays in bytes {r.1} to {r.2 - 1} of the frame area"
+            | some r => s!" the index stays in bytes {r.1} to {r.2 - 1} of the frame area{(own.lookup spot).getD ""}"
             | none => ""
           | _ => ""
         ⟨at_, tag y, "proved", all_, s!"for all inputs{more}"⟩
@@ -273,7 +282,9 @@ def study (done : List (String × Item)) (i : Item) (tries : Nat) : Result := Id
         | some x => ⟨at_, tag y, "unknown", if shown i f.cfg x then thmOf c else "", cutText e s!"arguments {valText x.as} go past it"⟩
         | none => ⟨at_, tag y, "unknown", "", cutText e s!"no proof that the index stays on one side, and no input found in {h.tried} tries that goes past it"⟩
       else match hit c with
-        | some x => ⟨at_, tag y, "input", if shown i f.cfg x then thmOf c else "", s!"{said y}; arguments {valText x.as}{if x.used then "" else "; the answer for these arguments is the same with another result there"}"⟩
+        | some x => if y == .cross && ((own.lookup spot).any fun t => (t.splitOn "border:base").length > 1) then
+            ⟨at_, tag y, "unknown", "", s!"no proof that the index stays in the place of one variable, and nothing shows from which variable the code starts; arguments {valText x.as} leave it"⟩
+          else ⟨at_, tag y, "input", if shown i f.cfg x then thmOf c else "", s!"{if y == .cross && (own.lookup spot).isSome then "index leaves the bytes of its variable" else said y}; arguments {valText x.as}{if x.used then "" else "; the answer for these arguments is the same with another result there"}{if y == .cross then ((own.lookup spot).map Border.assumed).getD "" else ""}"⟩
         | none => ⟨at_, tag y, "unknown", "", s!"no proof, and no input found in {h.tried} tries{match (if y == .callee then h.late.lookup spot else none) with | some as => lateText as | none => ""}"⟩
     rows := rows ++ [r]
   for b in i.brks do
@@ -300,6 +311,8 @@ def study (done : List (String × Item)) (i : Item) (tries : Nat) : Result := Id
     rows := rows ++ [⟨"", "arrays", "hint", "", s!"array lengths are not in the binary: an index past an end that stays inside the {u.size} bytes of the own frame area shows only where a row crosses or beside lists it"⟩]
   for (k, text) in floatRows ps do
     rows := rows ++ [⟨"", k, "hint", "", text⟩]
+  for (s, k) in u.code.zipIdx do
+    if match s with | .word w => vecShift w | _ => false then rows := rows ++ [⟨hex (4 * k), "shift", "unknown", "", vecShiftText⟩]
   for c in wraps do
     if let some x := hit c then rows := rows ++ [⟨hex (4 * pcOf c), "wrap", "hint", "", s!"the result does not fit in the width, often wanted; arguments {valText x.as}"⟩]
   if h.cut then rows := rows.map fun r => if r.verdict == "unknown" then { r with detail := s!"{r.detail}; the search for an input was cut after {most} loop rounds" } else r
@@ -357,6 +370,10 @@ def chunk (r : Result) (ds : List (String × Item)) (proved : Bool) : String := 
     out := out ++ s!"theorem {f}.calls_ok : A64Safe.CallsOk {f}.care {C} := {hC}\n\n"
     if i.never then
       out := out ++ s!"theorem {f}.strict : {all}A64Safe.Strict {f}.unit {f}.progs {C} {ls toString r.cfg.sk} {A64Run.Emit.vals ps}{asmSrc r.asm} := by\n  kernel_exact A64Safe.strict_all {f}.certified {f}.calls_ok (by kernel_rfl)\n#print axioms {f}.strict\n\n"
+      if !proved && !u.blobs.isEmpty && cs.isEmpty then
+        let vals := s!"{A64Run.Emit.vals ps} {ls toString u.sig.locs}"
+        out := out ++ s!"theorem {f}.lifted : {f}.unit.checkRo {f}.progs = true := by kernel_rfl\n\n"
+        out := out ++ s!"theorem {f}.machine \{img : Mem} \{base : BitVec 64} \{rbase : Nat → BitVec 64} \{s : State}\n    (hl : ∃ data, Placed img base {f}.unit.code (fun _ => 0#64) data ∧ A64Run.Holds img {f}.unit.data data ∧ RMapOk {f}.unit.blobs img rbase {f}.unit.rmap data)\n    (hp : Pre img base {u.sig.depth} s){binders ps} (ha : ArgsAt s {vals}) :\n    ∃ r, Returns {u.sig.depth} {ls toString u.sig.keep} {wt u.sig.ret} s r {u.sig.fret} :=\n  A64Safe.ro_returns (u := {f}.unit) {f}.lifted (by kernel_rfl) ({f}.strict{String.join (ps.map fun p => " " ++ p.1)}) hl (fun _ _ h => by cases h)\n    (floatOk_of (by kernel_exact fop_refl .w) (by kernel_exact fop_refl .x)) (roOk_roCalls _ _ (by decide)) hp rfl ha\n#print axioms {f}.machine\n\n"
       if proved && !i.d.total then
         let post := s!"Post {u.sig.depth} {ls toString u.sig.keep} s t"
         out := out ++ s!"theorem {f}.never_none : {all}∃ r, {app f ps} = some r := by\n  have h := fun as hw => A64Safe.total_of {f}.checked (by kernel_rfl) {f}.eqs {f}.certified {f}.calls_ok (by kernel_rfl) (by kernel_rfl) as hw\n{if ps.isEmpty then "" else s!"  intro{String.join (ps.map fun p => " " ++ p.1)}\n"}  kernel_exact h {A64Run.Emit.vals ps} rfl\n#print axioms {f}.never_none\n\n"
@@ -431,9 +448,15 @@ def unwritten (i : Item) : String :=
   else if !i.brks.isEmpty then "the program finds a certificate, but a function with brk and callees gets no theorem"
   else "the program finds a certificate, but a callee has no theorem"
 
-def rowsOf (name : String) (r : Result) (written : Bool) : String := Id.run do
+def wideOf (done : List (String × Item)) : Nat → Item → Bool
+  | 0, _ => true
+  | n + 1, i => wideNote (wordsOf i.d.lifted.u.code) != "" || i.callees.any fun c => match done.lookup c with
+    | some d => wideOf done n d
+    | none => true
+
+def rowsOf (name : String) (r : Result) (written : Bool) (wide : Bool := false) : String := Id.run do
   let mut rows := ""
-  let pn := if r.item.pac then pacNote else ""
+  let pn := (if r.item.pac then pacNote else "") ++ (if r.item.table then "; [assume effects:table]" else "") ++ if wide || wideNote (wordsOf r.item.d.lifted.u.code) != "" then "; [assume isa:wide]" else ""
   if r.rows.all (·.verdict == "hint") then rows := rows ++ (if r.ok && written then s!"{name}\t\tnone\tproved\tstrict\tevery run ends, and no access, division or shift by a register in these words can fail; a wrap of + - * is at most a hint, and not every one is listed{pn}\n"
     else s!"{name}\t\tnone\tunknown\t\tno certificate{pn}\n")
   for x in r.rows.map fun x => if written || !sure x then x else { x with verdict := "unknown", detail := unwritten r.item } do rows := rows ++ s!"{name}\t{x.addr}\t{x.kind}\t{x.verdict}\t{if written then x.thm else ""}\t{x.detail}{pn}\n"
@@ -494,7 +517,7 @@ def main (argv : List String) : IO UInt32 := do
         if proved then good := name :: good
         let written := proved || i.callees.isEmpty
         let text := leanOf done i r proved written
-        rowsTo.putStr (rowsOf name r written)
+        rowsTo.putStr (rowsOf name r written (wideOf done (done.length + 1) r.item))
         rowsTo.flush
         leanTo.putStr text
         leanTo.flush

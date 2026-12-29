@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-import argparse, json, os, re, signal, struct, subprocess, sys
+import argparse, importlib.util, json, os, re, signal, struct, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location('a64run_tables', os.path.join(HERE, 'tables.py'))
+tables = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tables)
 KIND = {'u8': 'w', 'u16': 'w', 'u32': 'w', 'u64': 'x', 'i8': 'w', 'i16': 'w', 'i32': 'w', 'i64': 'x', 'f64': 'd'}
 
 ADRP, ADD_LO12, LDST64_LO12, LDST128_LO12 = (275, 276), 277, 286, 299
@@ -10,6 +13,7 @@ GOT_PAGE, GOT_LO12 = 311, 312
 JUMP26 = 282
 LOADS = {(LDST64_LO12, 0xfd400000): 8, (LDST128_LO12, 0x3dc00000): 16}
 DATA = (*ADRP, ADD_LO12, LD_PREL_LO19, ADR_PREL_LO21, 278, 284, 285, LDST64_LO12, LDST128_LO12, GOT_PAGE, GOT_LO12)
+TLS = {549: 0x91400000, 551: 0x91000000}
 RELOC_SCALE = {278: 0, 284: 1, 285: 2, LDST64_LO12: 3, LDST128_LO12: 4}
 MEM_INFO = {
     0x39000000: ('sb', 0, 1, False, True),
@@ -45,7 +49,7 @@ class Obj:
         shoff, = struct.unpack_from('<Q', b, 40)
         shentsize, shnum, _ = struct.unpack_from('<HHH', b, 58)
         self.sec = [struct.unpack_from('<IIQQQQIIQQ', b, shoff + i * shentsize) for i in range(shnum)]
-        self.syms, self.binds, self.relocs = [], [], {}
+        self.syms, self.binds, self.relocs, self.jumps = [], [], {}, {}
         self.got, self.dyn_relocs, self.plt, self.plt_info = {}, set(), {}, {}
         has_symtab = any(t[1] == 2 for t in self.sec)
         for s in self.sec:
@@ -148,6 +152,23 @@ class Obj:
                 return idx
         return None
 
+    def aim(self, rel):
+        if not rel or rel[0] != 257:
+            return None
+        n, t, x, v, _ = self.syms[rel[1]]
+        if x == 0:
+            return None if self.binds[rel[1]] == 2 else n
+        if t == 10 or x >= 0xff00:
+            return None
+        return self.at.get((x, v + rel[2])) or n or f'section_{x}_{v + rel[2]}'
+
+    def table(self, section, start, end):
+        if self.kind != 1 or not self.is_fixed(section) or start % 8 or (end - start) % 8 or end <= start:
+            return []
+        rel = self.relocs.get(section, {})
+        out = [self.aim(rel.get(off)) for off in range(start, end, 8)]
+        return out if all(out) else []
+
     def has_reloc_in(self, section, start, end):
         if self.kind == 1:
             return any(start - 8 < off < end for off in self.relocs.get(section, {}))
@@ -170,6 +191,10 @@ class Obj:
         if best is not None:
             return best[1], best[2], True
         return at, min(sec_end, nxt, at + MAX_BLOB), False
+
+    def is_fixed(self, section):
+        s = self.sec[section]
+        return s[1] == 1 and (self.sec_names[section].startswith('.data.rel.ro') or s[2] & 7 == 2)
 
     def is_writable_sec(self, section):
         s = self.sec[section]
@@ -310,6 +335,32 @@ def invalidate_pages(pages, w):
     pages.clear()
 
 
+def clobbers(w, r):
+    if w & 0x0e000000 == 0x0e000000:
+        return (w & 0x5f20fc00 == 0x1e200000 or w & 0xbfe0c400 == 0x0e000400) and w & 31 == r
+    if w & 0x1fe00800 == 0x1a800000:
+        return w & 31 == r
+    pages = {r: 0}
+    invalidate_pages(pages, w)
+    return not pages
+
+
+def jump_tables(obj, code, start, section, groups):
+    if section is None:
+        return {}
+    found = tables.find(obj, code, start, section, groups, branch_targets(code), clobbers)
+    obj.jumps[section, start] = {t.br: sorted({(x - start) // 4 for x in t.targets}) for t in found.values()}
+    return found
+
+
+def table_slots(obj, found, groups, start, k, out):
+    for key, t in found.items():
+        for u in groups[key]:
+            out[u['i']] = slot_for_use(u, k) if u['kind'] == 'page' else t.slot(u['w'], k, start + u['i'])
+        k += 1
+    return k
+
+
 def datum(obj, sym, add, bad, wide):
     name, _, section, value, _ = obj.syms[sym]
     at = value + add
@@ -384,17 +435,36 @@ def move_lent(obj, single, deferred):
             deferred.append((k, single.pop(k)[0]))
 
 
+def got_target(obj, gkey, single):
+    _, sym, add = gkey
+    name, _, section, at, _ = obj.syms[sym]
+    bounds = named_bounds(obj, [{'sym': sym, 'add': 0}])
+    if add or bounds is None or not 0 < section < 0xff00 or obj.binds[sym] not in (LOCAL, GLOBAL):
+        return None
+    mode, err, info = classify_target(obj, section, at, 0, True, name, bounds)
+    if mode == 'err' or any(k[0] == section and k[1] < bounds[1] and bounds[0] < k[1] + wide for k, (_, wide, _) in single.items()):
+        return None
+    return mode, info
+
+
 class Lent:
-    def __init__(self, obj):
-        self.obj, self.globs, self.blobs, self.gmap, self.rmap, self.loose = obj, {}, {}, [], [], {}
+    def __init__(self, obj, tables=()):
+        self.obj, self.globs, self.blobs, self.gmap, self.rmap, self.loose, self.tables = obj, {}, {}, [], [], {}, dict(tables)
+        self.guards = []
 
     def add(self, mode, key, text, k, off):
         rows, refs, mark = (self.blobs, self.rmap, '@') if mode == 'blob' else (self.globs, self.gmap, '#')
         rows.setdefault(key, text)
         refs.append(f'{mark}{k}:{list(rows).index(key)}:{off}')
 
+    def guard(self, key, k, through):
+        self.add('glob', key, '$8', k, 0)
+        self.guards.append(f'?{list(self.globs).index(key)}:{through}')
+
     def put(self, mode, info, k, uses):
         section, start, end, off, told = info
+        lo, hi = tables.room(self.tables, section, start + off, start, end)
+        start, end, off = lo, hi, start + off - lo
         key = (section, start, end)
         self.add(mode, key, '*' + self.obj.data(section, start, end - start).hex() if mode == 'blob' else f'${end - start}', k, off)
         if named_bounds(self.obj, uses) is None:
@@ -405,9 +475,38 @@ class Lent:
         if areas:
             for (mode, key), told in self.loose.items():
                 j = len(self.globs) + list(self.blobs).index(key) if mode == 'blob' else list(self.globs).index(key)
-                start, end = section_bounds(self.obj, key[0])
-                out.append(f'^{j}:{key[0]}:{key[1] - start}:{end - start}:{0 if told else 1}')
+                start, end = tables.room(self.tables, key[0], key[1], *section_bounds(self.obj, key[0]))
+                part = sum(t.key[0] == key[0] and t.key[1] < key[1] for t in self.tables.values()) << 32
+                out.append(f'^{j}:{key[0] + part}:{key[1] - start}:{end - start}:{0 if told else 1}')
+            out += self.bytes_from()
+        return out + self.fixed() + self.guards + self.named()
+
+    said = []
+
+    def named(self):
+        syms, out = self.obj.sec_syms, []
+        for j, key in enumerate(self.globs):
+            if not isinstance(key[0], int):
+                continue
+            section, start, end = key
+            here = [n for v, z, _, n in syms.get(section, ()) if v == start and v + z == end]
+            texts = {t for k, t in self.said for n in here if n == k or k.endswith('*') and n.startswith(k[:-1])}
+            if len(texts) == 1 and start % 8 == 0 and (end - start) % 8 == 0:
+                out.append(f'&g{j}|{texts.pop()}')
         return out
+
+    def fixed(self):
+        out = []
+        for j, key in enumerate(self.globs):
+            names = self.obj.table(*key) if isinstance(key[0], int) else []
+            if names:
+                out.append(f'={j}:' + ','.join(clean_name(n) for n in names) + ':' + clean_name(self.obj.section(key[0])))
+            if isinstance(key[0], int) and (not self.obj.is_writable_sec(key[0]) or self.obj.sec_names[key[0]].startswith('.data.rel.ro')):
+                out.append(f'&!{j}:' + clean_name(self.obj.section(key[0])))
+        return out
+
+    def bytes_from(self):
+        return [f'&!{len(self.globs) + j}:' + clean_name(self.obj.section(key[0])) for j, key in enumerate(self.blobs)]
 
 
 def classify_target(obj, section, at, width, allow_writable, said, bounds=None):
@@ -440,9 +539,35 @@ def classify_target(obj, section, at, width, allow_writable, said, bounds=None):
     return 'blob', None, (section, obj_start, obj_end, at - obj_start, told)
 
 
-def constants(obj, code, start, rel, allow_writable=False):
+GUARDS = ('__stack_chk_guard',)
+
+
+def thread_slots(obj, code, start, rel, k, lent):
+    groups, out = {}, {}
+    for i in range(0, len(code), 4):
+        rkind, sym, add = rel.get(start + i, (0, 0, 0))
+        if rkind in TLS:
+            groups.setdefault((obj.syms[sym][2], obj.syms[sym][3] + add), []).append((i, rkind, sym, add))
+    for (section, at), uses in groups.items():
+        words = [struct.unpack_from('<I', code, i)[0] for i, *_ in uses]
+        if not 0 < section < min(len(obj.sec), 0xff00) or not obj.sec[section][2] & 0x400 or not obj.sec[section][2] & 2:
+            continue
+        if any(obj.binds[sym] not in (LOCAL, GLOBAL) for _, _, sym, _ in uses) or any(w & 0xffc00000 != TLS[kind] for w, (_, kind, _, _) in zip(words, uses)):
+            continue
+        bounds = named_bounds(obj, [{'sym': sym, 'add': add} for _, _, sym, add in uses])
+        lo, hi, told = (*bounds, True) if bounds else obj.slice_bounds(section, at)
+        if not told or not 0 <= lo <= at <= hi <= obj.sec[section][5] or lo == hi:
+            continue
+        lent.add('glob', ('thread', section, lo), f'${hi - lo}', k, at - lo)
+        for w, (i, kind, _, _) in zip(words, uses):
+            out[i] = f'%tls:{int(kind == 549)}:{w & 31}:{w >> 5 & 31}:{k}'
+        k += 1
+    return out
+
+
+def constants(obj, code, start, rel, allow_writable=False, home=None):
     if obj.kind != 1:
-        return linked_constants(obj, code, start, allow_writable)
+        return linked_constants(obj, code, start, allow_writable, home)
     groups = {}
     got_groups = {}
     for i in range(0, len(code), 4):
@@ -502,9 +627,12 @@ def constants(obj, code, start, rel, allow_writable=False):
                 use['kind'], use['bad'] = 'bad', 'wide'
         key = (section, at) if plain else (sym, add, section)
         groups.setdefault(key, []).append(use)
-    out, vals, lent = {}, [], Lent(obj)
+    jumps = jump_tables(obj, code, start, home, groups)
+    out, vals, lent = {}, [], Lent(obj, jumps)
     single, deferred = {}, []
     for key, uses in groups.items():
+        if key in jumps:
+            continue
         only_dq = all(u['kind'] in ('page', 'ldrd', 'ldrq') for u in uses)
         if only_dq:
             sizes = {16 if u['kind'] == 'ldrq' else 8 for u in uses if u['kind'] != 'page'}
@@ -525,12 +653,18 @@ def constants(obj, code, start, rel, allow_writable=False):
         for u in uses:
             out[u['i']] = slot_for_use(u, len(vals))
         vals += [f'={v:x}' for v in words]
-    next_k = len(vals)
+    next_k = table_slots(obj, jumps, groups, start, len(vals), out)
     for key, uses in deferred:
         bad_use = next((u for u in uses if u['bad'] is not None), None)
         if bad_use is not None:
             for u in uses:
                 out[u['i']] = f'!{bad_use["bad"]}:{u["said"]}'
+            continue
+        if allow_writable and key[1:] == (0, 0) and obj.syms[key[0]][0] in GUARDS and all(u['kind'] == 'page' or (u['kind'], u['mkind']) == ('memlo', 'x') for u in uses):
+            lent.guard(('guard', key[0]), next_k, 0)
+            for u in uses:
+                out[u['i']] = slot_for_use(u, next_k)
+            next_k += 1
             continue
         other = next((u for u in uses if not (0 < obj.syms[u['sym']][2] < 0xff00) or obj.binds[u['sym']] not in (LOCAL, GLOBAL)), None)
         if other is not None:
@@ -565,13 +699,27 @@ def constants(obj, code, start, rel, allow_writable=False):
             continue
         k = next_k
         next_k += 1
-        lent.add('glob', gkey, '$8', k, 0)
+        if gkey[2] == 0 and obj.syms[gkey[1]][0] in GUARDS and obj.syms[gkey[1]][2] == 0:
+            lent.guard(gkey, k, 1)
+            for u in item:
+                out[u['i']] = slot_for_use(u, k)
+            continue
+        aim = got_target(obj, gkey, single)
+        if aim is None:
+            lent.add('glob', gkey, '$8', k, 0)
+            for u in item:
+                out[u['i']] = slot_for_use(u, k)
+            continue
+        lent.put(*aim, next_k, [{'sym': gkey[1], 'add': 0}])
         for u in item:
-            out[u['i']] = slot_for_use(u, k)
+            out[u['i']] = slot_for_use(u, k) if u['kind'] == 'page' else f'%gotlo:{u["w"] & 31}:{(u["w"] >> 5) & 31}:{k}:{next_k}'
+        next_k += 1
+    if allow_writable:
+        out |= thread_slots(obj, code, start, rel, next_k, lent)
     return out, vals + lent.tokens(allow_writable)
 
 
-def linked_constants(obj, code, start, allow_writable=False):
+def linked_constants(obj, code, start, allow_writable=False, home=None):
     targets = branch_targets(code)
     pages = {}
     groups = {}
@@ -634,11 +782,14 @@ def linked_constants(obj, code, start, allow_writable=False):
                 pages.pop(rt, None)
             continue
         invalidate_pages(pages, w)
-    out, vals, lent = {}, [], Lent(obj)
+    jumps = jump_tables(obj, code, start, home, groups)
+    out, vals, lent = {}, [], Lent(obj, jumps)
     key_to_k = {}
     key_err = {}
     single, deferred = {}, []
     for key, uses in groups.items():
+        if key in jumps:
+            continue
         section, at = key
         only_dq = all(u['kind'] in ('ldrd', 'ldrq') for u in uses) and bool(uses)
         if only_dq:
@@ -657,7 +808,9 @@ def linked_constants(obj, code, start, allow_writable=False):
         for u in uses:
             out[u['i']] = slot_for_use(u, len(vals))
         vals += [f'={v:x}' for v in words]
-    next_k = len(vals)
+    for n, key in enumerate(jumps):
+        key_to_k[key] = len(vals) + n
+    next_k = table_slots(obj, jumps, groups, start, len(vals), out)
     for key, uses in deferred:
         section, at = key
         if any(u['kind'] == 'ldrq' for u in uses):
@@ -698,7 +851,7 @@ def slots(obj, name, allow_writable=False):
     code = obj.data(shndx, value, size)
     rel = obj.relocs.get(shndx, {})
     out, calls = [], []
-    known, vals = constants(obj, code, value, rel, allow_writable)
+    known, vals = constants(obj, code, value, rel, allow_writable, shndx)
     for i in range(0, size, 4):
         w, = struct.unpack_from('<I', code, i)
         r = rel.get(value + i)

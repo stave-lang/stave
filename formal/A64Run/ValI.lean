@@ -24,7 +24,7 @@ theorem of64_read (s : State) (r : Reg) (w : Width) : of64 w (s.readGpr r w) = o
 theorem getLsbD_big {n : Nat} (m : Nat) (h : m < 2 ^ 32) (i : Nat) (hi : 32 ≤ i) : (BitVec.ofNat n m).getLsbD i = false := by
   rw [BitVec.getLsbD_ofNat, Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) hi)), Bool.and_false]
 
-theorem valI_movWide {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_movWide {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : MoveWideOp} {w : Width} {rd : Reg} {imm : BitVec 16} {hw : BitVec 2} {v : VI}
     (h : valI st (.movWide op w rd imm hw) = some v) : ValOk ρ s (.movWide op w rd imm hw) v := by
   cases op with
@@ -51,7 +51,7 @@ theorem valI_movWide {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : Sta
     show _ = zx w ((a.ev ρ w &&& BitVec.ofNat w.bits _) ||| BitVec.ofNat w.bits _)
     rw [lit_toNat, lit_toNat, maskWidth_eq, maskWidth_eq, of64_zx, of64_or, of64_and, of64_zx]
 
-theorem valI_addSubImm {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_addSubImm {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : AddSubOp} {w : Width} {rd rn : Reg} {imm : BitVec 12} {sh : Bool} {v : VI}
     (h : valI st (.addSubImm op w rd rn imm sh) = some v) : ValOk ρ s (.addSubImm op w rd rn imm sh) v := by
   simp only [valI] at h
@@ -89,7 +89,7 @@ theorem valI_addSubImm {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : S
       rfl
     · rfl
 
-theorem valI_addSubReg {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_addSubReg {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : AddSubOp} {w : Width} {rd rn rm : Reg} {sh : ShiftKind} {k : BitVec 6} {v : VI}
     (h : valI st (.addSubReg op w rd rn rm sh k) = some v) : ValOk ρ s (.addSubReg op w rd rn rm sh k) v := by
   simp only [valI, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
@@ -100,7 +100,7 @@ theorem valI_addSubReg {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : S
   obtain ⟨nz, h1, h2⟩ := addSub_ok (s := s) op w _ _ a _ (rdE_ok hr ha) hb' rd
   exact ⟨nz, Eq.trans rfl (congrArg StepOut.next h1), h2⟩
 
-theorem valI_addSubExt {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_addSubExt {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : AddSubOp} {w : Width} {rd rn rm : Reg} {x : ExtendKind} {k : BitVec 3} {v : VI}
     (h : valI st (.addSubExt op w rd rn rm x k) = some v) : ValOk ρ s (.addSubExt op w rd rn rm x k) v := by
   cases w
@@ -125,7 +125,7 @@ theorem valI_addSubExt {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : S
       rfl
     · rfl
 
-theorem valI_logicImm {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_logicImm {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : LogicOp} {w : Width} {rd rn : Reg} {n : BitVec 1} {immr imms : BitVec 6} {v : VI}
     (h : valI st (.logicImm op w rd rn n immr imms) = some v) : ValOk ρ s (.logicImm op w rd rn n immr imms) v := by
   simp only [valI] at h
@@ -175,7 +175,7 @@ theorem valI_logicImm {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : St
         rfl
       · rfl
 
-theorem valI_logicReg {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_logicReg {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : LogicOp} {w : Width} {rd rn rm : Reg} {sh : ShiftKind} {k : BitVec 6} {v : VI}
     (h : valI st (.logicReg op w rd rn rm sh k) = some v) : ValOk ρ s (.logicReg op w rd rn rm sh k) v := by
   simp only [valI, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
@@ -189,7 +189,7 @@ theorem valI_logicReg {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : St
   obtain ⟨nz, h1, h2⟩ := logic_ok (s := s) op w _ _ _ hv rd
   exact ⟨nz, Eq.trans rfl (congrArg StepOut.next h1), h2⟩
 
-theorem valI_shiftReg {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_shiftReg {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : ShiftKind} {w : Width} {rd rn rm : Reg} {v : VI}
     (h : valI st (.shiftReg op w rd rn rm) = some v) : ValOk ρ s (.shiftReg op w rd rn rm) v := by
   simp only [valI, Option.bind_eq_some_iff] at h
@@ -218,7 +218,7 @@ theorem valI_shiftReg {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : St
     rw [← rdE_ok hr ha, hk] at h4
     exact (congrArg _ h4).trans (mask_zx _ _)
 
-theorem valI_bitOp {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_bitOp {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : BitOp} {w : Width} {rd rn : Reg} {v : VI}
     (h : valI st (.bitOp op w rd rn) = some v) : ValOk ρ s (.bitOp op w rd rn) v := by
   simp only [valI] at h
@@ -234,7 +234,7 @@ theorem valI_bitOp {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State
     · rw [rdE_ok hr ha, maskWidth_eq]
       cases w <;> rfl
 
-theorem valI_mul {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_mul {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {i : Instr} {v : VI} (h : valI st i = some v)
     (hi : (∃ w rd rn rm ra, i = .madd w rd rn rm ra ∨ i = .msub w rd rn rm ra) ∨
       (∃ rd rn rm ra, i = .umaddl rd rn rm ra ∨ i = .umsubl rd rn rm ra)) : ValOk ρ s i v := by
@@ -266,7 +266,7 @@ theorem valI_mul {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} 
     rw [of64_zx, of64_zx, mkLow_ev, mkLow_ev]
     rfl
 
-theorem valI_muldiv {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_muldiv {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {i : Instr} {v : VI} (h : valI st i = some v)
     (hi : (∃ rd rn rm, i = .umulh rd rn rm ∨ i = .smulh rd rn rm) ∨
       (∃ w rd rn rm, i = .udiv w rd rn rm ∨ i = .sdiv w rd rn rm)) : ValOk ρ s i v := by
@@ -292,7 +292,7 @@ theorem valI_muldiv {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : Stat
     rw [rdE_ok hr ha, rdE_ok hr hb, sdiv_eq, mask_zx]
     rfl
 
-theorem valI_condSel {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_condSel {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     (hf : FlagsOk ρ st.fl s) {op : CondSelOp} {w : Width} {rd rn rm : Reg} {c : Cond} {v : VI}
     (h : valI st (.condSel op w rd rn rm c) = some v) : ValOk ρ s (.condSel op w rd rn rm c) v := by
   simp only [valI, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
@@ -327,7 +327,7 @@ theorem ccF_ok (ρ : Env) (w : Width) (isSub : Bool) (a b : E) :
   · simp only [ite_true, awc_sub]
     rfl
 
-theorem valI_condCmp {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_condCmp {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     (hf : FlagsOk ρ st.fl s) {i : Instr} {v : VI} (h : valI st i = some v)
     (hi : (∃ b w rn rm k c, i = .condCmpReg b w rn rm k c) ∨ (∃ b w rn m k c, i = .condCmpImm b w rn m k c)) :
     ValOk ρ s i v := by
@@ -362,7 +362,7 @@ theorem valI_condCmp {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : Sta
     rw [rdE_ok hr ha, hm, ← known_ok hf hg, ccF_ok]
     rfl
 
-theorem valI_bitfield {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_bitfield {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : BitfieldOp} {w : Width} {rd rn : Reg} {n : BitVec 1} {immr imms : BitVec 6} {v : VI}
     (h : valI st (.bitfield op w rd rn n immr imms) = some v) : ValOk ρ s (.bitfield op w rd rn n immr imms) v := by
   simp only [valI] at h
@@ -412,7 +412,7 @@ theorem valI_bitfield {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : St
       · cases h
     · cases h
 
-theorem valI_sound {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valI_sound {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     (hf : FlagsOk ρ st.fl s) {i : Instr} {v : VI} (h : valI st i = some v) : ValOk ρ s i v := by
   cases i with
   | movWide op w rd imm hw => exact valI_movWide hr h

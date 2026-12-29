@@ -56,6 +56,8 @@ def wideRet (B : List (Nat × Nat)) : Prog → Bool
   | .callP w _ _ k => wideRet (B ++ [(0, full w)]) k
   | .load w _ k => wideRet (B ++ [(0, full w)]) k
   | .store _ _ _ _ k => wideRet B k
+  | .loadN _ _ k => wideRet (B ++ [(0, full .w)]) k
+  | .storeN _ _ _ _ k => wideRet B k
 
 def cuts (code : List A64Run.Slot) (args : List Width) (cs : List Callee) (locs : List Nat) (data : List (BitVec 64)) : Bool :=
   match Plan.plan code args .x cs (locs := locs) (data := data) with

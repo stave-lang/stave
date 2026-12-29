@@ -133,7 +133,7 @@ theorem widen_ev (ρ : Env) (w : Width) (e : E) : (widen w e).ev ρ w = of64 w (
   · exact (of64_zx .w _).symm
   · exact mkLow_ev ρ e
 
-theorem formI_ext {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem formI_ext {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : AddSubOp} {w : Width} {rd rn rm : Reg} {x : ExtendKind} {k : BitVec 3} {v : VI}
     (h : formI st (.addSubExt op w rd rn rm x k) = some v) : ValOk ρ s (.addSubExt op w rd rn rm x k) v := by
   simp only [formI] at h
@@ -193,7 +193,7 @@ theorem ptrE_ev (ρ : Env) (p : Nat × Nat × E) (bt : BitVec 64) : ptrV bt ρ p
   rw [show ev64 ρ (E.trim (.bin .add (.lit p.1) (shlE p.2.2 p.2.1))) = BitVec.ofNat 64 p.1 + ev64 ρ (shlE p.2.2 p.2.1) from
     trim_ev ρ _ .x, shlE_x, BitVec.add_assoc]
 
-theorem ptrRead {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s) {r : Reg}
+theorem ptrRead {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase) {r : Reg}
     {p : Nat × Nat × E} (hp : ptrOf st r = some p) : r ≠ 31#5 ∧ s.readGpr r .x = ptrV bt ρ p := by
   unfold ptrOf at hp
   split at hp
@@ -215,7 +215,7 @@ theorem ptrRead {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (
       exact hv
     · cases hp
 
-theorem formI_diff {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem formI_diff {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {rd rn rm : Reg} {k : BitVec 6} {v : VI} (h : formI st (.addSubReg .sub .x rd rn rm .lsl k) = some v) :
     ValOk ρ s (.addSubReg .sub .x rd rn rm .lsl k) v := by
   simp only [formI] at h
@@ -253,7 +253,7 @@ theorem and_cap (x y : BitVec 64) {b k : Nat} (h : x.toNat < 2 ^ b) (hk : b + k 
   · rw [show x.getLsbD i = false from Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) (by omega))),
       Bool.false_and, Bool.false_and]
 
-theorem andLow_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s) {rn rm : Reg} {e : E}
+theorem andLow_ok {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase) {rn rm : Reg} {e : E}
     (h : andLow (rdE st rn .x) (rdE st rn .w) (rdE st rm .x) (rdE st rm .w) = some e) :
     s.readGpr rn .x &&& s.readGpr rm .x = e.ev ρ .x := by
   have lo {r : Reg} {a : E} (ha : rdE st r .w = some a) : (s.readGpr r .x).setWidth 32 = a.ev ρ .w := by
@@ -287,7 +287,7 @@ theorem andLow_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State}
     · cases h
   · cases h
 
-theorem formI_and {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem formI_and {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : LogicOp} {rd rn rm : Reg} {sh : ShiftKind} {k : BitVec 6} {v : VI}
     (h : formI st (.logicReg op .x rd rn rm sh k) = some v) : ValOk ρ s (.logicReg op .x rd rn rm sh k) v := by
   simp only [formI] at h
@@ -344,7 +344,7 @@ theorem formI_and {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State}
       · cases h
     · cases h
 
-theorem formI_sound {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem formI_sound {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {i : Instr} {v : VI} (h : formI st i = some v) : ValOk ρ s i v := by
   cases i with
   | addSubExt op w rd rn rm x k => exact formI_ext hr h
@@ -356,7 +356,7 @@ theorem formI_sound {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : Stat
     · exact formI_and hr h
   | _ => cases h
 
-theorem valF_sound {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valF_sound {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     (hf : FlagsOk ρ st.fl s) {i : Instr} {v : VI} (h : valF st i = some v) : ValOk ρ s i v := by
   unfold valF at h
   split at h

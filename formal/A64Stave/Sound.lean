@@ -69,6 +69,8 @@ theorem last_lt (C : Calls) (p : Prog) : ∀ (n : Nat) (ρ : Env) (m : A64Run.Me
     cases A64Run.stW s m (o.ev ρ .x) w (v.ev ρ w) with
     | some m' => exact ih _ _ _ i h
     | none => rfl
+  | loadN _ _ _ => exact fun n ρ m i h => rfl
+  | storeN _ _ _ _ _ => exact fun n ρ m i h => rfl
 
 def fate {rw : Width} (C : Calls) (N : Prop) (R : BitVec rw.bits → Prop) (J : Nat → List A64Run.Val → A64Run.Mem → Prop) :
     Prog → Nat → Env → A64Run.Mem → Prop
@@ -81,6 +83,8 @@ def fate {rw : Width} (C : Calls) (N : Prop) (R : BitVec rw.bits → Prop) (J : 
     (∃ v, C.p w g (argVals ρ as) = some v ∧ fate C N R J k (n + 1) (ρ.set n (A64Run.Val.mk w v)) m) ∨ (C.p w g (argVals ρ as) = none ∧ N)
   | .load w off k, n, ρ, m => ∃ v, A64Run.ldW m (off.ev ρ .x) w = some v ∧ fate C N R J k (n + 1) (ρ.set n (A64Run.Val.mk w v)) m
   | .store w size off v k, n, ρ, m => ∃ m', A64Run.stW size m (off.ev ρ .x) w (v.ev ρ w) = some m' ∧ fate C N R J k n ρ m'
+  | .loadN h off k, n, ρ, m => ∃ v, A64Run.ldN m (off.ev ρ .x) h = some v ∧ fate C N R J k (n + 1) (ρ.set n (A64Run.Val.mk .w v)) m
+  | .storeN h size off v k, n, ρ, m => ∃ m', A64Run.stN size m (off.ev ρ .x) h (v.ev ρ .w) = some m' ∧ fate C N R J k n ρ m'
 
 theorem fate_some {rw : Width} {C : Calls} {F : Blocks rw} {r : BitVec rw.bits} (p : Prog) : ∀ (n : Nat) (ρ : Env) (m : A64Run.Mem),
     p.run C F n ρ m = some r → fate C False (· = r) (fun h as m => F h as m = some r) p n ρ m := by
@@ -106,6 +110,16 @@ theorem fate_some {rw : Width} {C : Calls} {F : Blocks rw} {r : BitVec rw.bits} 
     obtain ⟨v, h1, h2⟩ := h
     exact ⟨v, h1, ih _ _ _ h2⟩
   | store w s o v k ih =>
+    intro n ρ m h
+    simp only [Prog.run, Option.bind_eq_some_iff] at h
+    obtain ⟨m', h1, h2⟩ := h
+    exact ⟨m', h1, ih _ _ _ h2⟩
+  | loadN hf o k ih =>
+    intro n ρ m h
+    simp only [Prog.run, Option.bind_eq_some_iff] at h
+    obtain ⟨v, h1, h2⟩ := h
+    exact ⟨v, h1, ih _ _ _ h2⟩
+  | storeN hf s o v k ih =>
     intro n ρ m h
     simp only [Prog.run, Option.bind_eq_some_iff] at h
     obtain ⟨m', h1, h2⟩ := h
@@ -136,6 +150,8 @@ theorem fate_none {rw : Width} {C : Calls} {F : Nat → Blocks rw} (p : Prog) : 
       exact .inl ⟨v, hv, ih hp _ _ _ h⟩
   | load w o k ih => exact fun hp => by cases hp
   | store w s o v k ih => exact fun hp => by cases hp
+  | loadN hf o k ih => exact fun hp => by cases hp
+  | storeN hf s o v k ih => exact fun hp => by cases hp
 
 theorem rd_mk {ρ : Env} {w : Width} {n : Nat} {v : BitVec w.bits} (h : ρ n = A64Run.Val.mk w v) : rd ρ w n = U v := by
   cases w <;> simp only [rd, h] <;> rfl
@@ -750,6 +766,8 @@ theorem need_step (hF : V.F = W.toFixed) (hO : c.fl = true → FloatsOk c.M.tab.
       rw [hV i]
       simp only [last, h1]
     · cases h
+  · cases h
+  · cases h
   · rename_i q x y
     split at h
     · rename_i z hz'
@@ -819,6 +837,8 @@ theorem need_want (hF : V.F = W.toFixed) (hO : c.fl = true → FloatsOk c.M.tab.
     · rename_i Z hs
       cases hb : Nat.beq size c.size <;> rw [hb] at h <;> cases h
     · cases h
+  · cases h
+  · cases h
   · split at h <;> cases h
   · cases h
 

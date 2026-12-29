@@ -1,15 +1,18 @@
-import os, re, subprocess, sys
+import json, os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
-import objects, safety
+import known, objects, regions, safety, shapes, variadic
 
 SIZE = {'bool': 1, 'u8': 1, 'i8': 1, 'u16': 2, 'i16': 2, 'u32': 4, 'i32': 4, 'f32': 4, 'u64': 8, 'i64': 8, 'f64': 8}
 ONCE = ', once Lean accepts the theorem'
-OPEN = {'open': 'proved', 'part': 'unknown'}
+OPEN = {'open': 'proved', 'part': 'unknown', 'array': 'if_one_array'}
+OWN = ' while the run stays in its own frame area and reads there only bytes that it wrote; no proof that it does'
+INNER = {'ptr', 'len', 'count', 'type', 'at'}
+READ = {'ptr', 'len', 'count', 'fields', 'zero', 'type', 'align', 'overlap'}
 
 
 def _ptr_spec(t):
-    if not isinstance(t, dict) or 'ptr' not in t:
+    if not isinstance(t, dict) or 'ptr' not in t or set(t) - INNER or {'len', 'count'} <= set(t):
         return None
     ptr = t['ptr']
     size = SIZE.get(ptr) if isinstance(ptr, str) else 8 if isinstance(ptr, dict) and 'ptr' in ptr else None
@@ -25,8 +28,15 @@ def _ptr_spec(t):
 def argument(t):
     if objects.lifted(t):
         return objects.KIND[t]
-    if not isinstance(t, dict) or 'ptr' not in t:
+    if isinstance(t, str) and t in shapes.WORD:
+        return shapes.WORD[t]
+    if isinstance(t, dict) and 'fn' in t:
+        return 'x' if t.get('null') else 'f'
+    if not isinstance(t, dict) or 'ptr' not in t or set(t) - READ or {'len', 'count'} <= set(t):
         return None
+    if t.get('zero'):
+        size = SIZE.get(t['ptr']) if isinstance(t['ptr'], str) else None
+        return f't{size}' if size == 1 and not {'len', 'count', 'fields'} & set(t) else None
     ptr = t['ptr']
     if isinstance(ptr, dict) and 'ptr' in ptr:
         base = _ptr_spec(t)
@@ -73,16 +83,74 @@ def slots(program, d):
         del program.linked
 
 
-def request(program, d):
+def signed_length(args):
+    return any(str(args[t['len']])[0] == 'i' for t in args if isinstance(t, dict) and isinstance(t.get('len'), int) and t['len'] < len(args))
+
+
+def result(ret):
+    return 'd' if ret == 'f32' else objects.KIND[ret] if objects.lifted(ret) else 'w' if ret == 'bool' else 'x' if ret == 'void' or isinstance(ret, dict) and 'ptr' in ret else None
+
+
+def spoken(program, d, args, ret, words, calls, more=()):
+    if ret is None or None in args:
+        return None
+    return ' '.join(['fn', safety.old_name(program.key(d)), ret, str(len(args)), *args, str(len(calls)), *('!' + (program.key(c) if c.path else known.said(c.name, words)) for c in calls), *words, *more])
+
+
+def heaps(calls):
+    return any(not c.path and c.name in shapes.HEAP for c in calls)
+
+
+def odd(program, d):
+    _, args, _ = program.said.get(objects.place(d), (d, None, None))
+    if args is None:
+        return ''
+    seen = args if regions.ranged(args) else regions.plain(args)
+    why = shapes.odd(seen, heaps(slots(program, d)[1]))
+    keys = [sorted({k for t in l if isinstance(t, dict) and 'ptr' in t for k in set(t) - READ}) for l in (seen, args)]
+    return why or (f'signature says {", ".join(keys[0] or keys[1])}' if any(keys) else '')
+
+
+def lines_of(program, d):
     _, args, ret = program.said.get(objects.place(d), (d, None, None))
     if args is None:
         return None
-    args = [argument(t) for t in args]
-    ret = objects.KIND[ret] if objects.lifted(ret) else 'x' if ret == 'void' or isinstance(ret, dict) and 'ptr' in ret else None
-    if ret is None or None in args:
+    ranged, veiled, words = regions.ranged(args), 'out' in regions.keys(args), None
+    if ranged or veiled:
+        words = slots(program, d)
+    first = (l := regions.region(args)) and spoken(program, d, l, result(ret), *words) if ranged else request(program, d)
+    second = (l := regions.veil(args)) and spoken(program, d, l, result(ret), *words) if veiled else None
+    return first and '\n'.join(['region ' * ranged + first, *(['veil ' + second] if second else [])])
+
+
+def request(program, d):
+    _, args, ret = program.said.get(objects.place(d), (d, None, None))
+    if args is None or regions.ranged(args):
         return None
+    args = regions.plain(args)
     words, calls = slots(program, d)
-    return ' '.join(['fn', safety.old_name(program.key(d)), ret, str(len(args)), *args, str(len(calls)), *('!' + (program.key(c) if c.path else c.name) for c in calls), *words])
+    shaped = shapes.tokens(args, heaps(calls))
+    if shaped is None and (shapes.new(args) or signed_length(args)):
+        return None
+    said = args
+    args, more = shaped or ([argument(t) for t in args], [])
+    return spoken(program, d, args, result(ret), words, calls, [*known.pointers(said), *more])
+
+
+def refused(log):
+    out = set()
+    with open(log) as f:
+        for l in f:
+            if not (l.startswith('{') and l.endswith('}\n')):
+                continue
+            d = json.loads(l)
+            if d['severity'] != 'error' or d['data'].startswith('(kernel)'):
+                continue
+            m = re.match(r'open: case \S*?fact_(\d+)_(\d+)', d['data'])
+            if not m:
+                return set()
+            out.add((int(m[1]), int(m[2])))
+    return out
 
 
 class Outside:
@@ -91,6 +159,7 @@ class Outside:
         self.work = os.path.join(a.out, a.name + '.outside')
         os.makedirs(self.work, exist_ok=True)
         self.found, self.broken = safety.Store(os.path.join(self.work, 'done')), []
+        self.told, self.asked = {}, {}
 
     def rows(self, lines):
         with open(self.tool, 'rb') as f:
@@ -112,17 +181,23 @@ class Outside:
 
     def study(self, n, line):
         old, late, bad = safety.old_name(n), False, []
-        for end in ('.lean', '.more', '_more.lean'):
+        for end in ('.lean', '.more', '_more.lean', '_a.lean', '_b.lean', '.veil', '_veil.lean', '_last.lean', '_last1.lean', '_last2.lean'):
+            self.told.pop(os.path.join(self.work, old + end), None)
             if os.path.exists(os.path.join(self.work, old + end)):
                 os.remove(os.path.join(self.work, old + end))
         folder = os.path.join(self.work, old + '.d')
         os.makedirs(folder, exist_ok=True)
+        for end in ('.lean', '.more', '.last', '.veil'):
+            if os.path.exists(os.path.join(folder, old + end)):
+                os.remove(os.path.join(folder, old + end))
+        self.asked[old] = line
+        self.told.pop((folder, old), None)
         try:
             r = subprocess.run([self.tool, folder], input=line + '\n', capture_output=True, text=True, timeout=self.a.block_limit)
         except subprocess.TimeoutExpired:
             return [[n, '', 'outside', 'unknown', '', f'no answer in {self.a.block_limit} s']], True, []
         if r.returncode or not r.stdout.startswith(old + '\t'):
-            why = f'a64outside stopped with exit {r.returncode}: {((r.stderr or r.stdout).strip().splitlines() or [""])[-1]}'
+            why = f'{os.path.basename(self.tool)} stopped with exit {r.returncode}: {((r.stderr or r.stdout).strip().splitlines() or [""])[-1]}'
             return [[n, '', 'outside', 'unknown', '', why]], False, [why]
         rows = [[n, *l.split('\t')[1:]] for l in r.stdout.split('\n') if l.startswith(old + '\t')]
         for t in rows:
@@ -135,38 +210,102 @@ class Outside:
                 late |= slow
             t[4] = '' if why else t[4].partition('.')[2]
             if t[3] in OPEN and not why:
-                t[3], t[5] = OPEN[t[3]], t[5].replace(ONCE, '')
+                own = t[3] == 'part' and any(r[2:4] == ['whole', 'proved'] for r in rows)
+                t[3], t[5] = 'proved' if own else OPEN[t[3]], t[5].replace(ONCE, '').replace(OWN if own else ONCE, '')
             elif why and self.a.no_lean and t[3] in OPEN:
                 t[3], t[5] = 'unknown', why
             elif why and not self.a.no_lean:
                 t[3], t[5] = 'unknown', f'Lean: {why}' + (f'; {t[5]}' if t[3] == 'input' else '')
+        done = {r[2] for r in rows if r[3] == 'proved'}
+        if {'whole', 'outside'} <= done:
+            for t in rows:
+                if t[2:4] == ['access', 'unknown']:
+                    t[3], t[5] = 'hint', t[5] + '; the rows outside and whole hold for this place too'
         return rows, late, bad
 
     def check(self, folder, old, theorem):
         why, late = 'no theorem', False
-        for end, name in (('.lean', '.lean'), ('.more', '_more.lean')):
-            path = os.path.join(folder, old + end)
-            if not os.path.exists(path):
-                continue
+        tries = [('.lean', '.lean', False), ('.more', '_more.lean', False)]
+        if theorem.endswith('.unread'):
+            tries = [('.veil', '_veil.lean', False)]
+        if theorem.endswith('.outside'):
+            tries += [('.lean', '_a.lean', True), ('_more.lean', '_b.lean', True)]
+        for end, name, cut in tries:
             to = os.path.join(self.work, old + name)
-            os.replace(path, to)
-            good, errors, code = self.run_lean(self.a, to)
+            if to not in self.told:
+                path = os.path.join(self.work if cut else folder, old + end)
+                if not os.path.exists(path):
+                    continue
+                if cut:
+                    with open(path) as f:
+                        text, mark, _ = f.read().partition(f'def {old}.marked')
+                    if not mark:
+                        continue
+                    with open(to, 'w') as f:
+                        f.write(text)
+                else:
+                    os.replace(path, to)
+                self.told[to] = self.run_lean(self.a, to)
+            good, errors, code = self.told[to]
             if theorem in good and not errors and code == 0:
                 return '', False
             late |= code is None
             why = f'no answer in {self.a.lean_limit} s' if code is None else next(iter(errors.values()), f'stopped with exit {code}' if code else 'no theorem')
+        if not late and ((folder, old) in self.told or os.path.exists(os.path.join(folder, old + '.last'))) and any(theorem in good for good in self.thin(folder, old)):
+            return '', False
         return why, late
+
+    def thin(self, folder, old):
+        if (folder, old) in self.told:
+            return self.told[folder, old]
+        drops, out, start = set(), [], time.monotonic()
+        for k in range(3):
+            path, to = os.path.join(folder, old + '.last'), os.path.join(self.work, old + f'_last{k or ""}.lean')
+            if k:
+                more = ''.join(f' drop:{h}:{i}' for h, i in sorted(drops))
+                line = '\n'.join(l + more if l.startswith('fn ') else l for l in self.asked[old].split('\n'))
+                try:
+                    subprocess.run([self.tool, folder], input=line + '\n', capture_output=True, text=True, timeout=self.a.block_limit)
+                except subprocess.TimeoutExpired:
+                    break
+                if not os.path.exists(path):
+                    break
+            os.replace(path, to)
+            good, errors, code = self.run_lean(self.a, to)
+            out.append(good if code == 0 and not errors else set())
+            if code is None or not errors or time.monotonic() - start > self.a.lean_limit:
+                break
+            more = refused(to[:-5] + '.log')
+            if not more or more <= drops:
+                break
+            drops |= more
+        self.told[folder, old] = out
+        return out
 
 
 def run(a, program, wanted, refused, tool, library, run_lean):
-    lines = {}
+    import checks
+    known.load(getattr(a, 'given', None))
+    lines, lists, lost = {}, {}, []
     for n in refused:
-        if wanted.get(n) is not None and (line := request(program, wanted[n])):
-            lines[n] = line
+        if wanted.get(n) is None:
+            continue
+        if line := lines_of(program, wanted[n]):
+            lines[n] = ('' if line.startswith('region ') else checks.before(program, wanted[n], line.split('\n')[0])) + line
+        elif line := variadic.request(program, wanted[n]):
+            lists[n] = line
+        elif why := odd(program, wanted[n]):
+            lost.append([n, '', 'outside', 'unknown', '', f'not lifted: {why}'])
+    walk, broken = os.path.join(os.path.dirname(tool), variadic.TOOL), []
+    if lists and os.path.exists(walk):
+        job = Outside(a, walk, library(), run_lean)
+        lost, broken = lost + job.rows(lists), job.broken
+    elif lists:
+        print(f'{len(lists)} functions with a list of arguments: {variadic.TOOL} is not built, no rows for them', file=sys.stderr)
     if not lines:
-        return [], []
+        return lost, broken
     if not os.path.exists(tool):
         print(f'{len(lines)} functions with a pointer or an unknown callee: a64outside is not built, no rows for them', file=sys.stderr)
-        return [], []
+        return lost, broken
     job = Outside(a, tool, library(), run_lean)
-    return job.rows(lines), job.broken
+    return lost + job.rows(lines), broken + job.broken

@@ -276,6 +276,17 @@ jobs:
       - name: X64Leaf planted selftest
         working-directory: formal
         run: python3 scripts/x64leaf/planted.py .lake/build/bin/x64leaf
+      - name: Tables of the AArch64 bug search, with stub tools
+        working-directory: formal
+        run: |
+          timeout 60 python3 scripts/a64run/cover.py
+          timeout 60 python3 scripts/a64run/given.py
+          timeout 60 python3 scripts/a64run/sigs.py
+          timeout 60 python3 scripts/a64run/borders.py
+          timeout 60 python3 scripts/a64cov/cover_test.py
+          timeout 60 python3 scripts/a64cov/variadic_test.py
+          timeout 60 python3 scripts/a64cov/backed_test.py
+          timeout 60 python3 scripts/a64cov/ub_table_test.py
       - name: A64Leaf accepted functions
         if: needs.seed.result == 'success'
         working-directory: formal

@@ -71,6 +71,8 @@ inductive Q where
   | callP (pc : Nat) (w : Width) (g : Nat) (as : List (Width × E)) (k : Q)
   | load (pc : Nat) (w : Width) (size : Nat) (off : E) (k : Q)
   | store (pc : Nat) (w : Width) (size : Nat) (off v : E) (k : Q)
+  | loadN (pc : Nat) (h : Bool) (size : Nat) (off : E) (k : Q)
+  | storeN (pc : Nat) (h : Bool) (size : Nat) (off v : E) (k : Q)
   | note (pc : Nat) (c : Note) (k : Q)
   deriving DecidableEq, Repr
 
@@ -83,6 +85,8 @@ def Q.strip : Q → Prog
   | .callP _ w g as k => .callP w g as k.strip
   | .load _ w _ o k => .load w o k.strip
   | .store _ w z o v k => .store w z o v k.strip
+  | .loadN _ h _ o k => .loadN h o k.strip
+  | .storeN _ h z o v k => .storeN h z o v k.strip
   | .note _ _ k => k.strip
 
 def mark : Nat := 2 ^ 64
@@ -148,10 +152,16 @@ def look (more : Marks) (u : Fn) (arrive : Nat → Nat → St → Res) : Nat →
       | some (.loadQ rt rn k) => (dataQ u pc st rt rn k (look more u arrive f false (pc + 1))).map (told pc [])
       | some (.tail g) => (tailI u pc st g).map (told pc [])
       | some (.addLo rd rn k) => (addLoI u pc st rd rn k (look more u arrive f false (pc + 1))).map (told pc [])
+      | some (.tabLo rd rn k _ _ _) => (tabLo u pc st rd rn k (look more u arrive f false (pc + 1))).map (told pc [])
       | some (.adrAt rd k) => (adrAtI u pc st rd k (look more u arrive f false (pc + 1))).map (told pc [])
       | some (.memLo op rt rn k) => (memLoI u pc st op rt rn k (look more u arrive f false (pc + 1))).map (told pc [])
       | some (.litAt op rt k) => (litAtI u pc st op rt k (look more u arrive f false (pc + 1))).map (told pc [])
+      | some (.tls ..) => .error (.badData pc)
+      | some (.gotLo ..) => .error (.badData pc)
       | some (.word w) =>
+        match effAt u.sig.depth st w with
+        | some st' => (look more u arrive f false (pc + 1) st').map (told pc (more st w))
+        | none =>
         match decode w with
         | none =>
           (match decodeDM w with
@@ -164,8 +174,10 @@ def look (more : Marks) (u : Fn) (arrive : Nat → Nat → St → Res) : Nat →
             | none => floatI pc w st (look more u arrive f false (pc + 1))
             | some (.fix rd rn k) => fixI pc w st (look more u arrive f false (pc + 1)) rd rn k
             | some (.mask gt rd rn rm) => maskI pc w st (look more u arrive f false (pc + 1)) gt rd rn rm
-            | some v => vecI u.zone pc w st (look more u arrive f false (pc + 1)) v).map (told pc (more st w))
-        | some i => (instrIRo u pc st i (look more u arrive f false)).map (told pc (more st w ++ sites st i))
+            | some v => vecJ u.zone pc w st (look more u arrive f false (pc + 1)) v).map (told pc (more st w))
+        | some i => (match tabI u lost pc st i (look more u arrive f false) with
+          | some r => r
+          | none => instrIRo u pc st i (look more u arrive f false)).map (told pc (more st w ++ sites st i))
 
 def Fn.told (u : Fn) (h : Nat) (more : Marks := fun _ _ => []) : Res :=
   match u.heads[h]? with
@@ -204,6 +216,8 @@ def read (asm : Asm) (size : Nat) : Nat → Prog → Q
   | p, .callT w g as k => want asm p g as (.callT w g as (read asm size p k))
   | p, .load w o k => fence asm p (widthBytes w) o (.load p w size o (read asm size p k))
   | p, .store w z o v k => fence asm p (widthBytes w) o (.store p w z o v (read asm size p k))
+  | p, .loadN h o k => fence asm p (nBytes h) o (.loadN p h size o (read asm size p k))
+  | p, .storeN h z o v k => fence asm p (nBytes h) o (.storeN p h z o v (read asm size p k))
   | p, .callP w g as k =>
     if g < mark then want asm p g as (.callP p w g as (read asm size p k))
     else match g - mark, as with
@@ -231,6 +245,9 @@ inductive Stop where
 def missed (size : Nat) (w : Width) (o : BitVec 64) : Why :=
   if o.toNat + widthBytes w ≤ size then .raw else .wild
 
+def missedN (size : Nat) (h : Bool) (o : BitVec 64) : Why :=
+  if o.toNat + nBytes h ≤ size then .raw else .wild
+
 abbrev Out (rw : Width) := Except Stop (BitVec rw.bits)
 
 def Q.run {rw : Width} (sk : Nat → Bool) (C : Calls) (F : Nat → List Val → Mem → Out rw) : Q → Nat → Env → Mem → Out rw
@@ -246,6 +263,12 @@ def Q.run {rw : Width} (sk : Nat → Bool) (C : Calls) (F : Nat → List Val →
     | some v => k.run sk C F (n + 1) (ρ.set n (Val.mk w v)) m
     | none => .error (.at (missed size w (o.ev ρ .x)) pc)
   | .store pc w size o v k, n, ρ, m => match stW size m (o.ev ρ .x) w (v.ev ρ w) with
+    | some m' => k.run sk C F n ρ m'
+    | none => .error (.at .wild pc)
+  | .loadN pc h size o k, n, ρ, m => match ldN m (o.ev ρ .x) h with
+    | some v => k.run sk C F (n + 1) (ρ.set n (Val.mk .w v)) m
+    | none => .error (.at (missedN size h (o.ev ρ .x)) pc)
+  | .storeN pc h size o v k, n, ρ, m => match stN size m (o.ev ρ .x) h (v.ev ρ .w) with
     | some m' => k.run sk C F n ρ m'
     | none => .error (.at .wild pc)
   | .note pc c k, n, ρ, m =>
@@ -291,6 +314,18 @@ theorem run_strip {rw : Width} {sk : Nat → Bool} {C : Calls} {F : Nat → List
     split at h
     · rename_i v hv; rw [hv]; exact ih _ _ _ _ h
     · cases h
+  | loadN pc hf size o k ih =>
+    intro n ρ m r h
+    simp only [Q.run, Q.strip, Prog.run] at h ⊢
+    split at h
+    · rename_i v hv; rw [hv]; exact ih _ _ _ _ h
+    · cases h
+  | storeN pc hf size o v k ih =>
+    intro n ρ m r h
+    simp only [Q.run, Q.strip, Prog.run] at h ⊢
+    split at h
+    · rename_i v hv; rw [hv]; exact ih _ _ _ _ h
+    · cases h
   | note pc c k ih =>
     intro n ρ m r h
     simp only [Q.run, Q.strip] at h ⊢
@@ -325,6 +360,18 @@ theorem run_none {rw : Width} {C : Calls} {F : Nat → List Val → Mem → Out 
     · rename_i v hv; rw [hv]; exact ih _ _ _ _ h
     · rename_i hv; rw [hv]; rfl
   | store pc w size o v k ih =>
+    intro n ρ m r h
+    simp only [Q.run, Q.strip, Prog.run] at h ⊢
+    split at h
+    · rename_i v hv; rw [hv]; exact ih _ _ _ _ h
+    · rename_i hv; rw [hv]; rfl
+  | loadN pc hf size o k ih =>
+    intro n ρ m r h
+    simp only [Q.run, Q.strip, Prog.run] at h ⊢
+    split at h
+    · rename_i v hv; rw [hv]; exact ih _ _ _ _ h
+    · rename_i hv; rw [hv]; rfl
+  | storeN pc hf size o v k ih =>
     intro n ρ m r h
     simp only [Q.run, Q.strip, Prog.run] at h ⊢
     split at h
@@ -391,6 +438,18 @@ theorem run_stop {rw : Width} {C : Calls} {F G : Nat → List Val → Mem → Ou
     · rename_i v hv; exact ih _ _ _ _ h hx
     · exact h
   | store pc w size o v k ih =>
+    intro n ρ m x h hx
+    simp only [Q.run] at h ⊢
+    split at h
+    · rename_i v hv; exact ih _ _ _ _ h hx
+    · exact h
+  | loadN pc hf size o k ih =>
+    intro n ρ m x h hx
+    simp only [Q.run] at h ⊢
+    split at h
+    · rename_i v hv; exact ih _ _ _ _ h hx
+    · exact h
+  | storeN pc hf size o v k ih =>
     intro n ρ m x h hx
     simp only [Q.run] at h ⊢
     split at h

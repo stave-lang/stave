@@ -68,8 +68,8 @@ theorem mark_max {v : BitVec 128} (h : Mark 2 v) : VPair.maxp4.ev v v = BitVec.a
 
 theorem getR_skip {a k : Nat} {v : RV} {rs : List (Nat × RV)} (h : a ≠ k) : getR ((a, v) :: rs) k = getR rs k := ite_eq_right h
 
-theorem marked_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hc : Core u ρ s0 st s) (rd : Reg) {k : Nat} {v : BitVec 128}
-    (hm : Mark k v) : Core u ρ s0 (marked st rd k) (putQ s rd v) := by
+theorem marked_ok {rbase : Nat → BitVec 64} {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hc : Core u ρ s0 st s rbase) (rd : Reg) {k : Nat} {v : BitVec 128}
+    (hm : Mark k v) : Core u ρ s0 (marked st rd k) (putQ s rd v) rbase := by
   have hrd := rd.isLt
   have h1 := regs_vec (rv := .junk) (s' := putQ s rd v) hc.regs rd fun _ => rfl
   have h2 := hc.vec.set rd (s' := putQ s rd v) (rv := .junk) (v := v) (fun _ => rfl) trivial
@@ -90,7 +90,7 @@ theorem marked_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hc : C
     · rw [getR_skip (by have : rd.toNat ≠ r.toNat := fun h => he (BitVec.eq_of_toNat_eq h); unfold vkey; omega)] at hj
       exact (h2 r).2.2 j hj
 
-theorem markOf_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hc : Core u ρ s0 st s) {r : Reg} {k : Nat} (h : markOf st r = some k) :
+theorem markOf_ok {rbase : Nat → BitVec 64} {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hc : Core u ρ s0 st s rbase) {r : Reg} {k : Nat} (h : markOf st r = some k) :
     Mark k (vreg s r) := by
   unfold markOf at h
   split at h
@@ -141,10 +141,10 @@ theorem wordsI_ok {st : St} {s : State} {ρ : Env} {s0 : State} (hv : VecOk ρ s
       rw [List.flatMap_cons, ih h1, show vreg s r = BitVec.ofNat 128 n from h2, halves_ok, List.map_append]
     · cases h
 
-theorem putCells_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {k : St → Res} {bad : Stop} (ns : List Nat) :
-    ∀ {p : Prog} {st : St} {m : Mem} {s : State} {o : Nat}, putCells u.zone st o ns k bad = .ok p → Rel u s0 ρ st m s →
+theorem putCells_ok {rbase : Nat → BitVec 64} {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {k : St → Res} {bad : Stop} (ns : List Nat) :
+    ∀ {p : Prog} {st : St} {m : Mem} {s : State} {o : Nat}, putCells u.zone st o ns k bad = .ok p → Rel u s0 ρ st m s rbase →
     (∃ st' p' m', k st' = .ok p' ∧
-      Rel u s0 ρ st' m' (putAll s (bot u s0 + BitVec.ofNat 64 o) (ns.map (BitVec.ofNat 64))) ∧
+      Rel u s0 ρ st' m' (putAll s (bot u s0 + BitVec.ofNat 64 o) (ns.map (BitVec.ofNat 64))) rbase ∧
       (∀ i, i < 8 * ns.length → InStack s0.sp u.sig.depth (bot u s0 + BitVec.ofNat 64 o + BitVec.ofNat 64 i)) ∧
       ∀ {rw : Width} (C : Calls) (F : Blocks rw), p.run C F st.n ρ m = p'.run C F st'.n ρ m') ∨ NoneAt u ρ st.n m p := by
   induction ns with
@@ -154,7 +154,7 @@ theorem putCells_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {k : St �
   | cons n ns ih =>
     intro p st m s o h hr
     unfold putCells at h
-    have hv (ρ' : Env) : RVok ρ' s0 (bot u s0) (.full (.lit n)) (BitVec.ofNat 64 n) := ⟨rfl, of64_lit .w n⟩
+    have hv (ρ' : Env) : RVok ρ' s0 (bot u s0) (.full (.lit n)) (BitVec.ofNat 64 n) rbase := ⟨rfl, of64_lit .w n⟩
     rcases putCell_ok (x := BitVec.ofNat 64 n) (eff := bot u s0 + BitVec.ofNat 64 o) hw h hr (fun ρ' _ => hv ρ')
       (fun _ _ => rfl) with ⟨st2, p2, m2, h1, h2, h3, h4, h5⟩ | h1
     · rcases ih h1 h2 with ⟨st3, p3, m3, g1, g2, g3, g4⟩ | g1
@@ -171,9 +171,9 @@ theorem putCells_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {k : St �
         exact ⟨fun C F => (h5 C F).trans (g1.1 C F), g1.2⟩
     · exact .inr h1
 
-theorem vecI_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st : St} {m : Mem} {s : State} {v : V} {pc : Nat}
-    {w : BitVec 32} {k : St → Res} {p : Prog} (h : vecI u.zone pc w st k v = .ok p) (hr : Rel u s0 ρ st m s) :
-    (∃ s', execV s v = some (advance s') ∧ s'.pc = s.pc ∧ ∃ st' p' m', k st' = .ok p' ∧ Rel u s0 ρ st' m' s' ∧
+theorem vecI_ok {rbase : Nat → BitVec 64} {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st : St} {m : Mem} {s : State} {v : V} {pc : Nat}
+    {w : BitVec 32} {k : St → Res} {p : Prog} (h : vecI u.zone pc w st k v = .ok p) (hr : Rel u s0 ρ st m s rbase) :
+    (∃ s', execV s v = some (advance s') ∧ s'.pc = s.pc ∧ ∃ st' p' m', k st' = .ok p' ∧ Rel u s0 ρ st' m' s' rbase ∧
       ∀ {rw : Width} (C : Calls) (F : Blocks rw), p.run C F st.n ρ m = p'.run C F st'.n ρ m') ∨ NoneAt u ρ st.n m p := by
   cases v with
   | imm rd v =>
@@ -238,6 +238,7 @@ theorem vecI_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st : St} {m 
   | fix rd rn k => cases h
   | mask gt rd rn rm => cases h
   | ldq rt rn off => cases h
+  | mem m => cases h
   | st rs q rn off =>
     simp only [vecI] at h
     split at h
@@ -273,6 +274,6 @@ theorem next1_vec {s s' : State} {w : BitVec 32} {v : V} (ha : s.pc.toNat % 4 = 
     exact ha
   have h1 : step s = .unmodeled w s := by
     simp only [step, this, Bool.not_true, Bool.false_eq_true, ite_false, hw, hd]
-  simp only [runN, next1, h1, execX, hm, hv, Option.bind_some, hs]
+  simp only [runN, next1, h1, execY, execX, hm, hv, Option.bind_some, hs]
 
 end A64Run

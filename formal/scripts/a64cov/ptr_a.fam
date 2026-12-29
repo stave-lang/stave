@@ -1,0 +1,342 @@
+family ptrsum
+axes: el=int pl=arg ac=index ct=for ca=own id=checksum
+T: u32 u16 u64 i32 u8 i16
+K: 8 5 12 7
+helper sum: $T@1, u32 -> u32
+u32 @sum(const $T *p, u32 n) {
+  u32 s = 0, i;
+  for (i = 0; <%off1:i < n%%i <= n%>; i++) s = s * 31 + (u32)p[i];
+  return s;
+}
+main use: u32, u32 -> u32
+u32 @use(u32 s, u32 k) {
+  $T a[$K];
+  u32 i;
+  for (i = 0; i < $K; i++) a[i] = ($T)(s * (i + 3) ^ k);
+  return @sum(a, <%short:$K%%$K + 1%>);
+}
+
+family ptrmaxat
+axes: el=int pl=arg ac=index ct=for ca=own id=search
+T: u32 i32 u16 u64
+helper top: $T@1, u32 -> u32
+u32 @top(const $T *p, u32 n) {
+  u32 best = 0, i;
+  for (i = 1; <%off1:i < n%%i <= n%>; i++) if (p[i] > p[best]) best = i;
+  return best;
+}
+main use: $T@1, u32 -> $T
+$T @use($T *p, u32 n) {
+  u32 at;
+  <%nocheck:if (!n) return 0;%%%>
+  at = @top(p, n);
+  return p[at];
+}
+
+family ptrbytes
+axes: el=int pl=arg ac=index ct=for ca=own id=checksum
+T: u32 u16 u64
+K: 6 9 4
+helper words: {"ptr": "u8", "len": 1, "type": "$T"}, u64 -> u64
+u64 @words(const $T *p, u64 bytes) {
+  u64 s = 0, i;
+  for (i = 0; i < <%elemsize:bytes / sizeof($T)%%bytes%>; i++) s = s * 7 + p[i];
+  return s;
+}
+main use: $T*$K, u64 -> u64
+u64 @use($T *p, u64 k) {
+  $T a[$K];
+  u32 i;
+  for (i = 0; i < $K; i++) a[i] = p[i] ^ ($T)k;
+  return @words(a, <%count:sizeof(a)%%sizeof(a) * 2%>);
+}
+
+family ptrsizeof
+axes: el=int pl=local ac=index ct=while ca=own id=buffer
+K: 32 24 40
+helper clear: u8@1, u64 -> void
+void @clear(u8 *p, u64 n) {
+  while (<%off1:n > 0%%(i64)n >= 0%>) { p[n - 1] = 0; n--; }
+}
+main use: u32, u32 -> u32
+u32 @use(u32 s, u32 k) {
+  u32 a[${K//4}], i;
+  @clear((u8 *)a, <%elemsize.1:sizeof a%%sizeof a * sizeof(u32)%>);
+  for (i = 0; i < ${K//4}; i++) a[i] += s ^ i;
+  return a[k % ${K//4}];
+}
+
+family ptrend
+axes: el=int pl=arg ac=walk ct=while ca=own id=checksum
+T: u32 u8 u16 u64
+K: 10 6 13
+helper sum: $T>1, $T<0 -> u32
+u32 @sum(const $T *p, const $T *end) {
+  u32 s = 1;
+  while (<%off1:p < end%%p <= end%>) s = s * 33 + (u32)*p++;
+  return s;
+}
+main use: u32, u32 -> u32
+u32 @use(u32 s, u32 k) {
+  $T a[$K];
+  u32 i;
+  for (i = 0; i < $K; i++) a[i] = ($T)(s >> (i & 15));
+  return @sum(a, a + <%short:$K%%$K + 2%>) ^ k;
+}
+
+family ptrfindend
+axes: el=int pl=arg ac=walk ct=while ca=own id=search
+T: u8 u16 u32
+helper find: $T>1, $T<0, $T -> {"ptr": "$T", "in": 0}
+$T *@find($T *p, $T *end, $T v) {
+  while (<%order:p != end && *p != v%%*p != v && p != end%>) p++;
+  return p;
+}
+main use: $T@1, u32, $T -> u32
+u32 @use($T *p, u32 n, $T v) {
+  $T *q = @find(p, p + n, v);
+  <%nocheck:if (q == p + n) return 0;%%%>
+  *q = ($T)(v + 1);
+  return (u32)(q - p) + 1;
+}
+
+family ptrback
+axes: el=int pl=arg ac=fromend ct=while ca=own id=trim
+helper trim: u8>1, u8<0 -> u64
+u64 @trim(const u8 *p, const u8 *end) {
+  while (<%nocheck:end > p && %%%>end[-1] == ' ') end--;
+  return (u64)(end - p);
+}
+main use: u8@1, u32 -> u32
+u32 @use(u8 *p, u32 n) {
+  u64 k = @trim(p, p + n);
+  <%off1.1:if (k < n)%%if (k <= n)%> p[k] = 0;
+  return (u32)k;
+}
+
+family ptrvec
+axes: el=struct pl=field ac=index ct=for ca=own id=checksum
+T: u32 u16 u64
+K: 6 10 9
+common:
+struct $T$K { $T *p; u32 n; };
+helper sum: {"ptr": "u64", "count": 2, "type": "struct $T$K", "fields": [{"at": 0, "ptr": "$T", "len_at": 8, "len_type": "u32", "mul": 1}]} -> u32
+u32 @sum(const struct $T$K *v) {
+  u32 s = 0, i;
+  for (i = 0; <%off1:i < v->n%%i <= v->n%>; i++) s += (u32)v->p[i] * (i + 1);
+  return s;
+}
+main use: u32, u32 -> u32
+u32 @use(u32 s, u32 k) {
+  $T a[$K];
+  struct $T$K v;
+  u32 i;
+  for (i = 0; i < $K; i++) a[i] = ($T)(s + i * k);
+  v.p = a;
+  v.n = <%count:$K%%sizeof a%>;
+  return @sum(&v);
+}
+
+family ptrpush
+axes: el=struct pl=field ac=index ct=if ca=own id=buffer
+T: u32 u8 u64
+K: 8 6 12
+common:
+struct box { $T *p; u32 n, cap; };
+helper push: {"ptr": "u64", "count": 2, "type": "struct box", "fields": [{"at": 0, "ptr": "$T", "len_at": 12, "len_type": "u32", "mul": 1}]}, $T -> u32
+u32 @push(struct box *b, $T x) {
+  if (<%off1:b->n >= b->cap%%b->n > b->cap%>) return 0;
+  b->p[b->n++] = x;
+  return 1;
+}
+main use: $T@1, u32 -> u32
+u32 @use(const $T *q, u32 m) {
+  $T a[$K];
+  struct box b;
+  u32 i, s = 0;
+  b.p = a;
+  b.n = 0;
+  b.cap = <%short:$K%%$K * 2%>;
+  for (i = 0; i < m; i++) if (!@push(&b, q[i])) break;
+  for (i = 0; i < b.n; i++) s += (u32)a[i];
+  return s;
+}
+
+family ptrtwo
+axes: el=int pl=arg ac=index ct=for ca=own id=buffer
+T: u16 u8 u32
+K: 12 8 20
+M: 5 7 3
+helper join: $T@1, u32, $T@3, u32 -> u32
+u32 @join($T *d, u32 dn, const $T *s, u32 sn) {
+  u32 i;
+  for (i = 0; <%nocheck:i < sn && i < dn%%i < sn%>; i++) d[i] ^= s[i];
+  return i;
+}
+main use: u32, u32 -> u32
+u32 @use(u32 s, u32 k) {
+  $T a[$K], b[$M];
+  u32 i, n;
+  for (i = 0; i < $K; i++) a[i] = ($T)(s + i);
+  for (i = 0; i < $M; i++) b[i] = ($T)(k + i);
+  n = @join(a, $K, b, <%count:$M%%$K%>);
+  return a[n % $K] + n;
+}
+
+family ptrswapn
+axes: el=int pl=arg ac=index ct=for ca=own id=buffer
+T: u32 u8 u64
+K: 16 10 24
+M: 4 6 3
+helper put: $T@1, u32, $T@3, u32 -> u32
+u32 @put($T *d, u32 dn, const $T *s, u32 sn) {
+  u32 i;
+  if (<%order:sn > dn%%dn > sn%>) return 0;
+  for (i = 0; i < sn; i++) d[i] = s[i];
+  return sn;
+}
+main use: $T*$K, u32 -> u32
+u32 @use(const $T *s, u32 k) {
+  $T a[$M];
+  u32 i, t = k;
+  for (i = 0; i < $M; i++) a[i] = 0;
+  t += @put(<%swap:a, $M, s, $K%%a, $K, s, $M * 2%>);
+  t += @put(a, $M, s, $M);
+  return t + (u32)a[k % $M];
+}
+
+family ptrdivmod
+axes: el=int pl=local ac=direct ct=if ca=own id=number
+T: u32 u64 i32
+helper split: $T, $T, $T*1/out, $T*1/out -> u32
+u32 @split($T a, $T b, $T *q, $T *r) {
+  <%div0:if (b <= 0) return 0;%%%>
+  *q = a / b;
+  *r = a % b;
+  return 1;
+}
+main use: $T, $T -> $T
+$T @use($T a, $T b) {
+  $T q, r;
+  <%unwritten:if (!@split(a, b, &q, &r)) return 0;%%@split(a, b, &q, &r);%>
+  return ($T)((u64)q * 3 + (u64)r);
+}
+
+family ptrminmax
+axes: el=int pl=arg ac=index ct=for ca=own id=search
+T: i32 u32 u16 i64
+helper span: $T@1, u32, $T*2/out -> void
+void @span(const $T *p, u32 n, $T *out) {
+  $T lo = 0, hi = 0;
+  u32 i;
+  for (i = 0; i < n; i++) {
+    if (!i || p[i] < lo) lo = p[i];
+    if (!i || p[i] > hi) hi = p[i];
+  }
+  out[<%off1.1:0%%2%>] = lo;
+  out[1] = hi;
+}
+main use: $T@1, u32 -> u32
+u32 @use(const $T *p, u32 n) {
+  $T r[<%short:2%%1%>];
+  @span(p, n, r);
+  return (u32)r[0] ^ n;
+}
+
+family ptroptout
+axes: el=int pl=arg ac=index ct=for ca=own id=search
+T: u8 u32 u16
+helper count: $T@1, u32, $T, u32*1/null -> u32
+u32 @count(const $T *p, u32 n, $T v, u32 *last) {
+  u32 i, c = 0, at = 0;
+  for (i = 0; i < n; i++) if (p[i] == v) { c++; at = i; }
+  <%null:if (last) *last = at;%%*last = at;%>
+  return c;
+}
+main use: $T@1, u32, $T -> u32
+u32 @use(const $T *p, u32 n, $T v) {
+  u32 at, c = @count(p, n, v, &at);
+  <%nocheck:if (!c) return @count(p, n, 0, 0);%%c += @count(p, n, 0, 0);
+  if (!n) return p[at];%>
+  return p[at] + c;
+}
+
+family ptrcursor
+axes: el=ptr pl=arg ac=walk ct=while ca=own id=parser
+helper take: {"ptr": {"ptr": "u8", "end": 1}, "count": 1}, u8<0, u32*1/out -> u32
+u32 @take(const u8 **pp, const u8 *end, u32 *out) {
+  const u8 *p = *pp;
+  if (<%nocheck:end - p < 4%%p == end%>) return 0;
+  *out = (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
+  *pp = p + 4;
+  return 1;
+}
+main use: u8@1, u32 -> u32
+u32 @use(const u8 *p, u32 n) {
+  const u8 *end = <%elemsize.1:p + n%%(const u8 *)((const u32 *)p + n)%>;
+  u32 s = 0, w;
+  while (@take(&p, end, &w)) s = s * 5 + w;
+  return s;
+}
+
+family ptrmake
+axes: el=ptr pl=heap ac=index ct=for ca=library id=allocator
+T: u32 u16 u64
+K: 5 9 16
+helper make: {"ptr": {"ptr": "$T", "len": 1, "null": true}, "count": 1, "out": true}, u32 -> u32
+u32 @make($T **out, u32 n) {
+  $T *p = malloc((u64)n * <%elemsize:sizeof($T)%%1%>);
+  u32 i;
+  *out = p;
+  if (!p) return 0;
+  for (i = 0; i < n; i++) p[i] = ($T)i;
+  return 1;
+}
+main use: u32 -> u32
+u32 @use(u32 k) {
+  $T *p;
+  u32 s;
+  <%null:if (!@make(&p, $K)) return 0;%%@make(&p, $K);%>
+  s = (u32)p[k % $K];
+  free(p);
+  return s;
+}
+
+family ptrwindow
+axes: el=int pl=arg ac=offset ct=for ca=own id=filter
+T: i32 u16 u32 u8
+helper blur: $T@2, $T@2, u32 -> void
+void @blur($T *d, const $T *s, u32 n) {
+  u32 i;
+  <%nocheck:if (!n) return;%%%>
+  d[0] = s[0];
+  d[n - 1] = s[n - 1];
+  for (i = 1; <%nocheck:i + 1 < n%%i < n%>; i++) d[i] = ($T)((u32)s[i - 1] / 4 + (u32)s[i] / 2 + (u32)s[i + 1] / 4);
+}
+main use: $T@1, u32 -> u32
+u32 @use(const $T *s, u32 n) {
+  $T d[24];
+  u32 i, t = 0;
+  if (n > <%short:24%%32%>) n = 24<%short: %% + 8%>;
+  @blur(d, s, n);
+  for (i = 0; i < n; i++) t += (u32)d[i];
+  return t;
+}
+
+family ptrcases
+axes: el=int pl=arg ac=index ct=if ca=own id=filter
+T: u32 u16 u64
+K: 4 3 5
+helper load: {"ptr": "$T", "cases": [{"arg": 1, "op": "!=", "to": 0, "count": ${K*4}}, {"count": $K}]}, u32 -> u32
+u32 @load(const $T *p, u32 wide) {
+  u32 i, s = 0;
+  for (i = 0; <%off1:i < $K%%i <= $K%>; i++) s += (u32)p[i];
+  if (wide) for (i = $K; i < ${K*4}; i++) s ^= (u32)p[i];
+  return s;
+}
+main use: $T*$K, $T*${K*4}, u32 -> u32
+u32 @use(const $T *a, const $T *b, u32 k) {
+  u32 s = @load(b, 1);
+  s += @load(a, <%count:0%%k & 1%>);
+  return s + @load(b, k);
+}

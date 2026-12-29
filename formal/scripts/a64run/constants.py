@@ -98,6 +98,7 @@ CASES = {
     'tail to a function': (elf([RET, B0], ROD, [(1, JUMP, 0, 0)], G), ['d65f03c0', '%tail:0']),
     'jump inside': (elf([B8, RET, RET], ROD, [], [('g', 0x12, 1, 12, 8)]), ['14000002', 'd65f03c0', 'd65f03c0']),
     'jump to no function': (elf([RET, B8], ROD, [], G), ['d65f03c0', '14000002']),
+    'leaves through a register': (elf([0xb4000041, 0xd61f0020, RET], ROD, [], SEC), ['b4000041', 'd61f0020', 'd65f03c0']),
     'table': (elf([PAGE0, ADD_X0, LDR_D1, RET], ROD, pair(second=ADD), SEC), ['%page:0:0', '%addlo:0:0:0', 'fd400001', 'd65f03c0', '*' + (HALF + TWO).hex(), '@0:0:0']),
 }
 
@@ -108,16 +109,43 @@ VARS = [('.data', RW, struct.pack('<2I', 1, 2), 4)]
 TABLE = [PAGE0, LDR_D1, PAGE2, ADD_X2, RET]
 AT_TABLE = [(0, ADRP, 0, 8), (1, LDST64, 0, 8), (2, ADRP, 0, 0), (3, ADD, 0, 0)]
 TWO_VARS = [PAGE0, ADD_X0, LDR_W1, LDR_W2, RET]
+
+
+def pointers(section, flags):
+    return elf([PAGE0, ADD_X0, RET], [(section, flags, HALF, 8)], pair(second=ADD), [('k', GLOBAL << 4 | 1, 2, 0, 8)], [0])
+
+
+GUARD = '__stack_chk_guard'
+FAR_WORD = ['%page:0:0', '%memlo:x:0:0:0', 'f9400001', 'd65f03c0', '$8', '#0:0:0']
+NEAR_WORD = ['%page:0:0', '%memlo:x:1:0:0', 'd65f03c0', '$8', '#0:0:0']
+
+
+def far_word(name, section=0):
+    return elf([PAGE0, 0xf9400000, LDR_X1, RET], VARS, [(0, 311, 0, 0), (1, 312, 0, 0)], [(name, GLOBAL << 4 | (section > 0), section, 0, 8 * (section > 0))])
+
+
+def near_word(name):
+    return elf([PAGE0, LDR_X1, RET], VARS, pair(), [(name, GLOBAL << 4, 0, 0, 0)])
+
+
 LENT = {
+    'guard word through its place': (far_word(GUARD), FAR_WORD + ['?0:1']),
+    'guard word at its address': (near_word(GUARD), NEAR_WORD + ['?0:0']),
+    'word with another name': (far_word('stack_guard'), FAR_WORD),
+    'word with another name at its address': (near_word('stack_guard'), ['!other:stack_guard'] * 2 + ['d65f03c0']),
+    'guard word that the object defines': (far_word(GUARD, 2), FAR_WORD),
+    'functions in a constant table': (pointers('.rodata', RO), ['%page:0:0', '%addlo:0:0:0', 'd65f03c0', '$8', '#0:0:0', '=0:f:.rodata', '&!0:.rodata']),
+    'functions that the loader fills in': (pointers('.data.rel.ro.local', RW), ['%page:0:0', '%addlo:0:0:0', 'd65f03c0', '$8', '#0:0:0', '=0:f:.data.rel.ro.local', '&!0:.data.rel.ro.local']),
+    'functions in a table that can change': (pointers('.data', RW), ['%page:0:0', '%addlo:0:0:0', 'd65f03c0', '$8', '#0:0:0']),
     'constant alone': (elf(ONE, FOUR, pair(8), SEC), ['%page:0:0', '%ldrd:1:0:0', 'd65f03c0', '=c000000000000000']),
     'constant in a table': (elf(TABLE, FOUR, AT_TABLE, SEC + [('T', 1, 2, 0, 32)]),
-                            ['%page:0:1', '%memlo:d:1:0:1', '%page:2:0', '%addlo:2:2:0', 'd65f03c0', '*' + FOUR[0][2].hex(), '@0:0:0', '@1:0:8', '^0:2:0:32:0']),
+                            ['%page:0:1', '%memlo:d:1:0:1', '%page:2:0', '%addlo:2:2:0', 'd65f03c0', '*' + FOUR[0][2].hex(), '@0:0:0', '@1:0:8', '^0:2:0:32:0', '&!0:.rodata']),
     'constant beside a table': (elf(TABLE, FOUR, AT_TABLE, SEC + [('T', 1, 2, 0, 8)]),
-                                ['%page:0:1', '%memlo:d:1:0:1', '%page:2:0', '%addlo:2:2:0', 'd65f03c0', '*' + HALF.hex(), '*' + (TWO + TWO + HALF).hex(), '@0:0:0', '@1:1:0', '^0:2:0:32:0', '^1:2:8:32:1']),
+                                ['%page:0:1', '%memlo:d:1:0:1', '%page:2:0', '%addlo:2:2:0', 'd65f03c0', '*' + HALF.hex(), '*' + (TWO + TWO + HALF).hex(), '@0:0:0', '@1:1:0', '^0:2:0:32:0', '^1:2:8:32:1', '&!0:.rodata', '&!1:.rodata']),
     'constant beside a named table': (elf(TABLE, FOUR, [(0, ADRP, 0, 8), (1, LDST64, 0, 8), (2, ADRP, 1, 0), (3, ADD, 1, 0)], SEC + [('T', GLOBAL << 4 | 1, 2, 0, 8)]),
-                                      ['%page:0:0', '%ldrd:1:0:0', '%page:2:1', '%addlo:2:2:1', 'd65f03c0', '=c000000000000000', '*' + HALF.hex(), '@1:0:0']),
+                                      ['%page:0:0', '%ldrd:1:0:0', '%page:2:1', '%addlo:2:2:1', 'd65f03c0', '=c000000000000000', '*' + HALF.hex(), '@1:0:0', '&!0:.rodata']),
     'sixteen in a table': (elf([PAGE0, LDR_Q1, PAGE2, ADD_X2, RET], ROQ, [(0, ADRP, 0, 0), (1, LDST128, 0, 0), (2, ADRP, 0, 16), (3, ADD, 0, 16)], SEC),
-                           ['!wide:.rodata.cst16'] * 2 + ['%page:2:0', '%addlo:2:2:0', 'd65f03c0', '*' + (TWO + HALF).hex(), '@0:0:0', '^0:2:16:32:1']),
+                           ['!wide:.rodata.cst16'] * 2 + ['%page:2:0', '%addlo:2:2:0', 'd65f03c0', '*' + (TWO + HALF).hex(), '@0:0:0', '^0:2:16:32:1', '&!0:.rodata.cst16']),
     'two variables': (elf(TWO_VARS, VARS, pair(second=ADD), SEC + [('a', 1, 2, 0, 4), ('b', 1, 2, 4, 4)]),
                       ['%page:0:0', '%addlo:0:0:0', 'b9400001', 'b9400402', 'd65f03c0', '$4', '#0:0:0', '^0:2:0:8:0']),
     'named variable': (elf(TWO_VARS, VARS, pair(second=ADD), [('a', GLOBAL << 4 | 1, 2, 0, 4)]),

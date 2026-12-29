@@ -18,7 +18,7 @@ def digest(*parts):
 def scripts():
     here = os.path.dirname(os.path.abspath(__file__))
     out = []
-    for p in [*sorted(os.path.join(here, f) for f in os.listdir(here) if f.endswith('.py')), os.path.join(here, '..', 'A64Run', 'lift.py')]:
+    for p in [*sorted(os.path.join(here, f) for f in os.listdir(here) if f.endswith('.py')), *(os.path.join(here, '..', 'A64Run', f) for f in ('lift.py', 'tables.py'))]:
         with open(p, 'rb') as f:
             out.append(f.read())
     return digest(*out)

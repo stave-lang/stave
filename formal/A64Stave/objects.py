@@ -1,7 +1,7 @@
 import importlib.util, json, os, re, struct
 from collections import namedtuple
 
-import dwarf, reads
+import border, dwarf, reads
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL, WEAK = 0, 2
@@ -56,8 +56,8 @@ def said(d):
 
 
 class Object:
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, root=None):
+        self.path, self.root = path, root
         self.elf = o = LIFT.Obj(path)
         self.bind = []
         for s in o.sec:
@@ -83,7 +83,7 @@ class Object:
     @property
     def debug(self):
         if self.told is None:
-            self.told = dwarf.Debug(self.elf)
+            self.told = dwarf.Debug(self.elf, self.root)
         return self.told
 
     def local_at(self, section, value):
@@ -124,13 +124,13 @@ class Types:
 
 
 class Program:
-    def __init__(self, paths, types):
+    def __init__(self, paths, types, root=None):
         self.types, self.objects, self.named, self.notes = types, {}, {}, {}
         self.keys, self.taken, self.said, self.weak = {}, set(), {}, {}
         for p in paths:
             p = os.path.realpath(p)
             if p not in self.objects:
-                self.objects[p] = o = Object(p)
+                self.objects[p] = o = Object(p, root)
                 for d in o.defs:
                     self.named.setdefault(d.name, {})[place(d)] = d
 
@@ -182,7 +182,7 @@ class Program:
         code = o.elf.data(d.section, d.value, d.size)
         rel = o.elf.relocs.get(d.section, {})
         out, calls = [], []
-        known, vals = LIFT.constants(o.elf, code, d.value, rel, allow_writable)
+        known, vals = LIFT.constants(o.elf, code, d.value, rel, allow_writable, d.section)
         for i in range(0, d.size, 4):
             w, = struct.unpack_from('<I', code, i)
             if i in known:
@@ -248,7 +248,7 @@ class Program:
             if target not in calls:
                 calls.append(target)
             out.append(f'%tail:{calls.index(target)}' if tail else f'@{calls.index(target)}')
-        return out + vals, calls
+        return out + vals + border.tokens(o.debug, d.section, d.value, code), calls
 
     def typed(self, d):
         try:
@@ -291,7 +291,7 @@ class Program:
                 calls[i] = [(reads.GP, k, 64 if t == 'x' else 32) for k, t in enumerate(ints)] + [(reads.FP, k, 64) for k in range(len(kinds) - len(ints))]
             elif s == '!call' or s.startswith('!call:') or s.startswith('!tail:'):
                 raise Untyped(f'{d.name}: no signature, and the code calls a function that is not known')
-        found = reads.entry_reads(code, calls)
+        found = reads.entry_reads(code, calls, self.objects[d.path].elf.jumps.get((d.section, d.value), {}))
         if found is None:
             raise Untyped(f'{d.name}: no signature, and an instruction without a rule hides which arguments the code reads')
         odd = sorted(r for k, r in found if k == reads.GP and 8 <= r < 19)
@@ -335,9 +335,9 @@ def files(path):
     return found
 
 
-def collect(first, more, symbols, every, sigs, args, ret):
+def collect(first, more, symbols, every, sigs, args, ret, root=None):
     types = Types(sigs)
-    program = Program([*first, *more], types)
+    program = Program([*first, *more], types, root)
     wanted, order, refused = {}, {}, {}
     asked = [(s, None) for s in dict.fromkeys(symbols)]
     if every:

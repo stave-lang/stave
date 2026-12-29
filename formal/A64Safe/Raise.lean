@@ -165,6 +165,17 @@ def raise (L : Cfg) (p c : Nat) : Known → Nat → Q → Option Q
           (raise L p c (σ.filter (aside r.1 (r.2 + widthBytes w))) n k).map fun k =>
             .note pc (.args [(.x, mvE p c o)] ⟨[r], []⟩) (.store pc w size (mvE p c o) (mvE p c v) k)
         else none
+  | σ, n, .loadN pc h size o k => (raise L p c σ (n + 1) k).map (.loadN pc h size (mvE p c o))
+  | σ, n, .storeN pc h size o v k => match litOf o with
+    | some x =>
+      if x + 8 ≤ 2 ^ 64 then (raise L p c (σ.filter (aside x (x + nBytes h))) n k).map (.storeN pc h size (mvE p c o) (mvE p c v)) else none
+    | none => match L.room.lookup pc with
+      | none => (raise L p c [] n k).map (.storeN pc h size (mvE p c o) (mvE p c v))
+      | some r =>
+        if L.sk.contains (code .args pc) = false ∧ size ≤ 2 ^ 64 then
+          (raise L p c (σ.filter (aside r.1 (r.2 + nBytes h))) n k).map fun k =>
+            .note pc (.args [(.x, mvE p c o)] ⟨[r], []⟩) (.storeN pc h size (mvE p c o) (mvE p c v) k)
+        else none
   | σ, n, .note pc t k => (raise L p c σ n k).map (.note pc (mvN p c t))
 
 theorem width_bytes (w : Width) : bytesOf w = widthBytes w := by cases w <;> rfl
@@ -216,9 +227,9 @@ theorem ld_same (m : Mem) (a : BitVec 64) (w : Width) (v : BitVec w.bits) : ldW 
 theorem Known.step {σ : Known} {n : Nat} {m : Mem} {v : Val} (h : σ.on ρ n m) : σ.on (ρ.set n v) (n + 1) m :=
   fun q hq => ⟨(h q hq).1, fun ρ' hρ => (h q hq).2 ρ' (Agree.set hρ).1⟩
 
-theorem Known.stored {σ : Known} {n lo hi : Nat} {m : Mem} {a : BitVec 64} {w : Width} {v : BitVec w.bits} (h : σ.on ρ n m)
-    (h1 : lo ≤ a.toNat) (h2 : a.toNat + widthBytes w ≤ hi) (h3 : a.toNat + widthBytes w ≤ 2 ^ 64) :
-    Known.on (σ.filter (aside lo hi)) ρ n (wr m a (widthBytes w) (zx w v)) := by
+theorem Known.wrote {σ : Known} {n lo hi b : Nat} {m : Mem} {a v : BitVec 64} (h : σ.on ρ n m)
+    (h1 : lo ≤ a.toNat) (h2 : a.toNat + b ≤ hi) (h3 : a.toNat + b ≤ 2 ^ 64) :
+    Known.on (σ.filter (aside lo hi)) ρ n (wr m a b v) := by
   intro q hq
   rw [List.mem_filter] at hq
   obtain ⟨h4, h5⟩ := h q hq.1
@@ -228,6 +239,10 @@ theorem Known.stored {σ : Known} {n lo hi : Nat} {m : Mem} {a : BitVec 64} {w :
   rw [decide_eq_true_eq] at h6
   rw [ld_other h4 h3 (by omega)]
   exact h5 ρ' hρ
+
+theorem Known.stored {σ : Known} {n lo hi : Nat} {m : Mem} {a : BitVec 64} {w : Width} {v : BitVec w.bits} (h : σ.on ρ n m)
+    (h1 : lo ≤ a.toNat) (h2 : a.toNat + widthBytes w ≤ hi) (h3 : a.toNat + widthBytes w ≤ 2 ^ 64) :
+    Known.on (σ.filter (aside lo hi)) ρ n (wr m a (widthBytes w) (zx w v)) := Known.wrote h h1 h2 h3
 
 def Stowed (m : Mem) : List (Nat × Width) → List Val → Prop
   | [], [] => True
@@ -425,6 +440,73 @@ theorem raise_run {rw : Width} {L : Cfg} {C : Calls} {F F' : Nat → List Val �
               refine ih _ n k' _ _ _ x hk hn hρ ?_ hr hx
               rw [width_bytes] at h2 ⊢
               exact Known.stored hσ h1.1 (Nat.add_le_add_right h1.2 _) (Nat.le_trans h2 hc.2)
+          · subst hr; exact (not_args hx).elim
+        · cases hq
+  | loadN pc hf size o k ih =>
+    intro σ n q' ρ ρ' m x hq hn hρ hσ hr hx
+    simp only [raise, Option.map_eq_some_iff] at hq
+    obtain ⟨k', hk, rfl⟩ := hq
+    simp only [Q.run, mvE_ev hρ] at hr ⊢
+    cases hv : ldN m (o.ev ρ .x) hf with
+    | none => rw [hv] at hr; exact hr
+    | some v =>
+      rw [hv] at hr
+      dsimp only at hr ⊢
+      rw [Nat.add_right_comm] at hr
+      refine ih σ (n + 1) k' _ _ m x hk (Nat.le_succ_of_le hn) (hρ.set hn _) ?_ hr hx
+      rw [Nat.add_right_comm]
+      exact Known.step hσ
+  | storeN pc hf size o v k ih =>
+    intro σ n q' ρ ρ' m x hq hn hρ hσ hr hx
+    simp only [raise] at hq
+    split at hq
+    · rename_i y hy
+      split at hq
+      · rename_i hc
+        simp only [Option.map_eq_some_iff] at hq
+        obtain ⟨k', hk, rfl⟩ := hq
+        simp only [Q.run, mvE_ev hρ] at hr ⊢
+        cases hv : stN size m (o.ev ρ .x) hf (v.ev ρ .w) with
+        | none => rw [hv] at hr; exact hr
+        | some m' =>
+          rw [hv] at hr
+          obtain ⟨_, rfl⟩ := stN_wr size m m' _ hf _ hv
+          have h1 : o.ev ρ .x = BitVec.ofNat 64 y := by rw [litOf_eq hy]; rfl
+          have h2 : (BitVec.ofNat 64 y).toNat = y := by rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
+          have h3 := (n_pos hf).2
+          dsimp only at hr ⊢
+          refine ih _ n k' _ _ _ x hk hn hρ ?_ hr hx
+          rw [h1]
+          exact Known.wrote hσ (by rw [h2]; exact Nat.le_refl _) (by rw [h2]; exact Nat.le_refl _) (by rw [h2]; omega)
+      · cases hq
+    · split at hq
+      · simp only [Option.map_eq_some_iff] at hq
+        obtain ⟨k', hk, rfl⟩ := hq
+        simp only [Q.run, mvE_ev hρ] at hr ⊢
+        cases hv : stN size m (o.ev ρ .x) hf (v.ev ρ .w) with
+        | none => rw [hv] at hr; exact hr
+        | some m' =>
+          rw [hv] at hr
+          exact ih _ n k' _ _ _ x hk hn hρ (fun q hq => by cases hq) hr hx
+      · rename_i r hroom
+        split at hq
+        · rename_i hc
+          simp only [Option.map_eq_some_iff] at hq
+          obtain ⟨k', hk, rfl⟩ := hq
+          simp only [Q.run, mvE_ev hρ] at hr ⊢
+          split at hr
+          · rename_i hs
+            rw [show (Note.args [(Width.x, mvE p c o)] ⟨[r], []⟩).why = Why.args from rfl, hc.1, Bool.or_false] at hs
+            simp only [Note.ok, argVals, List.map_cons, List.map_nil, mvE_ev hρ, meets, inside, Bool.and_eq_true, decide_eq_true_eq] at hs
+            have h1 : r.1 ≤ (o.ev ρ .x).toNat ∧ (o.ev ρ .x).toNat ≤ r.2 := hs.1.1
+            cases hv : stN size m (o.ev ρ .x) hf (v.ev ρ .w) with
+            | none => rw [hv] at hr; exact hr
+            | some m' =>
+              rw [hv] at hr
+              obtain ⟨h2, rfl⟩ := stN_wr size m m' _ hf _ hv
+              dsimp only at hr ⊢
+              refine ih _ n k' _ _ _ x hk hn hρ ?_ hr hx
+              exact Known.wrote hσ h1.1 (Nat.add_le_add_right h1.2 _) (Nat.le_trans h2 hc.2)
           · subst hr; exact (not_args hx).elim
         · cases hq
   | note pc t k ih =>

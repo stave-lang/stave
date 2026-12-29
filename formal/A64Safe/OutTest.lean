@@ -1,5 +1,6 @@
 import A64Safe.OutEnd
 import A64Safe.OutHit
+import A64Safe.SignTest
 
 set_option autoImplicit false
 set_option linter.unusedVariables false
@@ -41,7 +42,7 @@ def sum.blocks : List Blk :=
 
 theorem sum.checked : sum.fn.check sum.blocks = true := by kernel_rfl
 
-theorem sum.whole : (sum.blocks.all fun b => A64Safe.plain b.body) = true := by kernel_rfl
+theorem sum.whole : sum.blocks.all A64Safe.plainB = true := by kernel_rfl
 
 def sum.bufs (a0 : BitVec 64) (a1 : BitVec 32) : A64Safe.Bufs := [(a0, 4 * a1.toNat)]
 
@@ -119,7 +120,7 @@ def fill.blocks : List Blk :=
 
 theorem fill.checked : fill.fn.check fill.blocks = true := by kernel_rfl
 
-theorem fill.whole : (fill.blocks.all fun b => A64Safe.plain b.body) = true := by kernel_rfl
+theorem fill.whole : fill.blocks.all A64Safe.plainB = true := by kernel_rfl
 
 def fill.bufs (a0 : BitVec 64) (a1 : BitVec 32) (a2 : BitVec 32) : A64Safe.Bufs := [(a0, a1.toNat)]
 
@@ -194,7 +195,7 @@ def callsum.blocks : List Blk :=
 
 theorem callsum.checked : callsum.fn.check callsum.blocks = true := by kernel_rfl
 
-theorem callsum.whole : (callsum.blocks.all fun b => A64Safe.plain b.body) = true := by kernel_rfl
+theorem callsum.whole : callsum.blocks.all A64Safe.plainB = true := by kernel_rfl
 
 def callsum.bufs (a0 : BitVec 64) (a1 : BitVec 32) : A64Safe.Bufs := [(a0, 4 * a1.toNat)]
 
@@ -238,34 +239,34 @@ theorem callsum.stays (a0 : BitVec 64) (a1 : BitVec 32) (hb0 : a0.toNat + 4 * a1
 theorem callsum.outside (img : Mem) (base : BitVec 64) (callee : Nat → BitVec 64) (data : Nat → BitVec 64)
     (hl : Placed img base callsum.fn.u.code callee data) (hd : Holds img callsum.fn.u.data data) (s : State) (hp : Pre img base 48 s) (a0 : BitVec 64) (a1 : BitVec 32)
     (ha : ArgsAt s [.x a0, .w a1] []) (hb0 : a0.toNat + 4 * a1.toNat < 2 ^ 64) (M : Mem) (hM : Lends img 48 s M)
-    (hB : A64Safe.Covers ([(a0, 4 * a1.toNat)] : A64Safe.Bufs) M) (hs : Strange img callee callsum.fn s) (k : Nat) :
+    (hB : A64Safe.Covers ([(a0, 4 * a1.toNat)] : A64Safe.Bufs) M) (hs : Strange img base callee callsum.fn M s) (k : Nat) :
     ∃ ans, Heard callsum.fn.u base s ans ∧ A64Safe.Fine callsum.fn callsum.blocks s [.x a0, .w a1] M k ans := by
   kernel_exact A64Safe.fine_ask callsum.checked (by kernel_rfl) ⟨data, hl, hd⟩ hp rfl ha hM (callsum.stays a0 a1 hb0) (show a0 = a0 ∧ a1 = a1 ∧ True from ⟨rfl, ⟨rfl, True.intro⟩⟩) hB hs k
 
-def offbyone.start : State :=
+def offbyone.start (u : Unsaid) : State :=
   A64Safe.poised 0x10000#64 0x7fff0000#64 0 [0x7000004080#64, 0x0#64]
     [0x11000429#32, 0x2a1f03e8#32, 0x7100053f#32, 0x52800029#32, 0x1a819529#32, 0xb080508#32, 0xb840440a#32,
     0xf1000529#32, 0xb080148#32, 0x54ffff81#32, 0x2a0803e0#32, 0xd65f03c0#32]
-    [(0x7000004080#64, [])]
+    [(0x7000004080#64, [])] (unsaid := u)
 
-theorem offbyone.leaves : ∃ i t, i < 2000 ∧ runN i offbyone.start = some t ∧ t.pc = 0x10018#64 ∧ next1 t = none :=
+theorem offbyone.leaves (u : Unsaid) : ∃ i t, i < 2000 ∧ runN i (offbyone.start u) = some t ∧ t.pc = 0x10018#64 ∧ next1 t = none :=
   A64Safe.stops_run 2000 _ _ (by kernel_rfl)
 
 def bytes4 (l : List Nat) : List (BitVec 8) := bytesOfWords (l.map (BitVec.ofNat 32))
 
-def sum.at3 (n : Nat) (buf : List Nat) : State :=
+def sum.at3 (n : Nat) (buf : List Nat) (u : Unsaid := {}) : State :=
   poised 0x10000#64 0x7fff0000#64 0 [0x50000#64, BitVec.ofNat 64 n] (sum.fn.u.code.filterMap fun c => match c with | .word w => some w | _ => none)
-    [(0x50000#64, bytes4 buf)]
+    [(0x50000#64, bytes4 buf)] (unsaid := u)
 
 def x0At (k : Nat) (s : State) : Option (BitVec 64 × BitVec 64) := (runN k s).map fun t => (t.pc, gpr t 0)
 
-theorem machine_sums : x0At 17 (sum.at3 3 [5, 70, 900]) = some (0#64, 975#64) := by kernel_rfl
+theorem machine_sums (u : Unsaid) : x0At 17 (sum.at3 3 [5, 70, 900] u) = some (0#64, 975#64) := by kernel_rfl
 
 theorem model_sums :
     (outer .w noCalls sum.blocks 9 0 [.x 0x50000#64, .w 3#32] noMem (layout [(0x50000#64, bytes4 [5, 70, 900])]) []).toOption.map (·.1) =
       some 975#32 := by kernel_rfl
 
-theorem short_buffer_machine : stopsAt 40 (sum.at3 3 [5, 70]) = some 0x10010#64 := by kernel_rfl
+theorem short_buffer_machine (u : Unsaid) : stopsAt 40 (sum.at3 3 [5, 70] u) = some 0x10010#64 := by kernel_rfl
 
 theorem short_buffer_model :
     outer .w noCalls sum.blocks 9 0 [.x 0x50000#64, .w 3#32] noMem (layout [(0x50000#64, bytes4 [5, 70])]) [] = .error (.outside 4) := by kernel_rfl
@@ -343,7 +344,7 @@ theorem hypotheses_can_be_met : ∃ j t, runN j (sum.at3 3 [5, 70, 900]) = some 
       | n + 2 => cases h)
     (by decide) sum.buf sum.lends sum.covers 9
   have hm : outer .w noCalls sum.blocks 9 0 [.x 0x50000#64, .w 3#32] noMem sum.buf [] = .ok (975#32, sum.buf) := by kernel_rfl
-  obtain ⟨j, t, h1, h2, h3⟩ := h.2.2.2 _ _ hm
+  obtain ⟨j, t, h1, h2, h3⟩ := h.2.2.2.1 _ _ hm
   exact ⟨j, t, h1, h2, h3.pc⟩
 
 theorem own_cells_are_seen : plain (.load .w (.lit 0) (.ret (.var .w 0))) = false := by kernel_rfl
@@ -374,7 +375,7 @@ theorem not_marked : sum.fn.free = false := by kernel_rfl
 
 theorem stuck_callee_breaks_the_mark : ¬ Obeys noMem 4#64 0 { State.empty with pc := 4#64 } := by
   intro h
-  obtain ⟨k, t, h1, h2⟩ := h 0 _ rfl rfl
+  obtain ⟨k, t, h1, _, h2⟩ := h rfl 0 _ [] rfl rfl rfl ⟨⟨0, Nat.le_refl 0, rfl, rfl, fun _ h => (by cases h)⟩, fun _ _ h => (by cases h), fun _ _ h => h⟩ rfl
   cases k with
   | zero =>
     cases h1
@@ -388,11 +389,11 @@ theorem lone_step : next1 lone = some (lone.setPc 0x2000#64) := by kernel_rfl
 theorem lone_ends : next1 (lone.setPc 0x2000#64) = none := by kernel_rfl
 
 theorem plain_return_obeys : Obeys noMem 0x1000#64 64 lone := by
-  intro i s h hp
+  intro _ i s hb h hp ho _ _
   match i with
   | 0 =>
     cases h
-    refine ⟨1, lone.setPc 0x2000#64, one' lone_step, rfl, rfl, fun _ _ => rfl, fun _ _ _ _ => rfl, fun _ _ => rfl, fun _ _ h => (by cases h), fun _ h => h⟩
+    refine ⟨1, lone.setPc 0x2000#64, one' lone_step, fun _ => first, rfl, rfl, fun _ _ => rfl, fun _ _ _ _ => rfl, fun _ _ _ _ => rfl, fun _ _ h => (by cases h), fun _ _ h => h, fun h => (by cases h), rfl, fun _ h => (by cases h), ho⟩
   | 1 =>
     rw [one' lone_step] at h
     cases h
@@ -407,6 +408,10 @@ theorem plain_return_obeys : Obeys noMem 0x1000#64 64 lone := by
     rw [this] at h
     cases h
 where
+  first : Firsts lone 1 := fun j hj v hv hp _ => by
+    obtain rfl : j = 0 := by omega
+    cases hv
+    exact absurd hp (by decide)
   one' {s t : State} (h : next1 s = some t) : runN 1 s = some t := by
     show (next1 s).bind (runN 0) = some t
     rw [h]
@@ -542,7 +547,7 @@ theorem field_ok.outside (img : Mem) (base : BitVec 64) (callee : Nat → BitVec
             change y0 = a0 at hi
             subst a0
             refine ⟨Or.inl (by change (y0 - y0).toNat + 8 ≤ 8; bv_omega), fun v hfeq _ => ?_⟩
-            have hv : v = f0 := hfeq (y0 + 0#64, f0) List.mem_cons_self (by change y0 = y0 + 0#64; simp)
+            have hv : v = f0 := A64Safe.fieldEq_iff.1 hfeq (y0 + 0#64, f0) List.mem_cons_self (by change y0 = y0 + 0#64; simp)
             subst v
             refine ⟨Or.inr (Or.inl (by simp [E.ev, envOf, Env.set, of64, Val.mk, Val.at64, MemWidth.bytes])), fun _ _ => trivial⟩
           | cons _ _ => exact hi.elim

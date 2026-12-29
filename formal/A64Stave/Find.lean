@@ -113,6 +113,8 @@ def reads (n : Nat) (cell : Nat → Nat → Bool) (at' : Nat → Nat) : Prog →
   | .store w _ o v k, i =>
     let l := reads n cell at' k i
     if (List.range n).any fun c => cellsOf n w o c && liveIn n cell k c then l ||| bitsE o ||| bitsE v else l
+  | .loadN _ o k, i => reads n cell at' k (i + 1) ||| bitsE o
+  | .storeN _ _ o v k, i => reads n cell at' k i ||| bitsE o ||| bitsE v
 
 def readAll (n : Nat) (cell : Nat → Nat → Bool) (ps : List (Prog × Nat)) : Nat → Array Nat
   | 0 => (ps.map fun _ => 0).toArray
