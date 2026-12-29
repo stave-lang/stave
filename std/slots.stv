@@ -64,8 +64,9 @@ impl<T> Slots<T> {
     }
 
     pub fn one(self, x: T) -> &mut T from self {
+        if self.room() == 0 { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
         let mut s = self;
-        if s.put(x).is_some() { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
+        let _ = s.put(x);
         let f = s.filled();
         return &mut f[f.len() - 1];
     }
