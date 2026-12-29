@@ -1,4 +1,4 @@
-import IrArms.Rules
+import IrArms.Bound
 set_option autoImplicit false
 
 namespace Ir.Scalar
@@ -611,6 +611,92 @@ def wholeRule : Rule where
         rw [hk, Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt lt]
         unfold IT.wrap; simp only [Bool.false_eq_true, false_and, ite_false]
         rw [rep_small small]
+      · cases h
+    · cases h
+
+def rim (T : Types) : Nat → Tm → Option Arms.Bound.Rim
+  | _, .int z => some (z, z)
+  | n + 1, t => Arms.Bound.shape T (rim T n) t
+  | _, _ => none
+
+theorem rim_spec : ∀ (n : Nat) (t : Tm), Arms.Bound.Told (rim T.types n t) (t.eval F T φ).toInt
+  | n, .int z => by cases n <;> exact Arms.Bound.told_some ⟨Int.le_refl _, Int.le_refl _⟩
+  | 0, .name _ | 0, .bool _ | 0, .word _ | 0, .cst _ | 0, .app .. | 0, .elem .. | 0, .off .. => Arms.Bound.told_none
+  | n + 1, .name _ | n + 1, .bool _ | n + 1, .word _ | n + 1, .cst _ | n + 1, .app .. | n + 1, .elem .. | n + 1, .off .. =>
+    fun r h => Arms.Bound.shape_spec (F := F) (φ := φ) (rim_spec n) _ r h
+
+def numeric (T : Types) : Tm → Bool
+  | .app (.cast c) u tys [_] => Arms.Bound.wraps c && T.plain (.cast c) u tys && (num T u).isSome
+  | .app (.arith o) u tys [_, _] => T.plain (.arith o) u tys && (num T u).isSome
+  | _ => false
+
+theorem numeric_spec {t : Tm} (h : numeric T.types t = true) : t.eval F T φ = .int (t.eval F T φ).toInt := by
+  unfold numeric at h
+  split at h
+  · rename_i c u tys a
+    simp only [Bool.and_eq_true, Option.isSome_iff_exists] at h
+    obtain ⟨⟨h1, h2⟩, ⟨s, w⟩, hn⟩ := h
+    obtain ⟨v, rfl, hv⟩ := num_key hn
+    rw [Tm.eval, got_plain h2 rfl]
+    cases c <;> simp only [Arms.Bound.wraps, Bool.false_eq_true] at h1 <;>
+      simp only [runScalar, Got.out, Tm.evals, List.getD_cons_zero, Option.getD_some, Cast.run, hv, Key.isInt, ite_true, Key.val, Key.it, int_toInt]
+  · rename_i o u tys a b
+    simp only [Bool.and_eq_true, Option.isSome_iff_exists] at h
+    obtain ⟨h2, ⟨s, w⟩, hn⟩ := h
+    obtain ⟨v, rfl, hv⟩ := num_key hn
+    rw [Tm.eval, got_plain h2 rfl]
+    simp only [runScalar, Option.getD_some, hv, Key.it, Tm.evals, List.getD_cons_zero, List.getD_cons_succ]
+    cases o.run ⟨s, w.bits⟩ (a.eval F T φ).toInt (b.eval F T φ).toInt <;> rfl
+  · cases h
+
+def maskRun (T : Tables) (op : Op) (ty : Option Ty) (tys : List (Option Ty)) (as : List Tm) : Option Tm :=
+  match op, num T.types ty, as with
+  | .total .and, some (s, w), [x, .int k] => match rim T.types 4 x with
+    | some r =>
+      let n := Nat.log2 r.2.toNat + 1
+      if T.types.plain (.total .and) ty tys && numeric T.types x && decide (0 ≤ r.1) && decide (r.2 < 2 ^ n) && (IT.mk s w.bits).fits r.2 && decide (n ≤ w.bits) &&
+          (IT.mk s w.bits).rep k % 2 ^ n == 2 ^ n - 1 then some x else none
+    | none => none
+  | _, _, _ => none
+
+def maskRule : Rule where
+  run := maskRun
+  sound {F T φ op ty tys as t} ht h := by
+    unfold maskRun at h
+    split at h
+    · rename_i s w x k hn
+      split at h
+      · rename_i r hr
+        dsimp only at h
+        split at h
+        · rename_i hp
+          cases h
+          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hp
+          obtain ⟨⟨⟨⟨⟨⟨p0, p1⟩, p2⟩, p3⟩, p4⟩, p5⟩, p6⟩ := hp
+          obtain ⟨r1, r2⟩ := rim_spec (F := F) (φ := φ) 4 _ r hr
+          rw [numeric_spec p1]
+          refine got_num (by rw [p0]; rfl) hn ?_
+          generalize hz : (Tm.eval F T φ _).toInt = z at r1 r2 ⊢
+          have z0 : 0 ≤ z := Int.le_trans p2 r1
+          obtain ⟨m, rfl⟩ := Int.eq_ofNat_of_zero_le z0
+          generalize Nat.log2 r.2.toNat + 1 = n at p3 p5 p6
+          have small : m < 2 ^ n := by
+            have : (m : Int) < 2 ^ n := Int.lt_of_le_of_lt r2 p3
+            exact_mod_cast this
+          have fit : (IT.mk s w.bits).fits (m : Int) = true := by
+            unfold IT.fits IT.lo IT.hi at p4 ⊢
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at p4 ⊢
+            cases s <;> simp only [Bool.false_eq_true, ite_true, ite_false] at p4 ⊢ <;> omega
+          simp only [Arms.eval, Total.int, int_toInt, Tm.eval, Option.some.injEq]
+          rw [rep_small (Nat.lt_of_lt_of_le small (Nat.pow_le_pow_right (by decide) p5)), show ∀ a b, Nat.land a b = a &&& b from fun _ _ => rfl]
+          have e : m &&& (IT.mk s w.bits).rep k = m := by
+            rw [← Nat.mod_eq_of_lt small]
+            rw [show ∀ n a b : Nat, a % 2 ^ n &&& b = a &&& b % 2 ^ n from fun n a b => by
+              apply Nat.eq_of_testBit_eq; intro i; simp only [Nat.testBit_and, Nat.testBit_mod_two_pow]; cases decide (i < n) <;> simp]
+            rw [p6, Nat.and_two_pow_sub_one_eq_mod]
+          rw [e]
+          exact wrap_same fit
+        · cases h
       · cases h
     · cases h
 

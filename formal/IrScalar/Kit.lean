@@ -7,7 +7,7 @@ namespace Ir.Scalar
 
 open Arms (floaty exact)
 
-def kit : Kit := { rules := selfRule :: amountRule :: rollRule :: fixedRule :: cutRule :: wholeRule :: Arms.rules, sures := Arms.sures, depth := 4 }
+def kit : Kit := { rules := selfRule :: amountRule :: rollRule :: fixedRule :: cutRule :: wholeRule :: maskRule :: Arms.rules, sures := Arms.allSures, depth := 4 }
 def search : Finder := lone (seek kit Arms.opts false)
 def softSearch : Finder := lone (seek kit Arms.opts true)
 

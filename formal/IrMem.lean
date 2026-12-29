@@ -6,5 +6,6 @@ import IrMem.SlotTried
 import IrMem.Tried
 import IrMem.Under
 import IrMem.LoadCases
+import IrMem.LoadTexts
 import IrMem.WordPlan
 import IrMem.WordTried

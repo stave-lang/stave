@@ -2,6 +2,7 @@ import IrText
 import IrRun
 import IrElide.Turned
 import IrGate.House
+import IrGate.Worded
 open Ir
 
 structure Opts where
@@ -17,6 +18,7 @@ structure Opts where
   held : Bool := false
   aimed : Bool := false
   housed : Bool := false
+  worded : Bool := false
   depth : Nat := 8388608
   files : Bool := false
   env : List String := []
@@ -37,6 +39,7 @@ def Opts.parse : List String → Opts → Opts
   | "--held" :: r, o => parse r { o with held := true }
   | "--aimed" :: r, o => parse r { o with aimed := true }
   | "--housed" :: r, o => parse r { o with housed := true }
+  | "--worded" :: r, o => parse r { o with worded := true }
   | "--avx" :: r, o => parse r { o with avx := true }
   | f :: r, o => if o.file == "" then parse r { o with file := f } else { o with args := f :: r }
 
@@ -98,7 +101,7 @@ def linear (o : Opts) (M : Module) (F : Fixed) (R : Chooser) (home : Setting) (w
 
 def main (argv : List String) : IO UInt32 := do
   let o := Opts.parse argv {}
-  if o.file == "" then IO.eprintln "irrun [--steps N] [--fill SEED] [--other SEED] [--nan SEED] [--copy-calls] [--depth BYTES] [--avx] [--types] [--held] [--aimed] [--housed] [--files] [--env NAME=VALUE] [--tables NAME] TEXT [ARGS..]"; return 2
+  if o.file == "" then IO.eprintln "irrun [--steps N] [--fill SEED] [--other SEED] [--nan SEED] [--copy-calls] [--depth BYTES] [--avx] [--types] [--held] [--aimed] [--housed] [--worded] [--files] [--env NAME=VALUE] [--tables NAME] TEXT [ARGS..]"; return 2
   let done := fun (r : String) => do IO.eprintln s!"irrun: {r}"; return (0 : UInt32)
   match Read.texts [← IO.FS.readBinFile o.file] with
   | .error w => done s!"unread {showWhy w}"
@@ -128,7 +131,14 @@ def main (argv : List String) : IO UInt32 := do
     let holding ← IO.mkRef (Holding.new M)
     let turning ← IO.mkRef (Elide.Turning.new M)
     let housing ← IO.mkRef (Gate.Housing.new M)
+    let num := numbering M.tab.target
+    let plan : Except String Opt.Word.Plan := if !o.worded then .error "" else match Opt.Word.planOf M M with
+      | .error w => .error (showWhy w)
+      | .ok P => (Gate.Worded.able M P).elim (.ok P) .error
+    let stops := match plan with | .ok P => Gate.Wording.stopsOf M P | .error _ => #[]
+    let wording ← IO.mkRef (none : Option Gate.Wording)
     let note := fun (s : State) => do
+      if o.worded then wording.modify (·.map (·.next s))
       if o.housed then housing.modify (·.next F M s)
       if o.held then holding.modify (·.next F M s)
       if o.aimed then turning.modify (·.next M s)
@@ -143,7 +153,18 @@ def main (argv : List String) : IO UInt32 := do
         IO.eprintln s!"irrun: aimed: {h.turned} indirect calls, {h.found.length} closed functions entered by one"
       if o.housed then
         for l in (← housing.get).told do IO.eprintln s!"irrun: {l}"
+      if o.worded then
+        let why := match plan with | .ok _ => "no function that stores or reads it was entered" | .error e => e
+        for l in ((← wording.get).map (·.told)).getD [Gate.Wording.idle why] do IO.eprintln s!"irrun: {l}"
+    let place := fun (s : State) => match plan with | .ok P => Gate.Worded.find F M P (stops.getD · false) s | .error _ => none
+    let put := fun (w : Option Word) => match plan, w with
+      | .ok P, some w => wording.set (some (Gate.Wording.new F M P num stops w))
+      | _, _ => pure ()
     if wasm then
+      if plan.toOption.isSome then
+        let first ← IO.mkRef (none : Option Word)
+        let _ ← linear o M F R home fun s => first.modify (· <|> place s)
+        put (← first.get)
       let r ← linear o M F R home note
       tell
       return ← done r
@@ -151,15 +172,23 @@ def main (argv : List String) : IO UInt32 := do
       | done "the entry does not start"
     let t0 ← IO.monoMsNow
     let watch : State → IO (Option String) :=
-      if o.held || o.aimed || o.housed then fun s => do note s; return if o.types then s.watch M else none
+      if o.held || o.aimed || o.housed || o.worded then fun s => do note s; return if o.types then s.watch M else none
       else if o.types then fun s => return s.watch M
       else fun _ => return none
+    if plan.toOption.isSome then
+      let first ← IO.mkRef (none : Option Word)
+      let still ← Host.new heapBase (UInt8.ofNat o.fill) o.avx o.files
+      let _ ← drive num F M R still.answer (fun s => do
+        let w := place s
+        first.set w
+        return w.map fun _ => "") s₀ o.steps 0 s₀ ⟨[], .here s₀⟩
+      put (← first.get)
     note s₀
     let answer := fun (o₁ : Ask) (as : List Val) (m : Mem) => do
       let r ← host.answer o₁ as m
       if o.housed then if let some a := r then housing.modify (·.answered M o₁ as m a)
       return r
-    let r ← drive (numbering M.tab.target) F M R answer watch s₀ o.steps 0 s₀ ⟨[], .here s₀⟩
+    let r ← drive num F M R answer watch s₀ o.steps 0 s₀ ⟨[], .here s₀⟩
     let t1 ← IO.monoMsNow
     tell
     let tail := fun (n : Nat) => s!"({n} steps, {t1 - t0} ms)"

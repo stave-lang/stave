@@ -1,4 +1,5 @@
 import IrLoops.Land
+import IrLoops.Wide
 set_option autoImplicit false
 
 namespace Ir.Loops
@@ -152,11 +153,11 @@ def early (J : Court) (x : Cfg) (c : Nat) : Option Cfg :=
       let r := x.out.reads J.A.tab x.tab b.args
       (settle J.rules J.depth J.A.tab r.1 r.2.1 b r.2.2 (x.out.typed J.A.tab b.args (mask J.A.tab.types b.args b.tys))).map fun r =>
         x.withOut (Arms.tidy J.aid J.A.tab.types b.res r)
-    else none
+    else block J x c b
   | _ => none
 
 theorem early_good (H : Fair J K) {c : Nat} (hs : early J x c = some x') (next : Good K x' k i true) :
-    Good K x (max (k + 1) (c + 2)) i o := by
+    Good K x (k + c + 4) i o := by
   intro φ f fs g n m sh
   unfold early at hs
   split at hs
@@ -170,7 +171,7 @@ theorem early_good (H : Fair J K) {c : Nat} (hs : early J x c = some x') (next :
       · rename_i y hy
         by_cases N : ∃ v, got K.W.toFixed K.A.tab b.op b.ty b.tys (inputs K.W.toFixed K.B g b) = .val v
         · obtain ⟨v, hv⟩ := N
-          refine Goal.at_least ?_ (Nat.le_max_left _ _)
+          refine Goal.at_least (k := k + 1) ?_ (by omega)
           refine Goal.on fun s t on => ?_
           simp only [Option.map_eq_some_iff] at hs
           obtain ⟨⟨tab', h'⟩, h1, h2⟩ := hs
@@ -181,9 +182,9 @@ theorem early_good (H : Fair J K) {c : Nat} (hs : early J x c = some x') (next :
           obtain ⟨χ, w⟩ := settle_spec q.grown.fit q.half hp q.grown.uptos q.grown.evals ty (e ▸ hv) h1
           refine Goal.pureOut (v := v) (sh.out.code.trans hb) hp (by rw [← H.sane.tab]; exact hv) ?_
           exact next χ f fs _ n m (h2 ▸ H.a ▸ sh.moveOut (tidy_moved H.good (d := b.res) (r := (tab', h')) (w.after_reads q)) rfl)
-        · exact (aheads_at H hp (fun v e => N ⟨v, e⟩) c hb hy hc i φ f fs n m sh).at_least (Nat.le_max_right _ _)
+        · exact (aheads_at H hp (fun v e => N ⟨v, e⟩) c hb hy hc i φ f fs n m sh).at_least (by omega)
       · cases hc
-    · cases hs
+    · exact block_good H (fun h => by cases h) hb hs next φ f fs g n m sh
   · cases hs
 
 end Ir.Loops

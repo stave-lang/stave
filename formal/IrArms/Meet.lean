@@ -225,25 +225,30 @@ def merge (w : Sides) (depth : Nat) (shA shB : Std.TreeMap Nat Seek.Shape) (d : 
   let m := m.facts w.S w.T
   { nodes := m.nodes, passed := m.passed, truth := m.truth, top := top, low := low, out := out, slots := slots, lays := d.lays }
 
-def arrive (s : Setup) (soft keen : Bool) (m : Memo) (x : Cfg) : Memo × Nat :=
+def allOf (m : Memo) (k : List Nat) : List Nat := ((m.index.getD (listKey k) []).filter (·.1 == k)).map (·.2)
+
+def arrive (s : Setup) (soft keen : Bool) (m : Memo) (x : Cfg) (many : Nat := 1) : Memo × Nat :=
   let key := keyOf x
   let rs : Aid := ⟨s.J.rules, soft⟩
   let T := s.J.A.tab
-  match m.find key with
-  | some k => match m.places[k]? with
-    | some (d, _) =>
-      if fits rs T d x then (m, k) else
-        let e := if keen then
-            merge ⟨d.tab, x.tab, rs, T, guess rs T d x, T.types.keys.findIdx? (· == .bool), ∅⟩ s.opts.keep s.shA s.shB d x
-          else join s.opts.keep s.shA s.shB d.tab d x
-        ({ m with places := m.places.set! k (e, none), todo := k :: m.todo }, k)
-    | none => (m, k)
-  | none =>
+  let ks := allOf m key
+  let fresh := fun (_ : Unit) =>
     let k := m.places.size
     let d := join s.opts.keep s.shA s.shB x.tab (raw x) x
     ({ m with
         places := m.places.push (d, none)
         index := m.index.insert (listKey key) ((key, k) :: m.index.getD (listKey key) [])
         todo := k :: m.todo }, k)
+  match ks.find? fun k => match m.places[k]? with | some (d, _) => fits rs T d x | none => false with
+  | some k => (m, k)
+  | none => if ks.length < many then fresh () else match ks with
+    | [] => fresh ()
+    | k :: _ => match m.places[k]? with
+      | some (d, _) =>
+        let e := if keen then
+            merge ⟨d.tab, x.tab, rs, T, guess rs T d x, T.types.keys.findIdx? (· == .bool), ∅⟩ s.opts.keep s.shA s.shB d x
+          else join s.opts.keep s.shA s.shB d.tab d x
+        ({ m with places := m.places.set! k (e, none), todo := k :: m.todo }, k)
+      | none => (m, k)
 
 end Ir.Arms

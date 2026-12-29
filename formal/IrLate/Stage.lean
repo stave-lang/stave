@@ -1,5 +1,5 @@
 import IrLate.Sound
-import IrLate.Seek
+import IrLate.Weave
 import IrElide.Wide
 import IrMem.Goals
 set_option autoImplicit false
@@ -33,28 +33,37 @@ def proves (loose : Bool) (A M : Module) (f : FnId) (ρ : Past) (p : Seek.Proof)
   p.cert.swaps.isEmpty && Elide.verify loose A M f f p.cert && (wide || p.cert.bare && p.eases.bare) &&
     (ρ.none || easily A (if loose then rowsOf M f else []) f ρ p.eases)
 
-def search (A M : Module) (f : FnId) (ρ : Past) (loose wide : Bool) : Except Why Seek.Proof :=
+def search (A M : Module) (f : FnId) (ρ : Past) (webs : List Web) (loose wide : Bool) : Except Why Seek.Proof :=
   let N := A.alone M f
   match A.body? f, N.body? f with
-  | some x, some y => Seek.find A N f (if loose then rowsOf M f else []) x y ρ wide
+  | some x, some y => (Seek.find A N f (if loose then rowsOf M f else []) x y ρ webs wide).map fun p => { p with eases := { p.eases with webs } }
   | _, _ => .error (.unsupported "a function that one of the texts lacks")
 
 def judged (A B : Module) (f : FnId) (wide : Bool) : Except Why Unit :=
   let ρ := changes A B f
-  let M := one B f ρ
   if (A.fn? f).isNone then .error (.unsupported "a function the first text lacks") else
-  match search A M f ρ false wide with
-  | .error w => .error w
-  | .ok p => if proves false A M f ρ p wide then .ok () else .error (.search 0 "the certificate that was found does not pass")
+  match search A (one B f ρ) f ρ [] false wide with
+  | .ok p => if proves false A (one B f ρ) f ρ p wide then .ok () else .error (.search 0 "the certificate that was found does not pass")
+  | .error w => match Weave.retry A (A.alone (one B f ⟨ρ.old, []⟩) f) f ρ with
+    | none => .error w
+    | some q => match search A (one B f q.1) f q.1 q.2 false wide with
+      | .ok p => if proves false A (one B f q.1) f q.1 p wide then .ok () else .error (.search 0 "the certificate that was found does not pass")
+      | .error w => .error w
 
 def loosely (A B : Module) (f : FnId) : Bool :=
   let ρ := changes A B f
-  let M := one B f ρ
-  (A.fn? f).isSome && match search A M f ρ true true with
-  | .error _ => false
-  | .ok p => proves true A M f ρ p true && match guardsOf A (A.alone M f) f with
+  (A.fn? f).isSome && ((match search A (one B f ρ) f ρ [] true true with
+    | .error _ => false
+    | .ok p => proves true A (one B f ρ) f ρ p true && match guardsOf A (A.alone (one B f ρ) f) f with
+      | none => false
+      | some gs => tight A (one B f ρ) f gs) ||
+    match Weave.retry A (A.alone (one B f ⟨ρ.old, []⟩) f) f ρ with
     | none => false
-    | some gs => tight A M f gs
+    | some q => match search A (one B f q.1) f q.1 q.2 true true with
+      | .error _ => false
+      | .ok p => proves true A (one B f q.1) f q.1 p true && match guardsOf A (A.alone (one B f q.1) f) f with
+        | none => false
+        | some gs => tight A (one B f q.1) f gs)
 
 def okay (A B : Module) (f : FnId) : Bool := (judged A B f false).toBool || (judged A B f true).toBool
 
@@ -68,6 +77,51 @@ def given (A B : Module) (f : FnId) : List Assumption :=
   if A.head? f = B.head? f ∧ A.body? f = B.body? f then [] else if lax A B f then [held, aimed]
     else if (judged A B f false).toBool then [] else [held]
 
+def judgedBy (A B : Module) (f : FnId) (wide : Bool) (ρ : Past) (r : Thunk (Option (Past × List Web))) : Except Why Unit :=
+  if (A.fn? f).isNone then .error (.unsupported "a function the first text lacks") else
+  match search A (one B f ρ) f ρ [] false wide with
+  | .ok p => if proves false A (one B f ρ) f ρ p wide then .ok () else .error (.search 0 "the certificate that was found does not pass")
+  | .error w => match r.get with
+    | none => .error w
+    | some q => match search A (one B f q.1) f q.1 q.2 false wide with
+      | .ok p => if proves false A (one B f q.1) f q.1 p wide then .ok () else .error (.search 0 "the certificate that was found does not pass")
+      | .error w => .error w
+
+def looselyBy (A B : Module) (f : FnId) (ρ : Past) (r : Thunk (Option (Past × List Web))) : Bool :=
+  (A.fn? f).isSome && ((match search A (one B f ρ) f ρ [] true true with
+    | .error _ => false
+    | .ok p => proves true A (one B f ρ) f ρ p true && match guardsOf A (A.alone (one B f ρ) f) f with
+      | none => false
+      | some gs => tight A (one B f ρ) f gs) ||
+    match r.get with
+    | none => false
+    | some q => match search A (one B f q.1) f q.1 q.2 true true with
+      | .error _ => false
+      | .ok p => proves true A (one B f q.1) f q.1 p true && match guardsOf A (A.alone (one B f q.1) f) f with
+        | none => false
+        | some gs => tight A (one B f q.1) f gs)
+
+def checkOnce : Check := fun A B f =>
+  let ρ := changes A B f
+  let r : Thunk (Option (Past × List Web)) := .mk fun _ => Weave.retry A (A.alone (one B f ⟨ρ.old, []⟩) f) f ρ
+  match judgedBy A B f false ρ r with
+  | .ok _ => .ok ()
+  | .error w => if (judgedBy A B f true ρ r).toBool || looselyBy A B f ρ r then .ok () else .error w
+
+@[csimp] theorem check_once : @check = @checkOnce := by
+  funext A B f
+  unfold check checkOnce judged judgedBy loosely looselyBy
+  rfl
+
+def givenOnce (A B : Module) (f : FnId) : List Assumption :=
+  if A.head? f = B.head? f ∧ A.body? f = B.body? f then [] else if (judged A B f false).toBool then []
+    else if (A.fn? f).isSome && decide (A.body? f ≠ B.body? f) && !(judged A B f true).toBool then [held, aimed] else [held]
+
+@[csimp] theorem given_once : @given = @givenOnce := by
+  funext A B f
+  unfold given givenOnce lax okay
+  cases (judged A B f false).toBool <;> simp
+
 def needy (A B : Module) : Bool := (List.range (max A.fns.size B.fns.size)).any fun f => !(given A B f).isEmpty
 
 def inner (A B : Module) (f : FnId) : Bool := !begins A f && needy A B
@@ -75,7 +129,55 @@ def inner (A B : Module) (f : FnId) : Bool := !begins A f && needy A B
 section
 variable {Z : Starts} {W : World} {A B : Module} {f : FnId}
 
-def moved (A B : Module) (f : FnId) : Past := if A.body? f = B.body? f then {} else changes A B f
+theorem judged_good {wide : Bool} (h : judged A B f wide = .ok ()) : (A.fn? f).isSome = true ∧ ∃ ρ p, proves false A (one B f ρ) f ρ p wide = true := by
+  unfold judged at h
+  dsimp only at h
+  split at h
+  · cases h
+  · rename_i has
+    refine ⟨Option.isSome_iff_ne_none.mpr fun e => has (by rw [e]; rfl), ?_⟩
+    split at h
+    · split at h
+      · rename_i hv; exact ⟨_, _, hv⟩
+      · cases h
+    · split at h
+      · cases h
+      · split at h
+        · split at h
+          · rename_i hv; exact ⟨_, _, hv⟩
+          · cases h
+        · cases h
+
+theorem loosely_good (h : loosely A B f = true) : (A.fn? f).isSome = true ∧
+    ∃ ρ p gs, proves true A (one B f ρ) f ρ p true = true ∧ tight A (one B f ρ) f gs = true := by
+  unfold loosely at h
+  dsimp only at h
+  rw [Bool.and_eq_true, Bool.or_eq_true] at h
+  refine ⟨h.1, ?_⟩
+  rcases h.2 with h | h
+  · split at h
+    · cases h
+    · rw [Bool.and_eq_true] at h
+      obtain ⟨hv, h⟩ := h
+      split at h
+      · cases h
+      · exact ⟨_, _, _, hv, h⟩
+  · split at h
+    · cases h
+    · split at h
+      · cases h
+      · rw [Bool.and_eq_true] at h
+        obtain ⟨hv, h⟩ := h
+        split at h
+        · cases h
+        · exact ⟨_, _, _, hv, h⟩
+
+open Classical in
+noncomputable def moved (A B : Module) (f : FnId) : Past :=
+  if A.body? f = B.body? f then {} else
+  if h : judged A B f false = .ok () then (judged_good h).2.choose else
+  if h : judged A B f true = .ok () then (judged_good h).2.choose else
+  if h : loosely A B f = true then (loosely_good h).2.choose else {}
 
 theorem proves_ok (hA : Fine W A) {I : FnId → Bool} {M N : Module} {loose wide : Bool} {ρ : Past} {p : Seek.Proof} (like : Alike M N f) (has : (A.fn? f).isSome = true)
     (hI : I f = loose) (h : proves loose A M f ρ p wide = true) (hw : wide = true → Steady Z W A) :
@@ -96,7 +198,34 @@ theorem proves_ok (hA : Fine W A) {I : FnId → Bool} {M N : Module} {loose wide
       cases loose <;> rfl
     rw [e]; exact owed
 
-theorem moved_eq (h : A.body? f ≠ B.body? f) : moved A B f = changes A B f := ite_eq_right h
+theorem moved_plain (ne : A.body? f ≠ B.body? f) (h : judged A B f false = .ok ()) : ∃ p, proves false A (one B f (moved A B f)) f (moved A B f) p false = true := by
+  have e : moved A B f = (judged_good h).2.choose := by
+    unfold moved
+    rw [ite_eq_right ne]
+    split
+    · rfl
+    · rename_i n; exact absurd h n
+  rw [e]; exact (judged_good h).2.choose_spec
+
+theorem moved_wide (ne : A.body? f ≠ B.body? f) (h0 : judged A B f false ≠ .ok ()) (h : judged A B f true = .ok ()) :
+    ∃ p, proves false A (one B f (moved A B f)) f (moved A B f) p true = true := by
+  have e : moved A B f = (judged_good h).2.choose := by
+    unfold moved
+    rw [ite_eq_right ne]
+    split
+    · rename_i n; exact absurd n h0
+    · rfl
+  rw [e]; exact (judged_good h).2.choose_spec
+
+theorem moved_lax (ne : A.body? f ≠ B.body? f) (h0 : judged A B f false ≠ .ok ()) (h1 : judged A B f true ≠ .ok ()) (h : loosely A B f = true) :
+    ∃ p gs, proves true A (one B f (moved A B f)) f (moved A B f) p true = true ∧ tight A (one B f (moved A B f)) f gs = true := by
+  have e : moved A B f = (loosely_good h).2.choose := by
+    unfold moved
+    rw [ite_eq_right ne]
+    split
+    · rename_i n; exact absurd n h0
+    · rfl
+  rw [e]; exact (loosely_good h).2.choose_spec
 
 theorem soft_same {I : FnId → Bool} {M : Module} (h : A.body? f = B.body? f) : Soft I Z W A M (moved A B f) f := by
   intro s fr a _ _ _ _ _
@@ -104,43 +233,24 @@ theorem soft_same {I : FnId → Bool} {M : Module} (h : A.body? f = B.body? f) :
   exact ⟨fun r p t _ hs => by simp at hs, fun _ hd => by cases hd⟩
 
 theorem judged_done (hA : Fine W A) {I : FnId → Bool} {wide : Bool} (ne : A.body? f ≠ B.body? f) (hI : I f = false) (h : judged A B f wide = .ok ())
-    (hw : wide = true → Steady Z W A) : Done I Z W A B (moved A B) f ∧ Soft I Z W A (over B (moved A B)) (moved A B f) f := by
-  unfold judged at h
-  dsimp only at h
-  split at h
-  · cases h
-  · rename_i has
-    split at h
-    · cases h
-    · rename_i p _
-      split at h
-      · rename_i hv
-        have like : Alike (one B f (changes A B f)) (over B (moved A B)) f := by
-          have := one_alike (B := B) (σ := moved A B) f
-          rwa [moved_eq ne] at this
-        obtain ⟨⟨x, y, bs, S⟩, soft⟩ := proves_ok (Z := Z) (hA := hA) (W := W) (I := I) like (Option.isSome_iff_ne_none.mpr fun e => has (by rw [e]; rfl)) hI hv hw
-        exact ⟨.shown hI S, moved_eq ne ▸ soft⟩
-      · cases h
+    (hw : wide = true → Steady Z W A ∧ judged A B f false ≠ .ok ()) : Done I Z W A B (moved A B) f ∧ Soft I Z W A (over B (moved A B)) (moved A B f) f := by
+  have has := (judged_good h).1
+  have like : Alike (one B f (moved A B f)) (over B (moved A B)) f := one_alike (B := B) (σ := moved A B) f
+  obtain ⟨p, hv⟩ : ∃ p, proves false A (one B f (moved A B f)) f (moved A B f) p wide = true := by
+    cases wide with
+    | false => exact moved_plain ne h
+    | true => exact moved_wide ne (hw rfl).2 h
+  obtain ⟨⟨x, y, bs, S⟩, soft⟩ := proves_ok (Z := Z) (hA := hA) (W := W) (I := I) like has hI hv fun e => (hw e).1
+  exact ⟨.shown hI S, soft⟩
 
-theorem lax_done {I : FnId → Bool} (hA : Fine W A) (ne : A.body? f ≠ B.body? f) (hI : I f = true) (h : loosely A B f = true) (hw : Steady Z W A) :
+theorem lax_done {I : FnId → Bool} (hA : Fine W A) (ne : A.body? f ≠ B.body? f) (hI : I f = true) (h0 : judged A B f false ≠ .ok ())
+    (h1 : judged A B f true ≠ .ok ()) (h : loosely A B f = true) (hw : Steady Z W A) :
     Done I Z W A B (moved A B) f ∧ Soft I Z W A (over B (moved A B)) (moved A B f) f := by
-  unfold loosely at h
-  dsimp only at h
-  simp only [Bool.and_eq_true] at h
-  obtain ⟨has, h⟩ := h
-  split at h
-  · cases h
-  · rename_i p _
-    simp only [Bool.and_eq_true] at h
-    obtain ⟨hv, h⟩ := h
-    split at h
-    · cases h
-    · have like : Alike (one B f (changes A B f)) (over B (moved A B)) f := by
-        have := one_alike (B := B) (σ := moved A B) f
-        rwa [moved_eq ne] at this
-      obtain ⟨⟨x, y, bs, S⟩, soft⟩ := proves_ok (Z := Z) (hA := hA) (W := W) (I := I) like has hI hv fun _ => hw
-      obtain ⟨h6, h7⟩ := tight_ok hA hw (tight_alike like h)
-      exact ⟨.lax hI S h6 h7, moved_eq ne ▸ soft⟩
+  have like : Alike (one B f (moved A B f)) (over B (moved A B)) f := one_alike (B := B) (σ := moved A B) f
+  obtain ⟨p, gs, hv, ht⟩ := moved_lax ne h0 h1 h
+  obtain ⟨⟨x, y, bs, S⟩, soft⟩ := proves_ok (Z := Z) (hA := hA) (W := W) (I := I) like (loosely_good h).1 hI hv fun _ => hw
+  obtain ⟨h6, h7⟩ := tight_ok hA hw (tight_alike like ht)
+  exact ⟨.lax hI S h6 h7, soft⟩
 
 theorem check_has (h : check A B f = .ok ()) : (A.fn? f).isSome = true := by
   refine Classical.byContradiction fun e => ?_
@@ -177,14 +287,14 @@ theorem done_wide (hw : Steady Z W A) (hA : Fine W A) (h : Pairwise check A B) (
     · rename_i u h3
       exact judged_done hA (wide := false) ne (by simp [lax, okay, h3, Except.toBool]) h3 fun e => by cases e
     · split at k
-      · rename_i w h5 h3
+      · rename_i w h3 h5
         cases h4 : judged A B f true with
-        | ok u => exact judged_done hA (wide := true) ne (by simp [lax, okay, h4, Except.toBool]) h4 fun _ => hw
+        | ok u => exact judged_done hA (wide := true) ne (by simp [lax, okay, h4, Except.toBool]) h4 fun _ => ⟨hw, by rw [h3]; nofun⟩
         | error w =>
-          have hl : loosely A B f = true := by simpa [h4, Except.toBool] using h3
+          have hl : loosely A B f = true := by simpa [h4, Except.toBool] using h5
           have has : (A.fn? f).isSome = true := by
             unfold loosely at hl; simp only [Bool.and_eq_true] at hl; exact hl.1
-          exact lax_done hA ne (by simp [lax, okay, h4, h5, has, ne, Except.toBool]) hl hw
+          exact lax_done hA ne (by simp [lax, okay, h4, h3, has, ne, Except.toBool]) (by rw [h3]; nofun) (by rw [h4]; nofun) hl hw
       · cases k
 
 theorem done_plain (hA : Fine W A) (h : Pairwise check A B) (none : ∀ f, given A B f = []) (f : FnId) :

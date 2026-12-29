@@ -47,7 +47,7 @@ def solo (rs : List Rule) (ss : List Sure) (depth : Nat) (T : Tables) (tab : Tab
   if a.op.pure then
     let r := h.reads T tab a.args
     let ty := h.typed T a.args (mask T.types a.args a.tys)
-    if r.1.clear (T := T) rs ss depth a.op a.ty a.tys r.2.2 ty || r.1.seen (T := T) a.op a.ty a.tys r.2.2 then
+    if r.1.seen (T := T) a.op a.ty a.tys r.2.2 || r.1.clear (T := T) rs ss depth (ownOf (r.2.1.owned T.types)) a.op a.ty a.tys r.2.2 ty then
       settle rs depth T r.1 r.2.1 a r.2.2 ty
     else none
   else none
@@ -83,9 +83,9 @@ theorem solo_spec {rs : List Rule} {ss : List Sure} {depth : Nat} {a : Inst} (ht
       have hv : ∃ v, got F T a.op a.ty a.tys (a.args.map (opnd F T f.env)) = .val v := by
         rw [Bool.or_eq_true] at hk
         rcases hk with h1 | h1
-        · obtain ⟨v, hv⟩ := clear_spec g.grown.fit g.grown.uptos (fun h => by rw [g.grown.evals]; exact ty h) h1
-          exact ⟨v, by rw [g.grown.evals] at hv; exact hv⟩
         · obtain ⟨v, hv⟩ := seen_spec g.grown.fit h1
+          exact ⟨v, by rw [g.grown.evals] at hv; exact hv⟩
+        · obtain ⟨v, hv⟩ := clear_spec g.grown.fit (own_spec g.half hf hT) g.grown.uptos (fun h => by rw [g.grown.evals]; exact ty h) h1
           exact ⟨v, by rw [g.grown.evals] at hv; exact hv⟩
       obtain ⟨v, hv⟩ := hv
       obtain ⟨χ, m⟩ := settle_spec g.grown.fit g.half hp g.grown.uptos g.grown.evals ty hv hs

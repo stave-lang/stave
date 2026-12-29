@@ -476,15 +476,18 @@ theorem node_spec {rs : List Rule} {depth : Nat} (h : Fit F T tab φ) {op : Op} 
       · exact raw
     · exact raw
 
+def Vouched (φ : Nat → Val) (own : Nat → Option IT) : Prop := ∀ i t, own i = some t → t.fits (φ i).toInt = true
+
 structure _root_.Ir.Sure where
-  run : Tables → Tab → Op → Option Ty → List (Option Ty) → List Tm → Bool
-  sound : ∀ {F : Fixed} {T : Tables} {tab : Tab} {φ : Nat → Val} {op : Op} {ty : Option Ty} {tys : List (Option Ty)} {as : List Tm},
-    Fit F T tab φ → Tm.uptos tab.size as = true → Typed T tys (Tm.evals F T φ as) → run T tab op ty tys as = true →
+  run : Tables → Tab → (Nat → Option IT) → Op → Option Ty → List (Option Ty) → List Tm → Bool
+  sound : ∀ {F : Fixed} {T : Tables} {tab : Tab} {φ : Nat → Val} {own : Nat → Option IT} {op : Op} {ty : Option Ty} {tys : List (Option Ty)}
+    {as : List Tm}, Fit F T tab φ → Vouched φ own → Tm.uptos tab.size as = true → Typed T tys (Tm.evals F T φ as) →
+    run T tab own op ty tys as = true →
     ∃ v, got F T op ty tys (Tm.evals F T φ as) = .val v
 
 def _root_.Ir.Sure.certain : Sure where
-  run T _ op _ tys as := Ir.certain T op tys as
-  sound _ _ ht h := by obtain ⟨v, hv⟩ := certain_sound h ht; exact ⟨some v, hv⟩
+  run T _ _ op _ tys as := Ir.certain T op tys as
+  sound _ _ _ ht h := by obtain ⟨v, hv⟩ := certain_sound h ht; exact ⟨some v, hv⟩
 
 theorem got_bounds {a b : Int} (h : a < b) (F : Fixed) (T : Tables) (ty : Option Ty) (tys : List (Option Ty)) :
     got F T .checkBounds ty tys [.int a, .int b] = .val none := by
@@ -494,27 +497,27 @@ theorem got_bounds {a b : Int} (h : a < b) (F : Fixed) (T : Tables) (ty : Option
   rw [e, ite_eq_left h]
 
 def _root_.Ir.Sure.bounds : Sure where
-  run _ _ op _ _ as := match op, as with | .checkBounds, [.int a, .int b] => decide (a < b) | _, _ => false
-  sound _ _ _ h := by
+  run _ _ _ op _ _ as := match op, as with | .checkBounds, [.int a, .int b] => decide (a < b) | _, _ => false
+  sound _ _ _ _ h := by
     split at h
     · exact ⟨none, got_bounds (of_decide_eq_true h) _ _ _ _⟩
     · cases h
 
 def _root_.Ir.baseSures : List Sure := [Sure.certain, Sure.bounds]
 
-def clear (rs : List Rule) (ss : List Sure) (depth : Nat) (tab : Tab) (op : Op) (ty : Option Ty) (tys : List (Option Ty))
-    (as : List Tm) (typed : Bool) : Bool :=
-  typed && (ss.any (·.run T tab op ty tys as) || (rewrite rs T op ty tys (tab.peek depth as)).isSome)
+def clear (rs : List Rule) (ss : List Sure) (depth : Nat) (tab : Tab) (own : Nat → Option IT) (op : Op) (ty : Option Ty)
+    (tys : List (Option Ty)) (as : List Tm) (typed : Bool) : Bool :=
+  typed && (ss.any (·.run T tab own op ty tys as) || (rewrite rs T op ty tys (tab.peek depth as)).isSome)
 
-theorem clear_spec {rs : List Rule} {ss : List Sure} {depth : Nat} (h : Fit F T tab φ) {op : Op} {ty : Option Ty}
-    {tys : List (Option Ty)} {as : List Tm} {typed : Bool} (ha : Tm.uptos tab.size as = true)
-    (ht : typed = true → Typed T tys (Tm.evals F T φ as)) (hc : tab.clear (T := T) rs ss depth op ty tys as typed = true) :
+theorem clear_spec {rs : List Rule} {ss : List Sure} {depth : Nat} {own : Nat → Option IT} (h : Fit F T tab φ) (hw : Vouched φ own) {op : Op}
+    {ty : Option Ty} {tys : List (Option Ty)} {as : List Tm} {typed : Bool} (ha : Tm.uptos tab.size as = true)
+    (ht : typed = true → Typed T tys (Tm.evals F T φ as)) (hc : tab.clear (T := T) rs ss depth own op ty tys as typed = true) :
     ∃ v, got F T op ty tys (Tm.evals F T φ as) = .val v := by
   unfold clear at hc
   rw [Bool.and_eq_true, Bool.or_eq_true] at hc
   obtain ⟨h1, h2 | h2⟩ := hc
   · obtain ⟨s, _, hs⟩ := List.any_eq_true.mp h2
-    exact s.sound h ha (ht h1) hs
+    exact s.sound h hw ha (ht h1) hs
   · obtain ⟨t, e⟩ := Option.isSome_iff_exists.mp h2
     obtain ⟨p1, _⟩ := peek_spec h depth as ha
     have := rewrite_sound (F := F) (φ := φ) (by rw [p1]; exact ht h1) e

@@ -128,33 +128,42 @@ def pinUp (ns : List Note) (mk : Ir.Place → Cfg → Ir.Place) (d : Ir.Place) (
   let e := mk { d with slots := d.slots ++ a } { x with slots := b.foldl (fun s p => s.insert p.1 p.2) x.slots }
   { e with slots := e.slots.filter (·.1 < pins), top := { e.top with env := e.top.env ++ (e.slots.filter (pins ≤ ·.1)).map fun p => (p.1 - pins, p.2) } }
 
-def arrive (help : Help) (s : Setup) (soft keen : Bool) (m : Memo) (x : Sit) : Memo × Nat :=
+def Memo.all (m : Memo) (k : List Nat) : List Nat := ((m.index.getD (listKey k) []).filter (·.1 == k)).map (·.2)
+
+def settled (T : Types) (tab : Tab) (k : Know) : Know :=
+  if T.key k.ty == .bool then match k.val.bind tab.truthOf with | some b => { k with val := some (.bool b) } | none => k else k
+
+def arrive (help : Help) (s : Setup) (soft keen : Bool) (m : Memo) (x : Sit) (many : Nat := 1) : Memo × Nat :=
   let ns := help.pin x.top
   let known := if ns.isEmpty then [] else help.more x.toCfg
   let known := known.map fun k => { k with place := norm s.J.A.tab.types x.tab 8 k.place }
   let x := if known.isEmpty then x else { x with facts := x.facts.filter fun k => !(known.any fun q => q.ty == k.ty && q.place.same k.place) }
+  let x := { x with facts := x.facts.map (settled s.J.A.tab.types x.tab) }
   let key := keyOf x.toCfg
   let rs : Arms.Aid := ⟨s.J.rules, soft⟩
   let T := s.J.A.tab
   let m := { m with work := m.work + x.facts.length * x.facts.length }
-  match m.find key with
-  | some k => match m.places[k]? with
-    | some (d, _) =>
-      if fits rs T d x then (m, k) else
-        let σ := Arms.image (Arms.guess rs T d.place x.toCfg)
-        let pairs := d.facts.filterMap (pairUp T.types x σ)
-        let mk := fun (d : Ir.Place) (x : Cfg) => if keen then
-            Arms.merge ⟨d.tab, x.tab, rs, T, Arms.guess rs T d x, T.types.keys.findIdx? (· == .bool), ∅⟩ s.opts.keep s.shA s.shB d x
-          else join s.opts.keep s.shA s.shB d.tab d x
-        ({ m with places := m.places.set! k (together (pinUp ns mk) T.types d.place x.toCfg 6 pairs, none), todo := k :: m.todo }, k)
-    | none => (m, k)
-  | none =>
+  let ks := m.all key
+  let fresh := fun (_ : Unit) =>
     let k := m.places.size
     let d := together (pinUp ns fun d y => join s.opts.keep s.shA s.shB x.tab d y) T.types (raw x.toCfg) x.toCfg 6 ((thin T.types x.facts []).map fun k => (k, k))
     ({ m with
         places := m.places.push (d, none)
         index := m.index.insert (listKey key) ((key, k) :: m.index.getD (listKey key) [])
         todo := k :: m.todo }, k)
+  match ks.find? fun k => match m.places[k]? with | some (d, _) => fits rs T d x | none => false with
+  | some k => (m, k)
+  | none => if ks.length < many then fresh () else match ks with
+    | [] => fresh ()
+    | k :: _ => match m.places[k]? with
+      | some (d, _) =>
+        let σ := Arms.image (Arms.guess rs T d.place x.toCfg)
+        let pairs := d.facts.filterMap (pairUp T.types x σ)
+        let mk := fun (d : Ir.Place) (x : Cfg) => if keen then
+            Arms.merge ⟨d.tab, x.tab, rs, T, Arms.guess rs T d x, T.types.keys.findIdx? (· == .bool), ∅⟩ s.opts.keep s.shA s.shB d x
+          else join s.opts.keep s.shA s.shB d.tab d x
+        ({ m with places := m.places.set! k (together (pinUp ns mk) T.types d.place x.toCfg 6 pairs, none), todo := k :: m.todo }, k)
+      | none => (m, k)
 
 def tests (s : Arms.Plan) (x : Sit) (h : Half) : Option Next := (Arms.tests s x.toCfg h).map (lift x.facts)
 def forks (s : Arms.Plan) (x : Sit) : Option Next := (Arms.forks s x.toCfg).map (lift x.facts)
@@ -280,7 +289,7 @@ def trail (help : Help) (s : Arms.Plan) : Nat → Memo → Alone → Sit → Boo
       let q ← trail help s n r.1 w z mid i o
       return (q.1, wrap r.2 q.2)
     | .done t => .ok (m, t)
-    | .land wrap y => let r := arrive help s.toSetup s.soft s.manner.keen m y; .ok (r.1, wrap r.2)
+    | .land wrap y => let r := arrive help s.toSetup s.soft s.manner.keen m y s.manner.many; .ok (r.1, wrap r.2)
     | .stuck => .error (apart x.toCfg "no step fits")
 
 def settle (s : Arms.Plan) (help : Help) : Nat → Memo → Except Why Memo
@@ -326,10 +335,11 @@ def weight (M : Module) (f : FnId) : Nat := ((M.body? f).getD #[]).foldl (fun n 
 
 def frugal (opts : Options) (n : Nat) : Options := { opts with steps := min opts.steps (2000 + 40 * n) }
 
-def orders (n : Nat) : List Arms.Manner := if n ≤ 4000 then [{ keen := true, thru := true }] else []
+def orders (n : Nat) : List Arms.Manner :=
+  if n ≤ 4000 then [{ keen := true, thru := true }, { many := 4 }, { keen := true, thru := true, many := 4 }, { far := true, over := true, many := 4 }] else []
 
 def spentOn (n : Nat) : Why → Why
-  | .search b m => .search b s!"{m}; ways to search tried: {(orders n).length + 1}"
+  | .search b m => .search b s!"{m}; ways to search tried: {2 * ((orders n).length + 1)}"
   | w => w
 
 def crowd : Nat := 2000000
@@ -346,8 +356,11 @@ def seek (kit : Kit) (opts : Options) (A B : Module) (f : FnId) : Except Why Cer
   | none =>
   let help := helped (gift A B f) A f
   let opts := frugal opts n
-  match seekIn kit opts help {} A B f with
+  let lean := { kit with sures := Arms.sures }
+  match seekIn lean opts help {} A B f with
   | .ok c => .ok c
-  | .error w => (tries kit opts help A B f w (orders n)).mapError (spentOn n)
+  | .error w => match tries lean opts help A B f w (orders n) with
+    | .ok c => .ok c
+    | .error w => (tries kit opts help A B f w ({} :: orders n)).mapError (spentOn n)
 
 end Ir.Opt.Load

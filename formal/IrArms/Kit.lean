@@ -3,7 +3,7 @@ set_option autoImplicit false
 
 namespace Ir.Arms
 
-def kit : Kit := { rules := rules, sures := sures }
+def kit : Kit := { rules := rules, sures := allSures }
 def opts : Seek.Options := { keep := 6 }
 def search : Search := seek kit opts false
 def softSearch : Search := seek kit opts true

@@ -21,6 +21,8 @@ def getterOf (M : Module) (q : FnId) : Option Getter := do
   let .val p := last.args.headD (.ty 0) | none
   return ⟨first, rest.dropLast, last, p, ← last.res⟩
 
+def wrapped (z : Int) : Nat := (z % 2 ^ 64).toNat
+
 def stepMark (T : Types) (thread : Option Nat) (m : Marks) (i : Inst) : Option Nat :=
   let arg := match i.args.headD (.ty 0) with | .val v => m[v]? | _ => none
   match i.op with
@@ -30,9 +32,10 @@ def stepMark (T : Types) (thread : Option Nat) (m : Marks) (i : Inst) : Option N
     | none => match thread, i.ty.map T.key with
       | some t, some (.ref _ u) | some t, some (.ptr _ u) => if t == u then some 0 else none
       | _, _ => none
-  | .total .addWrap => match arg, i.args.getD 1 (.ty 0) with | some a, .int z _ => some (a + z.toNat) | _, _ => none
+  | .total .addWrap => match arg, i.args.getD 1 (.ty 0) with | some a, .int z _ => some (wrapped (a + z)) | _, _ => none
+  | .total .subWrap => match arg, i.args.getD 1 (.ty 0) with | some a, .int z _ => some (wrapped (a - z)) | _, _ => none
   | .addrField k => match arg with
-    | some a => some (a + T.offset ((i.tys.getD 0 none).getD 0) 0 k)
+    | some a => some (wrapped (a + T.offset ((i.tys.getD 0 none).getD 0) 0 k))
     | none => match thread, i.tys.getD 0 none with
       | some t, some u => if T.pointee u == t && T.key u != T.key t then some (T.offset u 0 k) else none
       | _, _ => none
@@ -96,20 +99,17 @@ def markAll (M : Module) (thread : Option Nat) : Array Marks := Id.run do
   return st.marks
 
 def namesIn (T : Types) (off : Nat) (m : Marks) (bs : Array Block) : List Vid := Id.run do
+  let word : Word := BitVec.ofNat 64 off
   let mut out : List Vid := []
   for (v, a) in m.toList do
-    if off ≤ a && a < off + 4 then out := v :: out
+    if laps word (BitVec.ofNat 64 a) 0 then out := v :: out
   for b in bs do
     for i in b.insts do
-      let size := match i.op with
-        | .load => (T.lay (i.ty.getD 0)).size
-        | .store | .storeStream => (T.lay (T.pointee ((i.tys.getD 0 none).getD 0))).size
-        | .copyBytes | .fillBytes => 1000000
-        | _ => 0
+      let size := spanOf T i
       for a in i.args do
         match a with
         | .val v => match m[v]? with
-          | some s => if s < off + 4 && off < s + size && !out.contains v then out := v :: out
+          | some s => if laps word (BitVec.ofNat 64 s) size && !out.contains v then out := v :: out
           | none => pure ()
         | _ => pure ()
   return out
@@ -154,31 +154,91 @@ def pairArgs (s : Pairing) (as bs : List Opnd) : Pairing :=
     | (.val v, .int z t) => if s.1.getD v (.val 0) == .ty 0 then (s.1.setIfInBounds v (.int z t), s.2) else s
     | _ => s) s
 
-def pairInsts (P : Plan) (s : Pairing) : Nat → List Inst → List Inst → Pairing
+def Plan.nears (P : Plan) (q : FnId) (i : Inst) : Bool :=
+  fading i.op && match i.args with | .val a :: _ => (P.spot q a).isSome | _ => false
+
+def alike (s : Pairing) (i j : Inst) : Bool :=
+  i.op == j.op && i.ty == j.ty && i.tys == j.tys && i.args.length == j.args.length && (i.args.zip j.args).all fun p => match p with
+    | (.val v, b) => s.1.getD v (.val 0) == b
+    | (a, b) => a == b
+
+def pairInsts (P : Plan) (q : FnId) (s : Pairing) : Nat → List Inst → List Inst → Pairing
   | 0, _, _ => s
-  | n + 1, i :: la, lb =>
-    if (P.call? i).isSome then pairInsts P s n la lb else
+  | n + 1, i0 :: la, lb =>
+    let i := heard (P.hear q) i0
+    if (P.call? i).isSome then pairInsts P q s n la lb else
     match lb with
     | j :: lb' =>
-      if (P.call? j).isSome then pairInsts P s n (i :: la) lb' else
-      if P.isGet i && !P.isGet j then pairInsts P s n la lb else
+      if (P.call? j).isSome then pairInsts P q s n (i :: la) lb' else
+      if P.isGet i && !P.isGet j || P.nears q i && !alike s i j then pairInsts P q s n la lb else
       let s := match i.res, j.res with | some v, some r => pairVal s v r | _, _ => s
-      pairInsts P (pairArgs s i.args j.args) n la lb'
+      pairInsts P q (pairArgs s i.args j.args) n la lb'
     | [] => s
   | _ + 1, [], _ => s
 
 def termArgs (e : Term) : List Opnd :=
   (match e with | .cbr c _ _ => [c] | .switch c _ _ => [c] | .ret (some o) => [o] | _ => []) ++ (goals e).flatMap (·.args)
 
+def passed (y : Array Block) (t : Target) : Target :=
+  match t.args, y[t.blk]? with
+  | [], some e => match e.params, e.insts.isEmpty, e.term with
+    | [], true, .br u => u
+    | _, _, _ => t
+  | _, _ => t
+
+def passedBy (x : Term) (y : Array Block) (e : Term) : Term :=
+  let one (t u : Target) : Target := if t.blk == u.blk then u else passed y u
+  match x, e with
+  | .br t, .br u => .br (one t u)
+  | .cbr _ t s, .cbr c u v => .cbr c (one t u) (one s v)
+  | .switch _ cs t, .switch c ds u => .switch c ((cs.zip ds).map fun p => (p.2.1, one p.1.2 p.2.2)) (one t u)
+  | _, e => e
+
 def topVid (bs : Array Block) : Nat :=
   bs.foldl (fun n b => b.insts.foldl (fun n i => match i.res with | some r => max n (r + 1) | none => n) (b.params.foldl (fun n p => max n (p.1 + 1)) n)) 0
 
-def pairFn (P : Plan) (x y : Array Block) : Pairing :=
+def echoesIn (A : Module) (q : FnId) (x y : Array Block) : Option (Std.TreeMap Vid Vid × Array (List Vid)) := Id.run do
+  let n := x.size
+  let short := (List.range n).filter fun k => match x[k]?, y[k]? with | some a, some b => b.params.length < a.params.length | _, _ => false
+  if short.isEmpty then return none
+  let into := x.toList.flatMap fun b => goals b.term
+  let mut m : Std.TreeMap Vid Vid := ∅
+  for k in short do
+    let some a := x[k]? | continue
+    let some b := y[k]? | continue
+    let ts := into.filter (·.blk == k)
+    let mut left := a.params.length - b.params.length
+    for (p, j) in a.params.zipIdx do
+      if left == 0 then break
+      let ins : List Opnd := (ts.filterMap fun t => t.args[j]?).eraseDups.filter (· != Opnd.val p.1)
+      if let [Opnd.val r] := ins then
+        m := m.insert p.1 r
+        left := left - 1
+  if m.isEmpty then return none
+  let mut halls : Array (List Vid) := (Array.range n).map fun k => if k == 0 then [] else m.toList.map (·.1)
+  for _ in [0:n + 2] do
+    let had := halls
+    for k in [0:n] do
+      let some a := x[k]? | continue
+      let clean := fun (p : Vid) => match m[p]? with
+        | some r => a.insts.all fun i => i.res != some p && i.res != some r
+        | none => false
+      halls := halls.setIfInBounds k ((halls.getD k []).filter clean)
+      let P0 : Vid → Bid → Target → Bool := fun p k t => match m[p]?, A.block? q t.blk with
+        | some r, some e => let z := e.params.zip t.args
+          z.all (fun z => z.1.1 != r && (z.1.1 != p || z.2 == .val r)) && ((halls.getD k []).contains p || z.any (·.1.1 == p))
+        | _, _ => false
+      for t in goals a.term do
+        halls := halls.setIfInBounds t.blk ((halls.getD t.blk []).filter fun p => P0 p k t)
+    if halls == had then break
+  return some (m, halls)
+
+def pairFn (P : Plan) (A : Module) (q : FnId) (x y : Array Block) : Pairing :=
   let n := max (topVid x) (topVid y)
   (List.range x.size).foldl (fun s k => match x[k]?, y[k]? with
     | some a, some b =>
-      let s := (a.params.zip b.params).foldl (fun s p => pairVal s p.1.1 p.2.1) s
-      pairArgs (pairInsts P s (a.insts.size + b.insts.size + 1) a.insts.toList b.insts.toList) (termArgs a.term) (termArgs b.term)
+      let s := ((a.params.filter fun p => a.params.length == b.params.length || (P.echo q p.1).isNone).zip b.params).foldl (fun s p => pairVal s p.1.1 p.2.1) s
+      pairArgs (pairInsts P q s (a.insts.size + b.insts.size + 1) a.insts.toList b.insts.toList) (termArgs (outTerm A q (fun v => if (P.echo q v).isSome then .ty 0 else .val v) (reTerm (P.hear q) a.term))) (termArgs (passedBy a.term y b.term))
     | _, _ => s) (Array.replicate n (.ty 0), Array.replicate n 0)
 
 def spread (P : Plan) (A : Module) (c : Bool) (q : FnId) (x y : Array Block) : Except Bad (Array Fact × Bool) := Id.run do
@@ -278,6 +338,24 @@ def opensOf (M : Module) : Array Bool := Id.run do
         if let .fnMake g := i.op then on := on.setIfInBounds g true
   return on
 
+def spotsIn (P : Plan) (T : Types) (bs : Array Block) : Option (Std.TreeMap Vid Word) := Id.run do
+  let some off := P.shape.off T | return none
+  let mut m : Std.TreeMap Vid Word := ∅
+  let mut read := false
+  for _ in [0:3] do
+    let had := m.size
+    for b in bs do
+      for i in b.insts do
+        if i.op == .threadBlock && i.args == [] && i.ty == P.shape.first.ty && i.tys == P.shape.first.tys then
+          if let some r := i.res then m := m.insert r 0
+        else if let .val a :: _ := i.args then
+          if let some o := m[a]? then
+            if i.op == .load && o == off then read := true
+            if let some r := i.res then
+              if let some d := hop T i then m := m.insert r (o + d)
+    if m.size == had then break
+  return if read then some m else none
+
 def planOf (A B : Module) : Except Why Plan := do
   let n := A.fns.size
   let some site := (List.range n).find? fun q => match A.head? q with
@@ -297,12 +375,19 @@ def planOf (A B : Module) : Except Why Plan := do
     entry := (Array.range n).map (· == site)
     exit := Array.replicate n true
     exitLoose := Array.replicate n true
-    get := get, subs := #[], backs := #[]
+    get := get, subs := #[], backs := #[], spots := #[], echoes := #[], halls := #[]
     names := (Array.range n).map fun q => match A.body? q with | some bs => if q == site then [] else namesIn T off (marks.getD q ∅) bs | none => [] }
   let P := { P with quiet := quietsOf P A B }
   let P := { P with still := stillsOf P A B }
+  let P := { P with spots := (Array.range n).map fun q => match P.isQuiet q, A.body? q, B.body? q with
+    | false, some x, some y => if x != y && sited P A q then spotsIn P T x else none
+    | _, _, _ => none }
+  let echoes := (Array.range n).map fun q => match P.isQuiet q, A.body? q, B.body? q with
+    | false, some x, some y => if x != y then echoesIn A q x y else none
+    | _, _, _ => none
+  let P := { P with echoes := echoes.map (·.map (·.1)), halls := echoes.map fun e => (e.map (·.2)).getD #[] }
   let pairs := (Array.range n).map fun q => match P.isQuiet q, A.body? q, B.body? q with
-    | false, some x, some y => pairFn P x y
+    | false, some x, some y => pairFn P A q x y
     | _, _, _ => (#[], #[])
   return { P with subs := pairs.map (·.1), backs := pairs.map (·.2) }
 
@@ -348,12 +433,12 @@ def worded (A B : Module) : Except String Worded := wordedIn A B 12 []
 def Plan.check (P : Plan) (A B : Module) : Bool :=
   let n := max A.fns.size B.fns.size
   P.shape.good A P.site && P.shape.good B P.site && (match P.get with | some (g, gt) => gt.good A g | none => true) && decide (P.quiet.size ≤ n) && decide (P.still.size ≤ n) && A.tab.main.all P.isOpen &&
-    (List.range n).all (P.fnOk A B)
+    (List.range n).all (P.fnOk A B) && (decide (P.spots.size ≤ n) && (List.range n).all (P.spotsOk A)) && (decide (P.echoes.size ≤ n) && (List.range n).all (P.echoesOk A))
 
 theorem Plan.check_ok {P : Plan} {A B : Module} (h : P.check A B = true) (tab : A.tab = B.tab) : P.Ok A B := by
   simp only [Plan.check, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at h
-  obtain ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h7⟩, h6⟩, h5⟩ := h
-  refine ⟨tab, Shape.good_iff h1, Shape.good_iff h2, fun g gt e => ?_, fun q e => by rw [e] at h6; exact h6, fun q => ?_⟩
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h7⟩, h6⟩, h5⟩, h9, h8⟩, h10, h11⟩ := h
+  refine ⟨tab, Shape.good_iff h1, Shape.good_iff h2, fun g gt e => ?_, fun q e => by rw [e] at h6; exact h6, fun q => ?_, fun q => ?_, fun q => ?_⟩
   · rw [e] at h3; exact Getter.good_iff h3
   · by_cases hq : q < max A.fns.size B.fns.size
     · exact h5 q hq
@@ -366,6 +451,16 @@ theorem Plan.check_ok {P : Plan} {A B : Module} (h : P.check A B = true) (tab : 
       have fb : B.fn? q = none := by unfold Module.fn?; simp [hb]
       unfold Plan.fnOk Plan.isQuiet Plan.isStill Module.head? Module.body?
       rw [fa, fb, Array.getD_eq_getD_getElem?, Array.getElem?_eq_none hc, Array.getD_eq_getD_getElem?, Array.getElem?_eq_none hd]
+      rfl
+  · by_cases hq : q < max A.fns.size B.fns.size
+    · exact h8 q hq
+    · unfold Plan.spotsOk
+      rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (Nat.le_trans h9 (Nat.le_of_not_lt hq))]
+      rfl
+  · by_cases hq : q < max A.fns.size B.fns.size
+    · exact h11 q hq
+    · unfold Plan.echoesOk
+      rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (Nat.le_trans h10 (Nat.le_of_not_lt hq))]
       rfl
 
 end Ir.Opt.Word

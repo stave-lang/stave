@@ -35,6 +35,8 @@ def most (t : IT) (b : Box) : Nat := (min ((t.bits : Int) - 1) b.2).toNat
 def fair (t : IT) (b : Box) : Prop := 0 ≤ b.1 ∧ b.2 < t.bits
 instance (t : IT) (b : Box) : Decidable (fair t b) := inferInstanceAs (Decidable (_ ∧ _))
 
+def full (a b : Box) : Int := 2 ^ ((max a.2 b.2).toNat.log2 + 1) - 1
+
 def spread (t : IT) (op : Op) (a b : Box) : Option Box :=
   match op with
   | .arith .add => some (cut t (a.1 + b.1, a.2 + b.2))
@@ -54,6 +56,7 @@ def spread (t : IT) (op : Op) (a b : Box) : Option Box :=
   | .total .mulWrap => if 0 ≤ a.1 ∧ 0 ≤ b.1 then inside t (a.1 * b.1, a.2 * b.2) else none
   | .total .and =>
     if 0 ≤ b.1 ∧ b.2 ≤ t.hi then some (0, b.2) else if 0 ≤ a.1 ∧ a.2 ≤ t.hi then some (0, a.2) else none
+  | .total .or | .total .xor => if 0 ≤ a.1 ∧ 0 ≤ b.1 ∧ full a b ≤ t.hi then some (0, full a b) else none
   | _ => none
 
 theorem inside_ok {t : IT} {r s : Box} {z : Int} (h : inside t r = some s) (k : r.Holds z) : s.Holds z ∧ t.fits z = true := by
@@ -201,6 +204,23 @@ theorem clamp_mono {t : IT} {a b : Int} (h : a ≤ b) : t.clamp a ≤ t.clamp b 
   unfold IT.clamp
   omega
 
+theorem full_ok {a b : Box} {x y : Int} (ha : a.Holds x) (hb : b.Holds y) (h0 : 0 ≤ a.1) (h1 : 0 ≤ b.1) :
+    x.toNat < 2 ^ ((max a.2 b.2).toNat.log2 + 1) ∧ y.toNat < 2 ^ ((max a.2 b.2).toNat.log2 + 1) := by
+  have top : (max a.2 b.2).toNat < 2 ^ ((max a.2 b.2).toNat.log2 + 1) := Nat.lt_log2_self
+  have := ha.2
+  have := hb.2
+  have := Int.le_max_left a.2 b.2
+  have := Int.le_max_right a.2 b.2
+  constructor <;> omega
+
+theorem full_nat {a b : Box} {n : Nat} (h : n < 2 ^ ((max a.2 b.2).toNat.log2 + 1)) : (n : Int) ≤ full a b := by
+  unfold full
+  have : (n : Int) < ((2 ^ ((max a.2 b.2).toNat.log2 + 1) : Nat) : Int) := Int.ofNat_lt.mpr h
+  rw [Int.natCast_pow] at this
+  have two : ((2 : Nat) : Int) = 2 := rfl
+  rw [two] at this
+  omega
+
 theorem spread_total {g : Bool} {w : IntW} {o : Total} {a b r : Box} {x y : Int} (h : spread ⟨g, w.bits⟩ (.total o) a b = some r)
     (ha : a.Holds x) (hb : b.Holds y) : r.Holds (o.int ⟨g, w.bits⟩ x y) := by
   cases o <;> simp only [spread, reduceCtorEq] at h
@@ -248,6 +268,30 @@ theorem spread_total {g : Bool} {w : IntW} {o : Total} {a b r : Box} {x y : Int}
         have := ha.2
         omega
       · cases h
+  · simp only [Total.int]
+    split at h
+    · rename_i c; cases h
+      have hx : 0 ≤ x := Int.le_trans c.1 ha.1
+      have hy : 0 ≤ y := Int.le_trans c.2.1 hb.1
+      obtain ⟨k1, k2⟩ := full_ok ha hb c.1 c.2.1
+      have e1 : x ≤ full a b := by have := full_nat k1; omega
+      have e2 : y ≤ full a b := by have := full_nat k2; omega
+      refine and_ok ?_ c.2.2
+      rw [rep_id hx (Int.le_trans e1 c.2.2), rep_id hy (Int.le_trans e2 c.2.2)]
+      exact full_nat (Nat.or_lt_two_pow k1 k2)
+    · cases h
+  · simp only [Total.int]
+    split at h
+    · rename_i c; cases h
+      have hx : 0 ≤ x := Int.le_trans c.1 ha.1
+      have hy : 0 ≤ y := Int.le_trans c.2.1 hb.1
+      obtain ⟨k1, k2⟩ := full_ok ha hb c.1 c.2.1
+      have e1 : x ≤ full a b := by have := full_nat k1; omega
+      have e2 : y ≤ full a b := by have := full_nat k2; omega
+      refine and_ok ?_ c.2.2
+      rw [rep_id hx (Int.le_trans e1 c.2.2), rep_id hy (Int.le_trans e2 c.2.2)]
+      exact full_nat (Nat.xor_lt_two_pow k1 k2)
+    · cases h
   · cases h
     refine ⟨Int.natCast_nonneg _, ?_⟩
     have := List.length_filter_le id (bitsOf w.bits ((IT.mk g w.bits).rep x))

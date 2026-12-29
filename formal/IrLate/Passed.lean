@@ -13,7 +13,8 @@ def gone (is : List Inst) (a : Opnd) (n : Int) : String := asked (goes is a [upT
 
 #guard gone [upTo 0 20, next] (.val 3) 21 == "accepted"
 #guard gone [upTo 0 20, next] (.val 3) 20 == "no reason 1.0"
-#guard gone [next, upTo 0 20] (.val 3) 21 == "no reason 1.0"
+#guard gone [next, upTo 0 20] (.val 3) 21 == "accepted"
+#guard gone [next, upTo 0 20] (.val 3) 20 == "no reason 1.0"
 #guard gone [upTo 1 20, next] (.val 3) 21 == "no reason 1.0"
 #guard gone [next] (.val 3) 21 == "no reason 1.0"
 

@@ -12,14 +12,36 @@ structure Site where
   facts : List Know := []
 deriving Repr
 
-def holds (T : Types) (rs : List Know) (σ : Nat → Tm) (n : Nat) (k : Know) : Bool :=
+def boolSame (T : Types) (tab : Tab) (t : Ty) (w v : Tm) : Bool :=
+  w.same v || match v with | .bool b => T.key t == .bool && tab.truthOf w == some b | _ => false
+
+theorem load_bool {T : Types} {t : Ty} (h : T.key t = .bool) (r : Raw) : ∃ b, T.load t r = .bool b := by
+  unfold Types.load Types.depth Types.decode
+  simp only [h]
+  exact ⟨_, rfl⟩
+
+theorem boolSame_spec {F : Fixed} {T : Tables} {tab : Tab} {t : Ty} {w v : Tm} {φ : Nat → Val} {m : Mem} {a : Word} (ht : Fit F T tab φ)
+    (h : boolSame T.types tab t w v = true) (r : Reads T.types m a t (w.eval F T φ)) : w.eval F T φ = v.eval F T φ := by
+  unfold boolSame at h
+  rcases Bool.or_eq_true .. |>.mp h with h | h
+  · rw [Tm.same_eq h]
+  · split at h
+    · simp only [Bool.and_eq_true, beq_iff_eq] at h
+      obtain ⟨_, raw, _, e⟩ := r
+      obtain ⟨c, hc⟩ := load_bool h.1 raw
+      have k := truthOf_spec ht h.2
+      rw [← e, hc] at k ⊢
+      exact congrArg Val.bool k
+    · cases h
+
+def holds (T : Types) (tab : Tab) (rs : List Know) (σ : Nat → Tm) (n : Nat) (k : Know) : Bool :=
   k.place.upto n && match k.val with
     | none => covers T rs (k.place.sub σ) k.ty
-    | some v => v.upto n && rs.any fun q => q.ty == k.ty && q.place.same (k.place.sub σ) && match q.val with | some w => w.same (v.sub σ) | none => false
+    | some v => v.upto n && rs.any fun q => q.ty == k.ty && q.place.same (k.place.sub σ) && match q.val with | some w => boolSame T tab k.ty w (v.sub σ) | none => false
 
 def fits (rs : Aid) (T : Tables) (d : Site) (x : Sit) : Bool :=
   let σ := guess rs T d.place x
-  nodesStand rs T (Arms.image σ) x.tab d.place.nodes && d.place.rest x (Arms.image σ) && d.facts.all (holds T.types x.facts (Arms.image σ) d.place.nodes.size)
+  nodesStand rs T (Arms.image σ) x.tab d.place.nodes && d.place.rest x (Arms.image σ) && d.facts.all (holds T.types x.tab x.facts (Arms.image σ) d.place.nodes.size)
 
 def Site.Shows (K : Duo) (d : Site) (φ : Nat → Val) (f : Frame) (fs : List Frame) (g : Frame) (m : Mem) : Prop :=
   d.place.Shows K φ f fs g ∧ Knows K d.facts d.place.nodes.size φ m
@@ -56,7 +78,8 @@ theorem fits_shows {rs : Aid} (E : rs.Good K.W.toFixed K.A.tab) {d : Site} (h : 
     · rename_i w hw
       obtain ⟨_, _, r⟩ := kn q hq
       have r := (r w hw).2
-      rw [Tm.same_eq e2, Tm.same_eq e3, e1] at r
+      rw [Tm.same_eq e2, e1] at r
+      rw [boolSame_spec s.fit e3 r] at r
       rw [Tm.sub_eval, Tm.sub_eval] at r
       have r' := r
       refine ⟨u1, r'.1, fun z e => ?_⟩
@@ -81,7 +104,7 @@ def oneOut (J : Court) (x : Sit) : Option Sit :=
 
 def twoBoth (J : Court) (x : Sit) : Option Sit :=
   match x.top.code, x.out.code with
-  | some (.inl a), some (.inl b) => if a.op.pure then light J x a b else (heavy J x a b).map (bloom J.rules J.depth J.A.tab)
+  | some (.inl a), some (.inl b) => if a.op.pure then light J x a b else (heavy J (rends J.rules J.depth J.A.tab x a) a b).map (bloom J.rules J.depth J.A.tab)
   | _, _ => none
 
 def oneDrop (J : Court) (x : Sit) : Option Sit := match x.top.code with | some (.inl a) => (dropF J.A.tab x a).map (bloom J.rules J.depth J.A.tab) | _ => none
@@ -180,7 +203,7 @@ theorem run_good (H : Trial J K) (land : ∀ d ∈ ps, ∀ φ f fs g n m, d.Show
         · rename_i pu; exact light_good H.toFits ha hb pu hy (run_good H land s y true true h)
         · rw [Option.map_eq_some_iff] at hy
           obtain ⟨z, hz, rfl⟩ := hy
-          exact heavy_good H.toFits ha hb hz (bloom_good H.toFits (run_good H land s _ true true h))
+          exact rends_good H.toFits (heavy_good H.toFits (by rw [(rends_top ..).1]; exact ha) (by rw [(rends_top ..).2]; exact hb) hz (bloom_good H.toFits (run_good H land s _ true true h)))
       · cases hy
     · cases h
   | .drop s, x, i, o, h => by

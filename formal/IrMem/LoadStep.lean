@@ -588,6 +588,55 @@ theorem bloom_good {rs : List Rule} {depth : Nat} (H : Ir.Fits J.toJudge K) (h :
       exact h ψ f fs g n m (sh.moveTab h1 h2 h3) h4
   · exact h φ f fs g n m sh kn
 
+def missingAt (T : Tables) (x : Sit) (p : Tm) (l : Nat × Ty) : Bool :=
+  !(x.facts.any fun q => q.ty == l.2 && q.val.isSome && q.place.same (norm T.types x.tab 8 (.off p l.1)))
+
+def rends (rs : List Rule) (depth : Nat) (T : Tables) (x : Sit) (a : Inst) : Sit :=
+  match a.op, a.args with
+  | .store, p :: _ =>
+    let base := (parted (norm T.types x.tab 8 (x.top.read T x.tab p).2.2)).1
+    match x.facts.find? fun k => (parted k.place).1.same base && !(shoots T.types x.tab.size k).isEmpty with
+    | some k =>
+      let ls := (shoots T.types x.tab.size k).filter (missingAt T x k.place)
+      if ls.isEmpty || decide (12 < ls.length) then x else
+        let r := ls.foldl (derive rs depth T k.place) (x.tab, x.facts)
+        { x with tab := r.1, facts := r.2 }
+    | none => x
+  | _, _ => x
+
+theorem rends_top (rs : List Rule) (depth : Nat) (T : Tables) (x : Sit) (a : Inst) : (rends rs depth T x a).top = x.top ∧ (rends rs depth T x a).out = x.out := by
+  unfold rends
+  split
+  · dsimp only
+    split
+    · split <;> exact ⟨rfl, rfl⟩
+    · exact ⟨rfl, rfl⟩
+  · exact ⟨rfl, rfl⟩
+
+theorem rends_good {rs : List Rule} {depth : Nat} (H : Ir.Fits J.toJudge K) (h : GoodF K (rends rs depth J.A.tab x a) k i o) : GoodF K x k i o := by
+  intro φ f fs g n m sh kn
+  refine Goal.on fun s t on => ?_
+  rw [← H.a] at h
+  unfold rends at h
+  split at h
+  · dsimp only at h
+    split at h
+    · rename_i q hq
+      split at h
+      · exact h φ f fs g n m sh kn
+      · have hp : q.place.upto x.tab.size = true := by
+          have := List.find?_some hq
+          simp only [Bool.and_eq_true, Bool.not_eq_true'] at this
+          have hl := this.2
+          by_cases e : (q.val.isSome && q.place.upto x.tab.size) = true
+          · rw [Bool.and_eq_true] at e; exact e.2
+          · unfold shoots at hl; rw [ite_eq_right e] at hl; simp at hl
+        obtain ⟨ψ, h1, h2, h3, h4⟩ := derives_spec (rs := rs) (depth := depth) (on.okOut H.sane) hp
+          ((shoots K.A.tab.types x.tab.size q).filter (missingAt K.A.tab x q.place)) (x.tab, x.facts) φ (Nat.le_refl _) sh.fit kn
+        exact h ψ f fs g n m (sh.moveTab h1 h2 h3) h4
+    · exact h φ f fs g n m sh kn
+  · exact h φ f fs g n m sh kn
+
 def loadOut (T : Tables) (x : Sit) (a : Inst) : Option Sit :=
   match a.args with
   | [p] =>

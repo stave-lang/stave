@@ -1,4 +1,4 @@
-import IrMem.WordSound
+import IrMem.WordEcho
 set_option autoImplicit false
 
 namespace Ir.Opt.Word
@@ -39,10 +39,89 @@ theorem gets_spec {T : Types} {q : FnId} {i : Inst} {φ : Fact} (h : P.gets T q 
     exact ⟨g, gt, r, z, t, h1, h2, h3, h4, h.1.1, h.1.2, h.2⟩
   · cases h
 
+theorem peeks_spec {T : Types} {q : FnId} {i : Inst} {φ : Fact} (h : P.peeks T q i φ = true) : ∃ a r z t o, i.op = .load ∧ i.args = [.val a] ∧ i.res = some r ∧
+    φ.v = some (.int z t) ∧ P.sub q r = .int z t ∧ P.spot q a = some o ∧ P.shape.off T = some o ∧ Narrow T (i.ty.getD 0) ∧ (T.lay (i.ty.getD 0)).size = 4 ∧
+    keeps T (i.ty.getD 0) (writes P.shape T (litOf T z t)) (litOf T z t) = true := by
+  unfold Plan.peeks at h
+  rw [Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨h1, h⟩ := h
+  split at h
+  · rename_i a r z t g1 g2 g3
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨⟨⟨g4, g5⟩, g6⟩, g7⟩ := h
+    split at g5
+    · rename_i o g8
+      unfold wordly at g6
+      split at g6
+      · rename_i s k
+        have hs := of_decide_eq_true g6
+        exact ⟨a, r, z, t, o, h1, g1, g2, g3, g4, g8, eq_of_beq g5, Narrow.int k hs, hs, g7⟩
+      · cases g6
+    · cases g5
+  · cases h
+
+theorem Envs.put {F : Fixed} {T : Tables} {σ : Sub} {e e' : Env} (h : Envs F T σ e e') {r : Vid} (k : lost (σ r) = true) (x : Val) : Envs F T σ (e.insert r x) e' :=
+  h.alone fun e => by rw [k] at e; cases e
+
+theorem Holds.past {F : Fixed} {φ : Fact} {e e' : Env} {n m : Mem} (h : Holds P A hd w F φ e n m) : Holds P A hd w F (φ.past true) e' n m :=
+  After.holds (b := true) (φ := φ) ⟨h.off, h.less, fun _ => rfl, fun _ _ _ _ => id⟩ h
+
+theorem solo_run (H : P.Ok A B) {f : Frame} {fs : List Frame} {a : Block} {i : Inst} {la : List Inst} {n m : Mem} {φ ψ : Fact} {e' : Env} (good : Good W A P w ⟨f :: fs, n⟩)
+    (h1 : A.block? f.fn f.blk = some a) (h3 : a.insts.toList.drop f.pos = i :: la) (code : A.code f = some (.inl i)) (env : Envs W.toFixed A.tab (P.sub f.fn) f.env e')
+    (ho : Holds P A hd w W.toFixed φ f.env n m) (h : P.solo A.tab.types f.fn i φ = some ψ) :
+    WrongBy W A ⟨f :: fs, n⟩ [] ∨ ∃ e, Plus W A ⟨f :: fs, n⟩ ⟨⟨f.fn, f.blk, f.pos + 1, e, f.slots, f.dest⟩ :: fs, n⟩ ∧ Envs W.toFixed A.tab (P.sub f.fn) e e' ∧ Holds P A hd w W.toFixed ψ e n m := by
+  unfold Plan.solo at h
+  split at h
+  · rename_i hg
+    cases h
+    rw [Bool.or_eq_true] at hg
+    rcases hg with hg | hg
+    · obtain ⟨q, gt, r, z, t, g1, g2, g3, g4, g5, g6, g7⟩ := gets_spec hg
+      have sit := sited_of (P := P) h1 h3 (by unfold Plan.isGet; rw [g1]; simp [g5])
+      obtain ⟨v, given⟩ := (good.stands sit).2 q gt g1
+      have gd := H.get q gt g1
+      have hw := (ho.word _ g4).1
+      rw [opnd_int] at hw
+      rcases get_runs gd g5 g2 code fs given (fun fill => keeps_spec g7 gd.narrow gd.size hw fill) with hw | run
+      · exact .inl hw
+      · refine .inr ⟨_, run, ?_, ho.env (by rw [g4]; rfl)⟩
+        rw [g3]
+        exact env.alone fun _ => by rw [g6, opnd_int]; rfl
+    · obtain ⟨a', r, z, t, o, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10⟩ := peeks_spec hg
+      have sit := (spotsOk_spec (H.spots f.fn) g6).1
+      obtain ⟨v, ready⟩ := (good.stands sit).1.off (Off.of_less (Mem.Less.refl n))
+      have hw := (ho.word _ g4).1
+      rw [opnd_int] at hw
+      obtain ⟨x, hx⟩ := Option.isSome_iff_exists.mp (uses_inst good.here code a' (by rw [g2]; simp))
+      have at_ : (f.env.val a').word = w := by
+        have := good.here.spotted f fs rfl a' o x o g7 g6 hx
+        unfold Env.val
+        rw [Std.TreeMap.getD_eq_getD_getElem?, hx]
+        exact (BitVec.add_left_inj _).mp this
+      have st := fun c => load_exact (F := W.toFixed) (c := c) code g1 g2 at_ (m := n) (by rw [g9]; exact reach_read ready.reach) (keeps_spec g10 g8 g9 hw c.fill) fs
+      refine .inr ⟨_, ⟨_, .silent (st ⟨false, [], fun _ => 0⟩), .here _⟩, ?_, ho.env (by rw [g4]; rfl)⟩
+      rw [g3]
+      exact env.alone fun _ => by rw [g5, opnd_int]
+  · split at h
+    · rename_i hf
+      cases h
+      unfold Plan.fades at hf
+      rw [Bool.and_eq_true] at hf
+      obtain ⟨g1, g2⟩ := hf
+      split at g2
+      · rename_i r hr
+        rcases fading_step (F := W.toFixed) code g1 fs n ⟨false, [], fun _ => 0⟩ with ⟨v, e⟩ | ⟨x, e⟩
+        · refine .inr ⟨_, ⟨_, .silent e, .here _⟩, ?_, ho.past⟩
+          rw [hr]
+          exact env.put g2 v
+        · exact .inl ⟨[], _, List.prefix_rfl, _, _, .here _, e⟩
+      · cases g2
+    · cases h
+
 theorem settle (H : P.Ok A B) (hh : A.head? P.site = some hd) {fs : List Frame} {g : Frame} {lb : List Inst} {m : Mem} {c : Bool} : ∀ (N : Nat) {f : Frame} {la : List Inst} {φ : Fact} {n : Mem},
     Good W A P w ⟨f :: fs, n⟩ → Lined P A B W.toFixed c N f g φ la lb → Holds P A hd w W.toFixed φ f.env n m →
     WrongBy W A ⟨f :: fs, n⟩ [] ∨ ∃ f' n' φ' N' la', Runs W A ⟨f :: fs, n⟩ [] ⟨f' :: fs, n'⟩ ∧ f'.fn = f.fn ∧ f'.dest = f.dest ∧ Lined P A B W.toFixed c N' f' g φ' la' lb ∧
-      Holds P A hd w W.toFixed φ' f'.env n' m ∧ (P.isStill f.fn = true → n' = n) ∧ ((P.ready f'.fn lb φ').isSome = true ∨ ∀ i l, la' = i :: l → P.call? i = none ∧ P.gets A.tab.types f'.fn i φ' = false)
+      Holds P A hd w W.toFixed φ' f'.env n' m ∧ (P.isStill f.fn = true → n' = n) ∧ ((P.ready f'.fn lb φ').isSome = true ∨ ∀ i l, la' = i :: l → P.call? i = none ∧ P.solo A.tab.types f'.fn i φ' = none)
   | 0, f, la, φ, n, _, hl, _ => by
     obtain ⟨a, b, o, ψ, _, _, _, _, _, _, h, _⟩ := hl.lines
     cases h
@@ -55,22 +134,15 @@ theorem settle (H : P.Ok A B) (hh : A.head? P.site = some hd) {fs : List Frame} 
     | none =>
     cases hc : P.call? i with
     | none =>
-      cases hg : P.gets A.tab.types f.fn i φ with
-      | false => exact .inr ⟨f, n, φ, N + 1, i :: la, .here _, rfl, rfl, hl, ho, fun _ => rfl, .inr fun _ _ e => by cases e; exact ⟨hc, hg⟩⟩
-      | true =>
-        obtain ⟨q, gt, r, z, t, g1, g2, g3, g4, g5, g6, g7⟩ := gets_spec hg
-        have sit := sited_of (P := P) h1 h3 (by unfold Plan.isGet; rw [g1]; simp [g5])
-        obtain ⟨v, given⟩ := (good.stands sit).2 q gt g1
-        have gd := H.get q gt g1
-        have hw := (ho.word _ g4).1
-        rw [opnd_int] at hw
-        rcases get_runs gd g5 g2 code fs given (fun fill => keeps_spec g7 gd.narrow gd.size hw fill) with hw | run
+      cases hg : P.solo A.tab.types f.fn i φ with
+      | none => exact .inr ⟨f, n, φ, N + 1, i :: la, .here _, rfl, rfl, hl, ho, fun _ => rfl, .inr fun _ _ e => by cases e; exact ⟨hc, hg⟩⟩
+      | some φ1 =>
+        rcases solo_run H good h1 h3 code hl.same.env ho hg with hw | ⟨e1, run, env1, ho1⟩
         · exact .inl hw
-        · have next := settle H hh (fs := fs) (g := g) (lb := lb) (m := m) (c := c) N (f := (f.after none none).gave (dest i.res false) (some (litOf A.tab.types z t))) (la := la) (φ := φ)
+        · have next := settle H hh (fs := fs) (g := g) (lb := lb) (m := m) (c := c) N (f := ⟨f.fn, f.blk, f.pos + 1, e1, f.slots, f.dest⟩) (la := la) (φ := φ1)
             (n := n) (good.runs run.runs)
-            ⟨hl.loud, ⟨hl.same.fn, hl.same.blk, (by rw [g3]; exact hl.same.env.alone (by rw [g6, opnd_int]; rfl)), hl.same.slots⟩, a, b, false, ψ, h1, h2, (drop_cons h3).2, h4,
-              (fun e => by cases e), h6, (by simp only [Plan.flow, hr, hc, hg, ite_true] at h7; exact h7), h8⟩
-            (ho.env (by rw [g4]; rfl))
+            ⟨hl.loud, ⟨hl.same.fn, hl.same.blk, env1, hl.same.slots⟩, a, b, false, ψ, h1, h2, (drop_cons h3).2, h4,
+              (fun e => by cases e), h6, (by simp only [Plan.flow, hr, hc, hg] at h7; exact h7), h8⟩ ho1
           rcases next with hw | ⟨f', n', φ', N', la', r1, r2, r2', r3⟩
           · exact .inl (by simpa using hw.pre run.runs)
           · exact .inr ⟨f', n', φ', N', la', run.runs.silent r1, r2, r2', r3⟩
@@ -124,14 +196,14 @@ theorem left_of {g : Frame} {gs : List Frame} {m : Mem} {b : Block} (h : B.block
   unfold left; simp only [h]
 
 theorem halt_site (H : P.Ok A B) (hh : A.head? P.site = some hd) {f g : Frame} {fs gs : List Frame} {n m : Mem} {φ : Fact} {lb : List Inst} {j : Inst} {k k0 : Opnd}
-    {b : Block} (same : Same W.toFixed A.tab (P.sub f.fn) f g) (ho : Holds P A hd w W.toFixed φ f.env n m) (hv : φ.v = some k0) (hk : reOp (P.sub f.fn) k0 = k)
+    {b : Block} (same : Same W.toFixed A.tab (P.sub f.fn) f g) (ho : Holds P A hd w W.toFixed φ f.env n m) (hv : φ.v = some k0) (hk : reOp (P.sub f.fn) k0 = k) (hl : lost k = false)
     (hj : P.call? j = some k) (stands : Stands W.toFixed A.tab P.shape w n) (hb : B.block? g.fn g.blk = some b) (hlb : b.insts.toList.drop g.pos = j :: lb)
     (und : ∀ κ, Under P A B hd W.toFixed ⟨true, φ.v, none⟩ κ (f :: fs) (g.after none none :: gs)) :
     Halt W P A B hd w ⟨f :: fs, n⟩ ⟨g :: gs, m⟩ := by
   intro c
   have hhB : B.head? P.site = some hd := H.head P.site ▸ hh
   obtain ⟨hw, fits, bound⟩ := ho.word k0 hv
-  have hop : opnd W.toFixed A.tab g.env k = opnd W.toFixed A.tab f.env k0 := by rw [← hk]; exact same.env.opnd bound
+  have hop : opnd W.toFixed A.tab g.env k = opnd W.toFixed A.tab f.env k0 := by rw [← hk]; exact same.env.opnd fun v e => ⟨bound v e, by rw [e] at hk; exact (congrArg lost hk).trans hl⟩
   obtain ⟨v, ready⟩ := stands.off ho.off
   have hs := site_step (F := W.toFixed) H.siteB hhB (call_spec hj) (code_inst hb hlb) gs m c
   rw [← H.tab, hop, fits] at hs
@@ -160,7 +232,7 @@ theorem halt_site (H : P.Ok A B) (hh : A.head? P.site = some hd) {f g : Frame} {
 theorem Lined.next {F : Fixed} {c : Bool} {N : Nat} {f g : Frame} {φ' ψ : Fact} {la lb : List Inst} {a b : Block} {o : Bool} (loud : P.isQuiet f.fn = false)
     (same : Same F A.tab (P.sub f.fn) f g) (inj : Inj (P.sub f.fn))
     (h1 : A.block? f.fn f.blk = some a) (h2 : B.block? f.fn f.blk = some b) (h3 : a.insts.toList.drop (f.pos + 1) = la) (h4 : b.insts.toList.drop (g.pos + 1) = lb)
-    (h5 : o = true → f.pos = g.pos) (h6 : b.term = reTerm (P.sub f.fn) a.term) (h7 : P.flow A f.fn N o la lb φ' = some ψ) (h8 : P.leaves c f.fn a.term ψ = true)
+    (h5 : o = true → f.pos = g.pos) (h6 : reaches B f.fn (P.outs A f.fn a.term) b.term = true) (h7 : P.flow A f.fn N o la lb φ' = some ψ) (h8 : P.leaves c f.fn (reTerm (P.hear f.fn) a.term) ψ = true)
     {d d' : Option Vid} (k : ResRel (P.sub f.fn) d d') (v : Option Val) : Lined P A B F c N (f.after d v) (g.after d' v) φ' la lb :=
   ⟨loud, same.after inj k v, a, b, o, ψ, h1, h2, h3, h4, fun e => congrArg (· + 1) (h5 e), h6, h7, h8⟩
 
@@ -178,7 +250,7 @@ theorem Lined.entry (H : P.Ok A B) {F : Fixed} {c : Bool} {q : FnId} (loud : P.i
     obtain ⟨b', h4, h5⟩ := p.block _ _ ha'
     have : b' = b := Option.some.inj (h4.symm.trans hb')
     subst this
-    obtain ⟨_, h6, _, N, ψ, h7, h8⟩ := blockOk_spec (h5 c hc)
+    obtain ⟨_, h6, _, _, _, N, ψ, h7, h8⟩ := blockOk_spec (h5 c hc)
     exact ⟨N, loud, same, a, b', true, ψ, ha, hb, by rw [pf]; rfl, by rw [pg]; rfl, fun _ => pf.trans pg.symm, h6, h7, h8⟩
 
 theorem Plan.Ok.door (H : P.Ok A B) {c : Bool} {q : FnId} (hb : (A.body? q).isSome = true) (hq : P.isQuiet q = false) (hc : P.needs q = true → c = true) :

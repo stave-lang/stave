@@ -22,15 +22,15 @@ structure Best where
 
 def Best.under (x y : Best) : Bool := x.walk.length < y.walk.length || (x.walk.length == y.walk.length && x.near < y.near)
 
-def twins (A B : Array Block) (ja jb : Std.TreeMap Nat Unit) : Std.TreeMap Nat Nat :=
+def twins (A B : Array Block) (ja jb : Std.TreeMap Nat Unit) (low : Nat := A.size) : Std.TreeMap Nat Nat :=
   let D := Dom.find B
   jb.foldl (init := ∅) fun m b _ =>
-    if b < A.size || m.contains b then m else
+    if b < low || m.contains b then m else
     let above := (List.range B.size).filter fun d => D.le d b
     let best := ja.foldl (init := ({} : Best)) fun p a _ =>
       let q : Best := ⟨along A B 48 [(a, b)] [], (above.filter (D.le · a)).length⟩
       if p.under q then q else p
     if best.walk.length < 2 then m else
-      best.walk.foldl (init := m) fun m p => if p.2 < A.size || !jb.contains p.2 || !ja.contains p.1 then m else m.insertIfNew p.2 p.1
+      best.walk.foldl (init := m) fun m p => if p.2 < low || !jb.contains p.2 || !ja.contains p.1 then m else m.insertIfNew p.2 p.1
 
 end Ir.Loops
