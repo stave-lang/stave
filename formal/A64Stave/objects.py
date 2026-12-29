@@ -5,7 +5,8 @@ import dwarf, reads
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL, WEAK = 0, 2
-FUNC, SECTION = 2, 3
+NOTYPE, FUNC, SECTION = 0, 2, 3
+EXEC = 4
 CALL26 = 283
 
 CLONE = re.compile(r'(.+?)(?:\.(?:isra|part|constprop|cold|lto_priv)(?:\.\d+)?)+')
@@ -46,6 +47,10 @@ def place(d):
     return d.path, d.section, d.value
 
 
+def untyped(name):
+    return f'{name}: a global label in a code section that is not marked as a function (.type {name}, %function)'
+
+
 def said(d):
     return f'{os.path.basename(d.path)} at section {d.section} +{d.value:#x}'
 
@@ -66,7 +71,14 @@ class Object:
                 self.at.setdefault((section, value), []).append(d)
                 if o.kind != 1:
                     self.at_va.setdefault(value, []).append(d)
+        self.labels = [Def(path, name, section, value, size, bind) for (name, kind, section, value, size), bind in zip(o.syms, self.bind) if self.label(name, kind, section, value, bind)]
         self.told = None
+
+    def label(self, name, kind, section, value, bind):
+        if kind != NOTYPE or bind == LOCAL or not name or not 0 < section < 0xff00 or (section, value) in self.at:
+            return False
+        _, _, flags, start, _, size, *_ = self.elf.sec[section]
+        return bool(flags & EXEC) and 0 <= value - (0 if self.elf.kind == 1 else start) < size
 
     @property
     def debug(self):
@@ -114,7 +126,7 @@ class Types:
 class Program:
     def __init__(self, paths, types):
         self.types, self.objects, self.named, self.notes = types, {}, {}, {}
-        self.keys, self.taken, self.said = {}, set(), {}
+        self.keys, self.taken, self.said, self.weak = {}, set(), {}, {}
         for p in paths:
             p = os.path.realpath(p)
             if p not in self.objects:
@@ -150,9 +162,17 @@ class Program:
             raise Refused(f'{name}: no such function in the given objects')
         return self.one(name, [d for d in ds if d.bind != WEAK] or ds)
 
+    def loose(self, order):
+        out = {}
+        for n, (d, _, _, calls, _) in order.items():
+            out[n] = set().union(self.weak.get(place(d), ()), *(out[c] for c in calls))
+        return {n: sorted(l) for n, l in out.items() if l}
+
     def pick(self, name, path):
         ds = list(self.named.get(name, {}).values())
         near = [d for d in ds if d.path == os.path.realpath(path)]
+        if not ds and any(name == d.name for o in self.objects.values() for d in o.labels):
+            raise Refused(untyped(name))
         if not ds:
             raise Refused(f'{name}: no such function in the given objects')
         return self.one(name, near or ds)
@@ -181,6 +201,8 @@ class Program:
                     target = o.local_at(section, value + add)
                 elif add == 0:
                     target = self.linked(name)
+                    if target.bind == WEAK:
+                        self.weak.setdefault(place(d), set()).add(name)
             elif w >> 26 == 0b100101:
                 at = d.value + i + 4 * LIFT.sext(w & 0x3ffffff, 26)
                 if o.elf.kind != 1 and at in o.elf.plt_info:
@@ -333,6 +355,9 @@ def collect(first, more, symbols, every, sigs, args, ret):
         except Refused as e:
             wanted.setdefault(name, d)
             refused[name] = str(e)
+    for d in [d for p in first if every for d in program.objects[os.path.realpath(p)].labels]:
+        name = program.key(d)
+        wanted[name], refused[name] = d, untyped(d.name)
     return program, wanted, order, refused
 
 

@@ -132,7 +132,7 @@ def accessRows (name : String) (ask : Ask) (l : OLifted) (args : List Arg) (argc
       out := out ++ [if seen.deepPcs.contains pc then
           s!"{name}\t{hx (4 * pc)}\taccess\thint\t\t{if st then "store" else "load"} of {w} bytes at [x{b}] through a pointer loaded from memory"
         else
-          s!"{name}\t{hx (4 * pc)}\taccess\tunknown\t\t{if st then "store" else "load"} of {w} bytes at [x{b}]: no run reaches it"]
+          s!"{name}\t{hx (4 * pc)}\taccess\tunknown\t\t{if st then "store" else "load"} of {w} bytes at [x{b}]: in no run through a pointer argument, so an access to the own frame area or one that no run reaches"]
       continue
     let noLen := bufHasNoLen args i
     let mut gs : List String := []

@@ -1,5 +1,6 @@
 import A64Safe.OutText
 import A64Safe.OutGuard
+import A64Safe.OutHit
 
 set_option autoImplicit false
 
@@ -186,6 +187,22 @@ structure Verdict where
   facts : String := ""
   lean : String := ""
 
+def startOf (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) : State :=
+  let q : Mach := writeFields { z := noMem, seed := seed, fields := c.fields } c.fields
+  let at_ (k : Nat) : BitVec 64 := BitVec.ofNat 64 (((c.as.zipIdx.find? fun (_, j) => l.o.u.sig.locs.getD j j == k).map fun (v, _) => natOf v).getD 0)
+  poised 0x10000#64 0x7fff0000#64 l.o.u.sig.depth ((List.range 8).map at_)
+    (r.code.filterMap fun s => match s with | .word w => some w | _ => none)
+    (c.bufs.toList.map fun (_, p, n) => (p, (List.range n).map fun k => BitVec.ofNat 8 (byteAt q (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat))
+    ((List.range 8).map fun k => at_ (64 + k))
+
+def stopOf (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) : Option Nat :=
+  if !r.strangers.isEmpty || !r.data.isEmpty || !r.globs.isEmpty then none else
+  (stopsAt 2000 (startOf r l c seed)).bind fun pc =>
+    let k := (pc - 0x10000#64).toNat / 4
+    match r.code[k]? with
+    | some (.word w) => if w == 0xd65f03c0#32 then none else some k
+    | _ => none
+
 def hitText (r : Req) (l : OLifted) (c : Cx) (e : Ev) (seed : UInt64) : String :=
   if !r.strangers.isEmpty || !r.data.isEmpty || !r.globs.isEmpty then "" else
   if c.bufs.any (fun (_, _, n) => n > 4096) then "" else
@@ -204,7 +221,7 @@ def hitText (r : Req) (l : OLifted) (c : Cx) (e : Ev) (seed : UInt64) : String :
 def outsideRow (r : Req) (l : OLifted) (seen : Seen) : R Verdict := do
   let head := s!"{r.name}\t"
   let pac := if hasPac l.o.u then "; assumes a CPU without pointer authentication (paciasp/autiasp leave x30 unchanged)" else ""
-  let mark := if r.strangers.isEmpty then "" else s!"; assumes of {", ".intercalate r.strangers}: it returns, keeps x19-x30, sp, d8-d15 and the caller's frame"
+  let mark := if r.strangers.isEmpty then "" else s!"; assumes of {", ".intercalate r.strangers}: it returns, keeps x19-x30, sp, d8-d15, the caller's frame and the code, and leaves everything mapped, so a use after free does not show"
   let ptrs := r.args.zipIdx.filterMap fun (a, j) => if a.size > 0 then some s!"a{j}" else none
   let gnames := r.globs.zipIdx.map fun (_, m) => s!"g{m}"
   let allPtrs := ptrs ++ gnames
@@ -214,18 +231,26 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) : R Verdict := do
     else ""
   let argc := r.args.length
   let lent := if allPtrs.isEmpty then "" else s!"; assumes of {", ".intercalate allPtrs}: mapped for the whole length, not past the end of the address space, apart from the function's frame and code" ++ sizeText r
-  let own := if l.blocks.all fun b => plain b.body then "" else "; says nothing about a run after it reads a byte of its own frame that it did not write"
+  let allA := allArgsOf r
+  let whole := l.blocks.all fun b => plain b.body
+  let own := if whole then "" else " while the run stays in its own frame area and reads there only bytes that it wrote; no proof that it does"
   if let some (_, c, e, seed) := seen.bad then
     let (i, d) := nearest c e.a
     let t := hitText r l c e seed
-    let allA := allArgsOf r
     let none_ := if t != "" then "" else if r.strangers.isEmpty then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
     return ⟨head ++ s!"{hx (4 * e.pc)}\toutside\tinput\t{if t != "" then r.name ++ ".leaves" else ""}\t{if e.st then "store" else "load"} of {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"} with {countText allA argc c}{none_}{sizeText r}{mark}{pac}", "", "", t⟩
+  if let some (c, p, seed) := seen.slip then
+    let size := l.o.u.size
+    let away := p.away size
+    let pc := if away && seen.deep.isNone then stopOf r l c seed else none
+    let t := match pc with | some k => hitText r l c ⟨k, 0#64, p.n, p.st, .plain⟩ seed | none => ""
+    let none_ := if t != "" then "" else if r.strangers.isEmpty then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
+    let what := if away then s!"{if p.st then "store" else "load"} of {p.n} bytes at byte {p.off.toInt} of the function's own frame area, which has {size}" else s!"read of bytes {p.off.toNat} to {p.off.toNat + p.n - 1} of the own frame area, never written"
+    return ⟨head ++ s!"{match pc with | some k => hx (4 * k) | none => ""}\t{if away then "outside" else "unwritten"}\tinput\t{if t != "" then r.name ++ ".leaves" else ""}\t{what}; arguments {countText allA argc c}{none_}{sizeText r}{mark}{pac}", "", "", t⟩
   if let some _ := seen.deep then
     return ⟨head ++ s!"\toutside\tunknown\t\tloads a pointer from memory and accesses through it{mark}{pac}", "", "", ""⟩
   if r.args.any fun a => a.size > 0 && a.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer argument without a length{pac}", "", "", ""⟩
   if r.args.any fun a => a.fields.any fun fs => fs.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer field without a length{pac}", "", "", ""⟩
-  let allA := allArgsOf r
   let (s, wide, weak) ← study l allA seen
   let said := String.join ((List.range l.blocks.length).map fun h =>
     let ps := (l.names.toArray[h]!).toArray
@@ -233,7 +258,7 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) : R Verdict := do
   if !weak.isEmpty then return ⟨head ++ s!"{", ".intercalate (weak.map fun p => hx (4 * p))}\toutside\tunknown\t\tno relation found that keeps the access inside; {seen.runs} runs stay inside{mark}{pac}", "", said, ""⟩
   let t := (Paper.mk r.name s r.globs r.gmap).src r.strangers
   let t' := (Paper.mk r.name wide r.globs r.gmap).src r.strangers
-  return ⟨head ++ s!"\toutside\topen\t{r.name}.outside\tno access outside the buffers, once Lean accepts the theorem{own}{lent}{fnote}{mark}{pac}", if t' == t then "" else t', said, t⟩
+  return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}", if t' == t then "" else t', said, t⟩
 
 inductive Told where
   | yes
@@ -257,7 +282,7 @@ def ask1 (secs : Nat) (file thm : String) : IO Told := do
 def sealRow (out : String) (secs : Nat) (row : String) : IO String := do
   match row.splitOn "\t" with
   | [f, pc, "outside", v, thm, why] =>
-    if thm == "" || !["open", "input"].contains v then return row else
+    if thm == "" || !["open", "part", "input"].contains v then return row else
     let base := out ++ "/" ++ f
     let a ← ask1 secs (base ++ ".lean") thm
     let more ← (System.FilePath.mk (base ++ ".more")).pathExists
@@ -270,9 +295,9 @@ def sealRow (out : String) (secs : Nat) (row : String) : IO String := do
         | c => pure (match a, c with | .late, _ => a | _, c => c)
     let line (v thm why : String) := "\t".intercalate [f, pc, "outside", v, thm, why]
     return match b with
-      | .yes => if v == "open" then line "proved" thm (why.replace ", once Lean accepts the theorem" "") else row
-      | .no e => line "unknown" "" s!"{e}; {if v == "open" then "all runs stay inside" else why}"
-      | .late => line "unknown" "" s!"no answer of Lean in {secs} seconds; {if v == "open" then "all runs stay inside" else why}"
+      | .yes => if v == "input" then row else line (if v == "open" then "proved" else "unknown") thm (why.replace ", once Lean accepts the theorem" "")
+      | .no e => line "unknown" "" s!"{e}; {if v == "input" then why else "all runs stay inside"}"
+      | .late => line "unknown" "" s!"no answer of Lean in {secs} seconds; {if v == "input" then why else "all runs stay inside"}"
   | _ => return row
 
 def sealAll (out : String) (secs jobs : Nat) (rows : String) : IO String := do
@@ -288,6 +313,8 @@ def sealAll (out : String) (secs jobs : Nat) (rows : String) : IO String := do
 def study1 (r : Req) (l : OLifted) : Verdict × List String :=
   ((do
     let (r, l, seen) ← settle (r.areas.length + 1) r l (← drive l (allArgsOf r) lvls 14 160)
+    let far : Seen ← if seen.bad.isSome || seen.slip.isSome || l.blocks.all (fun b => plain b.body) then pure seen else drive l (allArgsOf r) [65, 129, 257, 513] 3 1100
+    let seen : Seen := { seen with slip := far.slip }
     return (← outsideRow r l seen, ← accessRows r.name (askOf r []) l (allArgsOf r) r.args.length seen) : R (Verdict × List String)).run 0x1234567).1
 
 def rowText (line : String) : String :=
