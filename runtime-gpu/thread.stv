@@ -12,6 +12,8 @@ import runtime.errtrace;
 import runtime.gpu.channel;
 import runtime.panic;
 import runtime.state;
+import runtime.word;
+import std.cell;
 
 extern "stave-intrinsic" {
     fn laneid() -> u32;
@@ -27,7 +29,7 @@ static mut QUEUE: queue_core.QueueCore = queue_core.QueueCore.{
     q_tail: 0,
 };
 static mut QUEUE_SLOTS: [u64; queue_core.QUEUE_CAP * 2] = [0u64; queue_core.QUEUE_CAP * 2];
-static mut QUEUE_INIT_LOCK: u32 = 0;
+static QUEUE_INIT_LOCK: word.Word32 = word.Word32.{ v: cell.UnsafeCell::<u32>.new(0) };
 
 fn q_load64(addr: usize) -> u64 {
     return unsafe("addr is an aligned global QueueCore/QueueSlot u64") atomic.load_u64(addr as *const u64);
@@ -54,15 +56,14 @@ fn q_store32(addr: usize, v: u32) {
 }
 
 pub fn init_queue() {
-    let lockp = unsafe("QUEUE_INIT_LOCK is static global storage") &mut QUEUE_INIT_LOCK as *mut u32;
-    unsafe("lockp is QUEUE_INIT_LOCK") { atomic.lock(lockp); }
+    atomic.lock_word(&QUEUE_INIT_LOCK);
     unsafe("QUEUE_INIT_LOCK is held") {
         if QUEUE.slots == 0 {
             let buf = &mut QUEUE_SLOTS as *mut [u64; queue_core.QUEUE_CAP * 2] as usize;
             QUEUE.init(buf, queue_core.QUEUE_CAP);
         }
     }
-    unsafe("this thread holds QUEUE_INIT_LOCK") { atomic.unlock(lockp); }
+    atomic.unlock_word(&QUEUE_INIT_LOCK);
 }
 
 fn ensure_queue_init() {

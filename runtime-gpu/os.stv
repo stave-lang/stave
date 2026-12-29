@@ -8,53 +8,8 @@ import core.src.wire;
 import runtime.alloc;
 import runtime.atomic;
 import runtime.gpu.channel;
-
-pub const SYS_READ: usize = 0;
-pub const SYS_WRITE: usize = 1;
-pub const SYS_PREAD64: usize = 2;
-pub const SYS_PWRITE64: usize = 3;
-pub const SYS_OPENAT: usize = 4;
-pub const SYS_CLOSE: usize = 5;
-pub const SYS_FSTAT: usize = 6;
-pub const SYS_LSEEK: usize = 7;
-pub const SYS_FSYNC: usize = 8;
-pub const SYS_FDATASYNC: usize = 9;
-pub const SYS_FTRUNCATE: usize = 10;
-pub const SYS_FCNTL: usize = 11;
-pub const SYS_FLOCK: usize = 12;
-pub const SYS_MMAP: usize = 13;
-pub const SYS_MUNMAP: usize = 14;
-pub const SYS_MREMAP: usize = 15;
-pub const SYS_MPROTECT: usize = 16;
-pub const SYS_MADVISE: usize = 17;
-pub const SYS_CLONE3: usize = 18;
-pub const SYS_FUTEX: usize = 19;
-pub const SYS_EXIT_GROUP: usize = 20;
-pub const SYS_GETRANDOM: usize = 21;
-pub const SYS_CLOCK_GETTIME: usize = 22;
-pub const SYS_RT_SIGACTION: usize = 23;
-pub const SYS_RT_SIGPROCMASK: usize = 24;
-pub const SYS_SIGALTSTACK: usize = 25;
-pub const SYS_SCHED_GETAFFINITY: usize = 26;
-pub const SYS_SCHED_YIELD: usize = 27;
-pub const SYS_GETDENTS64: usize = 28;
-pub const SYS_UNLINKAT: usize = 29;
-pub const SYS_MKDIRAT: usize = 30;
-pub const SYS_RENAMEAT2: usize = 31;
-pub const SYS_KILL: usize = 32;
-pub const SYS_GETPID: usize = 33;
-pub const SYS_CLONE: usize = 34;
-pub const SYS_EXIT: usize = 35;
-pub const SYS_READLINKAT: usize = 36;
-pub const SYS_FCHMOD: usize = 37;
-pub const SYS_MEMFD_CREATE: usize = 38;
-pub const SYS_EXECVE: usize = 39;
-pub const SYS_WAIT4: usize = 40;
-pub const SYS_PIPE2: usize = 41;
-pub const SYS_DUP3: usize = 42;
-pub const SYS_CHDIR: usize = 43;
-pub const SYS_PPOLL: usize = 44;
-pub const SYS_UTIMENSAT: usize = 45;
+import runtime.panic;
+import std.bytes;
 
 pub const EPERM: isize = 1;
 pub const ENOENT: isize = 2;
@@ -322,14 +277,19 @@ fn signal_pc(uctx: usize) -> usize {
 
 // ---- files ----
 
-pub unsafe("buf..buf+len is writable for the duration of the call")
-fn read(fd: i32, buf: *mut u8, len: usize) -> isize {
-    return unsafe("buf..buf+len is writable (caller)") read_with_bounce(channel.OP_READ, fd, buf, len, 0, false);
+fn count(r: isize, n: usize) -> isize {
+    if r > 0 && r as% usize > n { panic.trap(panic.KIND_ASSERT, panic.user_site()); }
+    return r;
 }
 
-pub unsafe("buf..buf+len is readable for the duration of the call")
-fn write(fd: i32, buf: *const u8, len: usize) -> isize {
-    return unsafe("buf..buf+len is readable (caller)") write_with_bounce(channel.OP_WRITE, fd, buf, len, 0, false);
+pub fn read(fd: i32, to: &mut bytes.Room) -> isize {
+    let (p, n) = (to.at(), to.left());
+    let r = unsafe("read writes at most n bytes from p, which to lends exclusively") read_with_bounce(channel.OP_READ, fd, p, n, 0, false);
+    return unsafe("count ends the program unless r is an error or at most n, and then read wrote the first r bytes of to") to.took(count(r, n));
+}
+
+pub fn write(fd: i32, b: &[u8]) -> isize {
+    return unsafe("b is borrowed for the duration of the call") write_with_bounce(channel.OP_WRITE, fd, bytes.addr(b) as *const u8, b.len(), 0, false);
 }
 
 pub unsafe("buf..buf+len is writable for the duration of the call")
@@ -342,13 +302,13 @@ fn pwrite64(fd: i32, buf: *const u8, len: usize, off: u64) -> isize {
     return unsafe("buf..buf+len is readable (caller)") write_with_bounce(channel.OP_PWRITE, fd, buf, len, off, true);
 }
 
-pub unsafe("path points to a NUL-terminated byte string")
-fn openat(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> isize {
-    let n = unsafe("path is NUL-terminated (caller)") cstr_len_incl_nul(path);
+pub fn openat(dirfd: i32, path: &bytes.CStr, flags: u32, mode: u32) -> isize {
+    let p = path.at() as *const u8;
+    let n = unsafe("path is a C string") cstr_len_incl_nul(p);
     if n == 0 {
         return -ENAMETOOLONG;
     }
-    return unsafe("path..+n is readable NUL-terminated path") channel.call_posix(
+    return unsafe("p..+n is readable NUL-terminated path") channel.call_posix(
         channel.OP_OPEN,
         0,
         flags as u64,
@@ -357,7 +317,7 @@ fn openat(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> isize {
         0,
         0,
         0,
-        path,
+        p,
         n,
     );
 }
@@ -377,17 +337,13 @@ pub fn close(fd: i32) -> isize {
     );
 }
 
-pub unsafe("st points to a writable buffer of at least 144 bytes")
-fn fstat(fd: i32, st: *mut u8) -> isize {
-    if (st as usize) == 0 {
-        return -EINVAL;
-    }
-    let st_addr = st as usize;
+pub fn fstat(fd: i32, st: &mut [u8; 144]) -> isize {
     for i in 0..STAT_SIZE {
-        unsafe("st..st+144 is writable (caller)") { *((st_addr + i) as *mut u8) = 0u8; }
+        st[i] = 0u8;
     }
+    let st_addr = st as *mut [u8; 144] as usize;
     if channel.is_heap_ptr(st_addr) {
-        return unsafe("st is in global device heap and writable (caller)") channel.call_posix(
+        return unsafe("st is in global device heap and borrowed exclusively") channel.call_posix(
             channel.OP_FSTAT,
             0,
             fd as% u64,
@@ -418,7 +374,7 @@ fn fstat(fd: i32, st: *mut u8) -> isize {
     );
     if r >= 0 {
         unsafe("tmp..+88 and st..+88 are distinct valid buffers") {
-            alloc.copy_bytes(st, tmp as *const u8, wire.STAT_WIRE_SIZE);
+            alloc.copy_bytes(st as *mut [u8; 144] as *mut u8, tmp as *const u8, wire.STAT_WIRE_SIZE);
         }
     }
     unsafe("tmp was allocated with size STAT_WIRE_SIZE and align 8") { alloc.free(tmp, wire.STAT_WIRE_SIZE, 8); }
@@ -547,18 +503,19 @@ pub fn flock(fd: i32, op: i32) -> isize {
     );
 }
 
-pub unsafe("buf..buf+len is writable for the duration of the call")
-fn getdents64(fd: i32, buf: *mut u8, len: usize) -> isize {
-    return unsafe("buf..buf+len is writable (caller)") read_with_bounce(channel.OP_GETDENTS, fd, buf, len, 0, false);
+pub fn getdents64(fd: i32, to: &mut bytes.Room) -> isize {
+    let (p, n) = (to.at(), to.left());
+    let r = unsafe("getdents64 writes at most n bytes from p, which to lends exclusively") read_with_bounce(channel.OP_GETDENTS, fd, p, n, 0, false);
+    return unsafe("count ends the program unless r is an error or at most n, and then getdents64 wrote the first r bytes of to") to.took(count(r, n));
 }
 
-pub unsafe("path points to a NUL-terminated byte string")
-fn unlinkat(dirfd: i32, path: *const u8, flags: u32) -> isize {
-    let n = unsafe("path is NUL-terminated (caller)") cstr_len_incl_nul(path);
+pub fn unlinkat(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    let p = path.at() as *const u8;
+    let n = unsafe("path is a C string") cstr_len_incl_nul(p);
     if n == 0 {
         return -ENAMETOOLONG;
     }
-    return unsafe("path..+n is readable NUL-terminated path") channel.call_posix(
+    return unsafe("p..+n is readable NUL-terminated path") channel.call_posix(
         channel.OP_UNLINK,
         0,
         flags as u64,
@@ -567,18 +524,18 @@ fn unlinkat(dirfd: i32, path: *const u8, flags: u32) -> isize {
         0,
         0,
         0,
-        path,
+        p,
         n,
     );
 }
 
-pub unsafe("path points to a NUL-terminated byte string")
-fn mkdirat(dirfd: i32, path: *const u8, mode: u32) -> isize {
-    let n = unsafe("path is NUL-terminated (caller)") cstr_len_incl_nul(path);
+pub fn mkdirat(dirfd: i32, path: &bytes.CStr, mode: u32) -> isize {
+    let p = path.at() as *const u8;
+    let n = unsafe("path is a C string") cstr_len_incl_nul(p);
     if n == 0 {
         return -ENAMETOOLONG;
     }
-    return unsafe("path..+n is readable NUL-terminated path") channel.call_posix(
+    return unsafe("p..+n is readable NUL-terminated path") channel.call_posix(
         channel.OP_MKDIR,
         0,
         mode as u64,
@@ -587,32 +544,31 @@ fn mkdirat(dirfd: i32, path: *const u8, mode: u32) -> isize {
         0,
         0,
         0,
-        path,
+        p,
         n,
     );
 }
 
-pub unsafe("path points to a NUL-terminated byte string; buf..buf+len is writable for the duration of the call")
-fn readlinkat(dirfd: i32, path: *const u8, buf: *mut u8, len: usize) -> isize {
+pub fn readlinkat(dirfd: i32, path: &bytes.CStr, to: &mut bytes.Room) -> isize {
     let _ = dirfd;
     let _ = path;
-    let _ = buf;
-    let _ = len;
+    let _ = to;
     return -ENOSYS;
 }
 
-pub unsafe("old and new point to NUL-terminated byte strings")
-fn renameat2(olddir: i32, old: *const u8, newdir: i32, new: *const u8, flags: u32) -> isize {
-    let n1 = unsafe("old is NUL-terminated (caller)") cstr_len_incl_nul(old);
-    let n2 = unsafe("new is NUL-terminated (caller)") cstr_len_incl_nul(new);
+pub fn renameat2(olddir: i32, old: &bytes.CStr, newdir: i32, new: &bytes.CStr, flags: u32) -> isize {
+    let op = old.at() as *const u8;
+    let np = new.at() as *const u8;
+    let n1 = unsafe("old is a C string") cstr_len_incl_nul(op);
+    let n2 = unsafe("new is a C string") cstr_len_incl_nul(np);
     if n1 == 0 || n2 == 0 || n1 + n2 > wire.INLINE_CAP {
         return -ENAMETOOLONG;
     }
     let mut packed: [u8; wire.INLINE_CAP] = [0u8; wire.INLINE_CAP];
     let p_base = &mut packed as *mut [u8; wire.INLINE_CAP] as usize;
-    unsafe("n1 + n2 <= INLINE_CAP; old and new are readable (caller)") {
-        alloc.copy_bytes(p_base as *mut u8, old, n1);
-        alloc.copy_bytes((p_base + n1) as *mut u8, new, n2);
+    unsafe("n1 + n2 <= INLINE_CAP; old and new are C strings") {
+        alloc.copy_bytes(p_base as *mut u8, op, n1);
+        alloc.copy_bytes((p_base + n1) as *mut u8, np, n2);
         return channel.call_posix(
             channel.OP_RENAME,
             0,
@@ -761,12 +717,12 @@ fn fork() -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("path, argv, and envp are valid NUL-terminated C strings/arrays")
-fn execve(path: *const u8, argv: *const usize, envp: *const usize) -> isize {
+pub fn execve(path: &bytes.CStr, argv: &bytes.CList, envp: &bytes.CList) -> isize {
     let _ = path;
-    let _ = argv;
-    let _ = envp;
-    return -ENOSYS;
+    match (argv.at(), envp.at()) {
+        (Option.Some(_), Option.Some(_)) => { return -ENOSYS; }
+        _ => { return -EINVAL; }
+    }
 }
 
 pub fn wait4(pid: i32, status: &mut [i32; 1], options: i32) -> isize {
@@ -795,29 +751,24 @@ pub fn dup_min(fd: i32, min: i32) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("path points to a NUL-terminated byte string")
-fn chdir(path: *const u8) -> isize {
+pub fn chdir(path: &bytes.CStr) -> isize {
     let _ = path;
     return -ENOSYS;
 }
 
-pub unsafe("name points to a NUL-terminated byte string")
-fn memfd_create(name: *const u8, flags: u32) -> isize {
+pub fn memfd_create(name: &bytes.CStr, flags: u32) -> isize {
     let _ = name;
     let _ = flags;
     return -ENOSYS;
 }
 
-pub unsafe("fds..fds+8n is writable; ts is null or two readable i64 words")
-fn ppoll(fds: *mut u8, n: usize, ts: *const i64) -> isize {
+pub fn ppoll(fds: &mut [u32], ts: Option<&mut [i64; 2]>) -> isize {
     let _ = fds;
-    let _ = n;
     let _ = ts;
     return -ENOSYS;
 }
 
-pub unsafe("path points to a NUL-terminated byte string")
-fn utimensat_now(dirfd: i32, path: *const u8, flags: u32) -> isize {
+pub fn utimensat_now(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
     let _ = dirfd;
     let _ = path;
     let _ = flags;

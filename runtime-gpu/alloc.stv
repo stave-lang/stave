@@ -9,6 +9,8 @@ import runtime.atomic;
 import runtime.gpu.channel;
 import runtime.panic;
 import runtime.state;
+import runtime.word;
+import std.cell;
 
 pub const NCLASS: usize = alloc_core.NCLASS;
 pub const MAX_SMALL: usize = alloc_core.MAX_SMALL;
@@ -28,19 +30,14 @@ static mut HEAP_CORE: alloc_core.AllocCore = alloc_core.AllocCore.{
     bitmap: 0,
     bins: [0usize; 64],
 };
-static mut ALLOC_LOCK: u32 = 0;
+static ALLOC_LOCK: word.Word32 = word.Word32.{ v: cell.UnsafeCell::<u32>.new(0) };
 
 pub fn init(heap_base: usize, heap_mapped: usize, heap_max: usize) {
-    let w = alloc_lock();
-    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    atomic.lock_word(&ALLOC_LOCK);
     unsafe("ALLOC_LOCK is held") {
         HEAP_CORE.init(heap_base, heap_mapped, heap_max);
     }
-    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
-}
-
-fn alloc_lock() -> *mut u32 {
-    return unsafe("ALLOC_LOCK is static global storage") &mut ALLOC_LOCK as *mut u32;
+    atomic.unlock_word(&ALLOC_LOCK);
 }
 
 fn gpu_heap_grow(cur_mapped_end: usize, ask_bytes: usize) -> usize {
@@ -71,14 +68,13 @@ fn ensure_init() {
     let hb = unsafe("ctl points to initialized ControlBlock") (*ctl).heap_base as usize;
     let hm = unsafe("ctl points to initialized ControlBlock") (*ctl).heap_mapped as usize;
     let hx = unsafe("ctl points to initialized ControlBlock") (*ctl).heap_max as usize;
-    let w = alloc_lock();
-    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    atomic.lock_word(&ALLOC_LOCK);
     unsafe("ALLOC_LOCK is held") {
         if HEAP_CORE.ready == 0 {
             HEAP_CORE.init(hb, hm, hx);
         }
     }
-    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+    atomic.unlock_word(&ALLOC_LOCK);
 }
 
 pub fn alloc(size: usize, alignment: usize) -> *mut u8 {
@@ -101,10 +97,9 @@ pub fn try_alloc(size: usize, alignment: usize) -> *mut u8 {
     if c < NCLASS {
         return small_alloc(c);
     }
-    let w = alloc_lock();
-    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    atomic.lock_word(&ALLOC_LOCK);
     let p = unsafe("ALLOC_LOCK is held and HEAP_CORE is initialized") alloc_core.large_alloc_locked(&mut HEAP_CORE, size, alignment, gpu_heap_grow);
-    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+    atomic.unlock_word(&ALLOC_LOCK);
     return p;
 }
 
@@ -118,12 +113,11 @@ fn free(p: *mut u8, size: usize, alignment: usize) {
         unsafe("p is a dead block of class c (caller)") { small_free(p, c); }
         return;
     }
-    let w = alloc_lock();
-    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    atomic.lock_word(&ALLOC_LOCK);
     unsafe("ALLOC_LOCK is held; p came from large_alloc_locked (caller)") {
         alloc_core.free_core(&mut HEAP_CORE, p, size, alignment);
     }
-    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+    atomic.unlock_word(&ALLOC_LOCK);
 }
 
 pub unsafe("p came from alloc/realloc with old_size and alignment; on return only the result is used")
@@ -154,10 +148,9 @@ fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -
     }
     ensure_init();
     if co >= NCLASS && cn >= NCLASS {
-        let w = alloc_lock();
-        unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+        atomic.lock_word(&ALLOC_LOCK);
         let q = unsafe("ALLOC_LOCK is held; p came from large_alloc (caller)") alloc_core.try_realloc_core(&mut HEAP_CORE, p, old_size, alignment, new_size, gpu_heap_grow);
-        unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+        atomic.unlock_word(&ALLOC_LOCK);
         return q;
     }
     let q = try_alloc(new_size, alignment);
@@ -173,11 +166,10 @@ fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -
 }
 
 pub fn mapped() -> (usize, usize) {
-    let w = alloc_lock();
-    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    atomic.lock_word(&ALLOC_LOCK);
     let s = unsafe("ALLOC_LOCK is held") HEAP_CORE.small_mapped;
     let l = unsafe("ALLOC_LOCK is held") HEAP_CORE.large_mapped;
-    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+    atomic.unlock_word(&ALLOC_LOCK);
     return (s, l);
 }
 
@@ -229,8 +221,7 @@ fn small_alloc(c: usize) -> *mut u8 {
             return p;
         }
     }
-    let w = alloc_lock();
-    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    atomic.lock_word(&ALLOC_LOCK);
     let p = unsafe("ALLOC_LOCK is held") alloc_core.small_alloc_locked(&mut HEAP_CORE, c, gpu_heap_grow);
     if (p as usize) != 0 && (b as usize) != 0 {
         let batch = tls_batch(c);
@@ -240,7 +231,7 @@ fn small_alloc(c: usize) -> *mut u8 {
             }
         }
     }
-    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+    atomic.unlock_word(&ALLOC_LOCK);
     return p;
 }
 
@@ -261,20 +252,18 @@ fn small_free(p: *mut u8, c: usize) {
             return;
         }
         let keep = tls_batch(c);
-        let w = alloc_lock();
-        unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+        atomic.lock_word(&ALLOC_LOCK);
         unsafe("ALLOC_LOCK is held; b is this thread's block") {
             flush_tls_bin_locked(b, c, keep);
         }
-        unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+        atomic.unlock_word(&ALLOC_LOCK);
         return;
     }
-    let w = alloc_lock();
-    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    atomic.lock_word(&ALLOC_LOCK);
     unsafe("ALLOC_LOCK is held; p is a dead block of class c (caller)") {
         alloc_core.small_free_locked(&mut HEAP_CORE, p, c);
     }
-    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+    atomic.unlock_word(&ALLOC_LOCK);
 }
 
 pub fn flush_thread_cache() {
@@ -294,14 +283,13 @@ pub fn flush_thread_cache() {
     if !any {
         return;
     }
-    let w = alloc_lock();
-    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    atomic.lock_word(&ALLOC_LOCK);
     for c in 0..NCLASS {
         unsafe("ALLOC_LOCK is held; b is this thread's block") {
             flush_tls_bin_locked(b, c, 0);
         }
     }
-    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+    atomic.unlock_word(&ALLOC_LOCK);
 }
 
 unsafe("ALLOC_LOCK is held; b is this thread's block")

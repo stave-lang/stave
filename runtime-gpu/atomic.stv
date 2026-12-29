@@ -1,5 +1,7 @@
 // runtime.atomic: GPU sequentially consistent atomics and spinlock over PTX intrinsics.
 
+import runtime.word;
+
 extern "stave-intrinsic" {
     fn fence_sc_gpu();
     fn ld_acquire_gpu_u32(p: usize) -> u32;
@@ -90,16 +92,13 @@ fn cas_u64(p: *mut u64, expected: u64, new: u64) -> u64 {
     }
 }
 
-// ---- GPU spinlock with nanosleep backoff ----
-
-pub unsafe("w is a 4-byte aligned lock word in global memory (initially 0) that outlives every holder and waiter")
-fn lock(w: *mut u32) {
+pub fn lock_word(w: &word.Word32) {
     let mut ns: u32 = 64;
     loop {
-        if unsafe("w is a valid global lock word (caller)") atom_cas_gpu_u32_acqrel(w as usize, 0, 1) == 0 {
+        if w.cas(0, 1) == 0 {
             return;
         }
-        while unsafe("w is a valid global lock word (caller)") ld_acquire_gpu_u32(w as usize) != 0 {
+        while w.load() != 0 {
             unsafe("nanosleep yields the warp slot while waiting") { nanosleep(ns); }
             if ns < 8192 {
                 ns = ns * 2;
@@ -108,14 +107,27 @@ fn lock(w: *mut u32) {
     }
 }
 
+pub fn try_lock_word(w: &word.Word32) -> bool {
+    return w.cas(0, 1) == 0;
+}
+
+pub fn unlock_word(w: &word.Word32) {
+    unsafe("the lock word is held by this thread and lives through the call") {
+        st_release_gpu_u32(w.v.get() as usize, 0);
+    }
+}
+
+pub unsafe("w is a 4-byte aligned lock word in global memory (initially 0) that outlives every holder and waiter")
+fn lock(w: *mut u32) {
+    lock_word(unsafe("w is a live aligned word in global memory") &*(w as *const word.Word32));
+}
+
 pub unsafe("w is a 4-byte aligned lock word in global memory that outlives every holder and waiter")
 fn try_lock(w: *mut u32) -> bool {
-    return unsafe("w is a valid global lock word (caller)") atom_cas_gpu_u32_acqrel(w as usize, 0, 1) == 0;
+    return try_lock_word(unsafe("w is a live aligned word in global memory") &*(w as *const word.Word32));
 }
 
 pub unsafe("w is a lock word held by this thread")
 fn unlock(w: *mut u32) {
-    unsafe("w is held by this thread (caller)") {
-        st_release_gpu_u32(w as usize, 0);
-    }
+    unlock_word(unsafe("w is a live aligned word held by this thread") &*(w as *const word.Word32));
 }

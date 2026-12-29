@@ -1,0 +1,100 @@
+import std.cell;
+
+extern "stave-intrinsic" {
+    fn fence_sc_gpu();
+    fn ld_acquire_gpu_u32(p: usize) -> u32;
+    fn ld_acquire_gpu_u64(p: usize) -> u64;
+    fn atom_exch_gpu_u32_acqrel(p: usize, v: u32) -> u32;
+    fn atom_exch_gpu_u64_acqrel(p: usize, v: u64) -> u64;
+    fn atom_add_gpu_u32_acqrel(p: usize, v: u32) -> u32;
+    fn atom_add_gpu_u64_acqrel(p: usize, v: u64) -> u64;
+    fn atom_cas_gpu_u32_acqrel(p: usize, expected: u32, new: u32) -> u32;
+    fn atom_cas_gpu_u64_acqrel(p: usize, expected: u64, new: u64) -> u64;
+}
+
+pub struct Word32 {
+    pub v: cell.UnsafeCell<u32>,
+}
+
+pub struct Word64 {
+    pub v: cell.UnsafeCell<u64>,
+}
+
+unsafe("the value is read and written only by atomic instructions") impl Sync for Word32 {}
+unsafe("the value is read and written only by atomic instructions") impl Sync for Word64 {}
+
+impl Word32 {
+    pub fn addr(&self) -> usize {
+        return self.v.get() as usize;
+    }
+
+    pub fn load(&self) -> u32 {
+        unsafe("the address is that of a live aligned global u32") {
+            fence_sc_gpu();
+            return ld_acquire_gpu_u32(self.v.get() as usize);
+        }
+    }
+
+    pub fn swap(&self, x: u32) -> u32 {
+        unsafe("the address is that of a live aligned global u32") {
+            fence_sc_gpu();
+            let old = atom_exch_gpu_u32_acqrel(self.v.get() as usize, x);
+            fence_sc_gpu();
+            return old;
+        }
+    }
+
+    pub fn add(&self, x: u32) -> u32 {
+        unsafe("the address is that of a live aligned global u32") {
+            fence_sc_gpu();
+            let old = atom_add_gpu_u32_acqrel(self.v.get() as usize, x);
+            fence_sc_gpu();
+            return old;
+        }
+    }
+
+    pub fn cas(&self, old: u32, new: u32) -> u32 {
+        unsafe("the address is that of a live aligned global u32") {
+            fence_sc_gpu();
+            let r = atom_cas_gpu_u32_acqrel(self.v.get() as usize, old, new);
+            fence_sc_gpu();
+            return r;
+        }
+    }
+}
+
+impl Word64 {
+    pub fn load(&self) -> u64 {
+        unsafe("the address is that of a live aligned global u64") {
+            fence_sc_gpu();
+            return ld_acquire_gpu_u64(self.v.get() as usize);
+        }
+    }
+
+    pub fn swap(&self, x: u64) -> u64 {
+        unsafe("the address is that of a live aligned global u64") {
+            fence_sc_gpu();
+            let old = atom_exch_gpu_u64_acqrel(self.v.get() as usize, x);
+            fence_sc_gpu();
+            return old;
+        }
+    }
+
+    pub fn add(&self, x: u64) -> u64 {
+        unsafe("the address is that of a live aligned global u64") {
+            fence_sc_gpu();
+            let old = atom_add_gpu_u64_acqrel(self.v.get() as usize, x);
+            fence_sc_gpu();
+            return old;
+        }
+    }
+
+    pub fn cas(&self, old: u64, new: u64) -> u64 {
+        unsafe("the address is that of a live aligned global u64") {
+            fence_sc_gpu();
+            let r = atom_cas_gpu_u64_acqrel(self.v.get() as usize, old, new);
+            fence_sc_gpu();
+            return r;
+        }
+    }
+}
