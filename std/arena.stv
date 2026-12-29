@@ -86,7 +86,7 @@ impl Arena {
         match self.slots::<T>(xs.len()) {
             Option.Some(free) => {
                 let mut s = free;
-                if !s.append(xs) { return Result.Err(alloc_error()); }
+                let _ = s.append(xs);
                 return Result.Ok(s.filled());
             }
             Option.None => { return Result.Err(alloc_error()); }
