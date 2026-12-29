@@ -370,7 +370,8 @@ theorem symStepA64_next_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     (hcov : readsCovered aoReads irReads = true)
     (hsfx : ∃ pfx, SymWriteIr aoWrites = pfx ++ SymWriteIr s'.writes)
     (hreads_sub : ∀ r ∈ s'.reads, r ∈ aoReads)
-    (hmid_inv : ss.memId = (SymWriteIr ss.writes).length) :
+    (hmid_inv : ss.memId = (SymWriteIr ss.writes).length)
+    (hmrs : ∀ r, instr = .mrs r .tpidr_el0 → L.x28 = none) :
     ∃ a', A64.execInstr a w instr = .next a' ∧
       A64FrameRel L c spVarId fpVarId initRegs ρ s' a' ∧
       s'.memId = (SymWriteIr s'.writes).length := by
@@ -388,7 +389,7 @@ theorem symStepA64_next_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
   | stp wd rt1 rt2 addr =>
     exact symStepA64_stp_sound hOk hsp_var hfp_var hrel hstep hmem_step hir_all hwrite_code_disj hmatch hsfx hmid_inv
   | _ =>
-    obtain ⟨a', hx, hrel'⟩ := symStepA64_pure_next_sound trivial hrel hmem_step.2.2.2.2 hstep
+    obtain ⟨a', hx, hrel'⟩ := symStepA64_pure_next_sound trivial hrel hmem_step.2.2.2.2 hmrs hstep
     exact ⟨a', hx, hrel', hmid_iff.mpr hmid_inv⟩
 
 inductive A64SymTrace (c : Code) (tenv : TrapEnv) (fm : FrameMode)
@@ -661,7 +662,7 @@ theorem replayA64Trace_sound {L : Layout} {c : Code} {tenv : TrapEnv}
     {spVarId fpVarId : Nat} {initRegs : Fin 31 → SymExpr} {cuts : List CutSpec}
     {ρ : SymEnv} {exitLr : BitVec 64} {ss : SymState} {a : A64.State} {ao : A64Outcome}
     {irRev : List SymWrite} {irReads : List SymRead}
-    (hOk : L.Ok c)
+    (hOk : L.Ok c) (hmute : Mac.Mute L c)
     (hsp_var : ρ.vars spVarId = L.entrySp)
     (hfp_var : L.frameMode ≠ .frameless → ρ.vars fpVarId = L.savedFpAddr)
     (hrel : A64FrameRel L c spVarId fpVarId initRegs ρ ss a)
@@ -773,7 +774,7 @@ theorem replayA64Trace_sound {L : Layout} {c : Code} {tenv : TrapEnv}
     have ⟨_, _, _, hst_inc⟩ := symStepA64_writes_monotone hstep (.inl rfl)
     have ⟨hsfx', hreads', _, hle'⟩ := htail.writes_reads_monotone
     obtain ⟨a1, hx, hrel1, hmid1⟩ := symStepA64_next_sound (hdec_eq hdec) hOk hsp_var hfp_var hrel hstep
-      hmem_step hir_all hwrite_code_disj hread_disj hmatch hcov hsfx' hreads' hmid_inv
+      hmem_step hir_all hwrite_code_disj hread_disj hmatch hcov hsfx' hreads' hmid_inv (hmute.at hdec)
     obtain ⟨a_end, hsteps, hpc_end, hrel_end, _⟩ := ih hrel1 hao_cond hmatch hcov hmid1
     have hns := hcode_stop hrel hnostub hin
     have hst := (hstep_code hrel hin hdec).trans hx
@@ -837,10 +838,10 @@ theorem replayA64Trace_sound {L : Layout} {c : Code} {tenv : TrapEnv}
 theorem runPrologueSpills_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     {initRegs : Fin 31 → SymExpr} {entryPc : BitVec 64} {fuel : Nat}
     {ρ : SymEnv} {ss sPost : SymState} {a : A64.State}
-    (hOk : L.Ok c)
+    (hOk : L.Ok c) (hmute : Mac.Mute L c)
     (hsp_var : ρ.vars spVarId = L.entrySp)
     (hfp_var : L.frameMode ≠ .frameless → ρ.vars fpVarId = L.savedFpAddr)
-    (hthr : ρ.vars threadVar = L.thread)
+    (hthr : Homes L ρ.vars)
     (hrel : A64FrameRel L c spVarId fpVarId initRegs ρ ss a)
     (hmem0 : ss.memId = 0)
     (hw_empty : SymWriteIr ss.writes = [])
@@ -970,7 +971,7 @@ theorem runPrologueSpills_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
                         simp at this
                       obtain ⟨a1, hx, hrel1, _⟩ := symStepA64_next_sound hdec_w hOk hsp_var hfp_var hrel hs
                         hms_empty (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
-                        hmatch_empty hcov_empty ⟨[], by simp [SymWriteIr]⟩ (fun _ h => h) hmid_inv
+                        hmatch_empty hcov_empty ⟨[], by simp [SymWriteIr]⟩ (fun _ h => h) hmid_inv (hmute.at hdec)
                       have hpc_al : a.pc.toNat % 4 = 0 := by
                         rw [hrel.1]; unfold Code.decodeAt Code.readU32 at hdec
                         by_cases hm : (ss.pc.toNat % 4 != 0) = true

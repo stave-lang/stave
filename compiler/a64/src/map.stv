@@ -532,7 +532,7 @@ fn trap_kind_name(k: u8) -> &str {
 fn render_func(out: &mut vec.Vec<u8>, f: &FuncRec, img: &image.Image, text_addr: u64, stub_size: u64, sym_addr: &[u64], sym_stub: &[u64]) {
     let si = f.sym as usize;
     let vaddr = if si < sym_addr.len() then sym_addr[si] else 0u64;
-    let text_lo = if vaddr >= text_addr && text_addr != 0 then vaddr - text_addr else 0u64;
+    let text_lo = if vaddr >= text_addr then vaddr - text_addr else 0u64;
     let text_hi = text_lo + (f.code_len as u64);
     bytes.push_str(out, "fn @");
     bytes.push_u32(out, f.func);

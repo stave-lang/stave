@@ -919,14 +919,14 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
         return emit_and_link_gpu_target(rm, &gpu_opts, t_start, err, out);
     }
     if bytes.is_macos_target(rm.target) {
-        if gpu_opts.want_map {
-            fmt_cmd.push_refusal(err, "codegen", mem.str_bytes("--dump=map is not supported for `aarch64-macos`"));
-            return Result.Err(EXIT_USAGE);
-        }
-        let mut no_map: Option<a64_map.Map> = Option.None;
-        let (img, _) = emit_native(rm, gpu, release, &gpu_opts.bare, t_start, &mut no_map, err, out)?;
+        let mut map_data: Option<a64_map.Map> = if gpu_opts.want_map then Option.Some(a64_map.Map.new()) else Option.None;
+        let (img, _) = emit_native(rm, gpu, release, &gpu_opts.bare, t_start, &mut map_data, err, out)?;
         let t_emitted = t_start + out.codegen_ns;
-        let linked = macos_link.link(rm, &img, err)?;
+        let (linked, lay) = macos_link.link(rm, &img, err)?;
+        match &map_data {
+            Option.Some(mp) => { out.map_out = Option.Some(map_text(mp, rm, release, &img, &lay)); }
+            Option.None => {}
+        }
         out.link_ns = time.now_ns() - t_emitted;
         return Result.Ok(linked);
     }
@@ -958,10 +958,7 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
         Option.Some(mp) => {
             match elf.link_with_layout(&img) {
                 Result.Ok((b, lay)) => {
-                    let mut tn = vec.Vec::<u8>.new();
-                    bytes.push_target(&mut tn, rm.target);
-                    let tname = text.string_of(tn.as_slice());
-                    out.map_out = Option.Some(mp.render(tname.as_str(), release, &img, lay.text_addr, lay.stub_size, lay.sym_addr.as_slice(), lay.sym_stub.as_slice()));
+                    out.map_out = Option.Some(map_text(&mp, rm, release, &img, &lay));
                     out.link_ns = time.now_ns() - t_emitted;
                     return Result.Ok(b);
                 }
@@ -977,6 +974,13 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
         }
         Result.Err(msg) => { return Result.Err(link_failed(msg.as_slice(), err)); }
     }
+}
+
+fn map_text(mp: &a64_map.Map, rm: &model.Module, release: bool, img: &image.Image, lay: &elf.TextLayout) -> vec.Vec<u8> {
+    let mut tn = vec.Vec::<u8>.new();
+    bytes.push_target(&mut tn, rm.target);
+    let tname = text.string_of(tn.as_slice());
+    return mp.render(tname.as_str(), release, img, lay.text_addr, lay.stub_size, lay.sym_addr.as_slice(), lay.sym_stub.as_slice());
 }
 
 fn main_stack_of(rep: &Option<stack.Report>) -> u64 {

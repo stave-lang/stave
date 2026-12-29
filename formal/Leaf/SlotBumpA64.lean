@@ -396,7 +396,7 @@ theorem bump_goal (hP : (prog lo hi guard).Ok) : FnGoal (contract (prog lo hi gu
             exact ⟨by show (a.sp - 32#64).toNat + 0 + 16 + 8 ≤ _; omega, by show 24 ≤ guard; omega⟩,
           by rw [s14]; show _ ≤ _ + 48; omega, by rw [s14]; show lo ≤ _ + guard / 2; omega, fun h => nomatch h⟩
       refine turn_call hP hhi (by show lo ≤ _; omega) (runs2.silent (.more (tr := []) (.silent g3) (.more (tr := []) (.silent g4) (.here _))))
-        (bump_call e5p hf) rfl (List.mem_singleton.mpr rfl) T14 G14 site (places 1) rfl (takes hf d14 i14) E.block fun v m' b' K => ?_
+        (bump_call e5p hf) rfl (List.mem_singleton.mpr rfl) T14 G14 site (places 1) rfl (takes hf d14 i14) E.block (fun _ => by decide) fun v m' b' K => ?_
       obtain ⟨z', rfl, hz', hax⟩ := back_int K
       exact .inr ⟨_, z', m', (old_val _ (by decide)).trans e5n, hz', r24, rfl, by rw [K.pc, r14]; rfl, hax,
         by rw [K.regs _ (by decide), x14], K.frame⟩

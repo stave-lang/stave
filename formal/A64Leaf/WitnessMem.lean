@@ -281,7 +281,7 @@ theorem entry (z : Int) (d : BitVec 64) (hz : (Ir.IT.mk false 64).fits z = true)
     subst hr
     cases hk
   · have h : ∀ i : Nat, i < 32 → (machineMem (0x7fe0#64 + BitVec.ofNat 64 i)).isSome = true := by decide +kernel
-    exact ⟨fun i hi => Option.isSome_iff_exists.mp (h i hi), rfl⟩
+    exact .plain ⟨fun i hi => Option.isSome_iff_exists.mp (h i hi), fun _ => rfl⟩ rfl (by decide +kernel)
   · intro k t v ht hv
     match k with
     | 0 =>

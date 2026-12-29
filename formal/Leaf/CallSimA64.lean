@@ -189,7 +189,7 @@ structure Spot (W : World) (P : Prog A64.Reg) (M M' : Module) (f : FnId) (n : Na
     (fm : FrameMode) (setup : Bool) (tbl : Known) (m0 : Mem) (a0 : A64.State) (K : CutSpec) (φ φ1 : Frame) (m : Mem) (a a' : A64.State) :
     Prop where
   same : Same W.toFixed M.tab f n bs cs src φ φ1
-  cut : CutRel M'.tab.types (lay P f fm m0 a0) (P.body f) f K (full P fm a0 a0) ⟨[φ1], m⟩ a'
+  cut : CutRel M'.tab.types (lay M P f fm m0 a0) (P.body f) f K (full P fm a0 a0) ⟨[φ1], m⟩ a'
   near : Close P fm a0 a a'
   kept : Kept P M f m0 a0 m a
   since : Reach (contract P M) a0 a ∨ P.lo + fm.totalSize ≤ a0.sp.toNat
@@ -239,12 +239,12 @@ theorem Scene.filled : ∀ x, Lack P a0.sp.toNat fm.totalSize x → ∃ d : BitV
 
 theorem Scene.holds {m : Mem} {a a' : A64.State} (K : Kept P M f m0 a0 m a) (h : Close P fm a0 a a')
     (hf : ∀ x, Lack P a0.sp.toNat fm.totalSize x → ∃ d : BitVec 8, a'.mem x = some d) :
-    MemHolds (lay P f fm m0 a0) (P.body f) m a' := by
+    MemHolds (lay M P f fm m0 a0) (P.body f) m a' := by
   obtain ⟨n1, n2, n3, n4, n5, n6, n7⟩ := H.nums
   obtain ⟨_, _, _, e4, _, e6⟩ := cut_facts h
-  exact Leaf.A.holds_of H.ok H.enter.high n6 H.inside K.mem K.thread (by rw [← e4]; exact K.sys.trans H.enter.block) e6 hf
+  exact Leaf.A.holds_of H.ok H.enter.high n6 H.inside K.mem K.thread (fun t => by rw [← e4]; exact (K.sys t).trans (H.enter.block.sys t)) e6 hf
 
-theorem Scene.layout : (lay P f fm m0 a0).Ok (P.body f) := by
+theorem Scene.layout : (lay M P f fm m0 a0).Ok (P.body f) := by
   obtain ⟨n1, n2, n3, n4, n5, n6, n7⟩ := H.nums
   obtain ⟨hd, b0, _, _, _, _, _, _, _, _, _, _, h⟩ := resolveCuts_head H.good.found H.good.body
   have hi1 := H.inside.low
@@ -253,8 +253,8 @@ theorem Scene.layout : (lay P f fm m0 a0).Ok (P.body f) := by
   have hap := H.ok.apart
   exact Leaf.A.layout_ok H.base (by omega) n5 n7 (Leaf.A.frame_shape H.mode (probe_clean H.good.probed) h) (by omega)
 
-theorem Scene.entry {big : Mem} (B : MemHolds (lay P f fm m0 a0) (P.body f) big (full P fm a0 a0)) :
-    EntryAt M' f (lay P f fm m0 a0) (P.body f) args big (full P fm a0 a0) := by
+theorem Scene.entry {big : Mem} (B : MemHolds (lay M P f fm m0 a0) (P.body f) big (full P fm a0 a0)) :
+    EntryAt M' f (lay M P f fm m0 a0) (P.body f) args big (full P fm a0 a0) := by
   obtain ⟨hd, b0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11⟩ := resolveCuts_head H.good.found H.good.body
   have hT := H.tab
   have g1' : M.head? f = some hd := H.headSame.symm.trans g1
@@ -263,7 +263,7 @@ theorem Scene.entry {big : Mem} (B : MemHolds (lay P f fm m0 a0) (P.body f) big 
   have ha := H.abi hd g1'
   have hb : M'.block? f 0 = some b0 := by unfold Ir.Module.block?; rw [H.good.body]; exact g2
   refine ⟨hd, b0, g1, hb, g3, g4, g5, g6, g7, hargs.1, by show _ ≤ 9 + fm.holes.length; rw [H.mode]; exact g8, g9, g10, B.ok, H.layout, B.disjoint, B.code, B.text,
-    B.frame, B.agree, H.enter.pc, rfl, fun k t v ht hv => ?_⟩
+    ⟨B.frame, by rw [hT]; exact Leaf.A.lay_seat (a := full P fm a0 a0) H.enter.block⟩, B.agree, H.enter.pc, rfl, fun k t v ht hv => ?_⟩
   have hk : k < hd.params.length := (List.getElem?_eq_some_iff.mp ht).1
   have h3 := hargs.2.1
   rw [ha] at h3
@@ -281,7 +281,7 @@ theorem Scene.entry {big : Mem} (B : MemHolds (lay P f fm m0 a0) (P.body f) big 
   obtain ⟨w, h5, h6⟩ := (held_scalar h9).mp (hargs.2.2 k t v _ ht hv h4)
   cases h5
   rw [Leaf.A.reg_eq (a := a0) (List.getElem?_eq_getElem hk8)] at h6
-  rw [A64Leaf.argWord_plain (show (lay P f fm m0 a0).frameMode.holes = [] from probe_clean H.good.probed)]
+  rw [A64Leaf.argWord_plain (show (lay M P f fm m0 a0).frameMode.holes = [] from probe_clean H.good.probed)]
   exact h6
 
 theorem Scene.fall {s : Ir.State} {a1 a : A64.State} {R : Ir.State → A64.State → Prop} (h1 : Reach (contract P M) a0 a ∨ P.lo + fm.totalSize ≤ a0.sp.toNat)
@@ -296,7 +296,7 @@ theorem Scene.fall {s : Ir.State} {a1 a : A64.State} {R : Ir.State → A64.State
   omega
 
 theorem Scene.leave {m' : Mem} {b b' : A64.State} {v : Option Val} (K : Kept P M f m0 a0 m' b) (h : Close P fm a0 b b')
-    (x : ExitAt tbl.ret M' f (lay P f fm m0 a0) (P.body f) (full P fm a0 a0) v m' b') : Leave P M f m0 a0 v m' b := by
+    (x : ExitAt tbl.ret M' f (lay M P f fm m0 a0) (P.body f) (full P fm a0 a0) v m' b') : Leave P M f m0 a0 v m' b := by
   obtain ⟨hd, x1, x2, x3, x4, _, _, _, _, _, _, x11⟩ := x
   have x1 : M.head? f = some hd := H.headSame.symm.trans x1
   have ha := H.abi hd x1
@@ -388,15 +388,15 @@ theorem Scene.back {locals b i : Nat} {K N : CutSpec} {φ φ1 : Frame} {m m' : M
     rw [hgl x hx]
     unfold Lack at hx
     exact Leaf.A.frame_byte n7 c14 ⟨hx.1, hx.2.2⟩
-  have hbase : (lay P f fm m0 a0).frameSpan.base.toNat = a0.sp.toNat - fm.totalSize := Leaf.X.sub_toNat n7
-  have hmode : (lay P f fm m0 a0).frameMode = .leafFrame locals [] := hfm
-  have hfpa : (lay P f fm m0 a0).savedFpAddr.toNat = a0.sp.toNat - 16 := by
+  have hbase : (lay M P f fm m0 a0).frameSpan.base.toNat = a0.sp.toNat - fm.totalSize := Leaf.X.sub_toNat n7
+  have hmode : (lay M P f fm m0 a0).frameMode = .leafFrame locals [] := hfm
+  have hfpa : (lay M P f fm m0 a0).savedFpAddr.toNat = a0.sp.toNat - 16 := by
     unfold Layout.savedFpAddr
     rw [hmode]
     show (_ + BitVec.ofNat 64 locals).toNat = _
     rw [hoff _ _ (by omega), hbase]
     omega
-  have hlra : (lay P f fm m0 a0).savedLrAddr.toNat = a0.sp.toNat - 8 := by
+  have hlra : (lay M P f fm m0 a0).savedLrAddr.toNat = a0.sp.toNat - 8 := by
     unfold Layout.savedLrAddr
     show (_ + BitVec.ofNat 64 8).toNat = _
     rw [hoff _ _ (by omega), hfpa]
@@ -456,7 +456,7 @@ theorem Scene.back {locals b i : Nat} {K N : CutSpec} {φ φ1 : Frame} {m m' : M
           rw [hs] at h
           obtain ⟨p, hp, rfl⟩ := slotOf_mem hs
           obtain ⟨h8, h9⟩ := hsaved p hp
-          have h10 : ((lay P f fm m0 a0).savedFpAddr - BitVec.ofNat 64 p.2).toNat = a0.sp.toNat - 16 - p.2 := by
+          have h10 : ((lay M P f fm m0 a0).savedFpAddr - BitVec.ofNat 64 p.2).toNat = a0.sp.toNat - 16 - p.2 := by
             rw [Leaf.X.sub_toNat (by omega), hfpa]
           exact (hword _ (by omega) (by omega)).trans h
   · intro q hq
@@ -481,7 +481,7 @@ theorem Scene.back {locals b i : Nat} {K N : CutSpec} {φ φ1 : Frame} {m m' : M
         show (φ1.env.insert q.vid v)[q.vid]? = _
         exact Std.TreeMap.getElem?_insert_self
     · obtain ⟨p1, w, x, p2, p3, p4⟩ := c17 q h6
-      have hboth : A64Leaf.CutPlaceOk M'.tab.types (lay P f fm m0 a0) { b' with mem := g' } q ∧
+      have hboth : A64Leaf.CutPlaceOk M'.tab.types (lay M P f fm m0 a0) { b' with mem := g' } q ∧
           readPlace ({ b' with mem := g' } : A64.State) q.place = readPlace a' q.place := by
         unfold A64Leaf.CutPlaceOk at p1 ⊢
         cases hp : q.place with
@@ -572,6 +572,11 @@ theorem Scene.site (hleaf : LeafBody M1 f) {K : CutSpec} {φ φ1 : Frame} {m : M
   have hk := H.good.each K hK
   unfold checkCut at hk
   rw [ite_eq_left hs] at hk
+  obtain ⟨hhome, hk⟩ : A64Leaf.homeKept M K = true ∧ (siteCheck M f (P.body f) who fm tbl cuts bs blocks cs src K).map (fun _ => ()) = .ok () := by
+    split at hk
+    · rename_i h
+      exact ⟨h, hk⟩
+    · cases hk
   obtain ⟨g, hg⟩ : ∃ g, siteCheck M f (P.body f) who fm tbl cuts bs blocks cs src K = .ok g := by
     cases h : siteCheck M f (P.body f) who fm tbl cuts bs blocks cs src K with
     | error e => rw [h] at hk; cases hk
@@ -747,11 +752,20 @@ theorem Scene.site (hleaf : LeafBody M1 f) {K : CutSpec} {φ φ1 : Frame} {m : M
     · obtain ⟨v', h3, h4⟩ := hok j t h1
       rw [h2] at h3; cases h3
       exact h4
+  have hseat : A64Leaf.inX28 M.tab.target = true → readReg a 28#5 = readReg a0 28#5 := by
+    intro t
+    refine (reg_gprs e1 _).trans ?_
+    have h1 := c16 28#5 (by decide)
+    rw [show (lay M P f fm m0 a0).frameMode = .leafFrame locals [] from hfm] at h1
+    have h2 : slotOf K.saved (28#5 : BitVec 5).toNat = none := A64Leaf.homeKept_slot hhome t
+    dsimp only at h1
+    rw [ite_eq_right (by decide), ite_eq_right (by decide), h2] at h1
+    exact h1
   obtain ⟨b1, x1, x2, x3, x4, x5, x6, x7⟩ := Leaf.A.enter_callee (g := g) (as := as) H.ok H.enter.high (KeptSlots.nil S.kept)
     hcode hal4 hin4
-    (by rw [e2]; exact c8) (by omega) (by omega) hback (fun _ h => nomatch h) hplaces hout htakes H.enter.block
+    (by rw [e2]; exact c8) (by omega) (by omega) hback (fun _ h => nomatch h) hplaces hout htakes H.enter.block hseat
   have K1 : Kept P M f m0 a0 m b1 := ⟨by rw [x4]; exact S.kept.mem, S.kept.live, S.kept.slots, by rw [x4]; exact S.kept.maps,
-    by rw [x4]; exact S.kept.kept, by rw [x6]; exact S.kept.sys, S.kept.thread⟩
+    by rw [x4]; exact S.kept.kept, (Leaf.A.SysSame.of x6).trans S.kept.sys, S.kept.thread⟩
   refine .call _ g as _ (φ.after none none) b1 hr hc hφ (H.within g hin) (Moves.of_goes hm x1) ⟨x2, ?_, ?_, ?_⟩
   · show b1.sp.toNat - P.lo < a0.sp.toNat - P.lo
     rw [x3]
@@ -792,13 +806,13 @@ theorem Scene.site (hleaf : LeafBody M1 f) {K : CutSpec} {φ φ1 : Frame} {m : M
 theorem Scene.step (hb1 : LeafBody M1 f) {φ φ1 : Frame} {m : Mem} {a a' : A64.State}
     (hS : Same W.toFixed M.tab f n bs cs src φ φ1) (hn : Close P fm a0 a a') (hK : Kept P M f m0 a0 m a)
     (hsince : Reach (contract P M) a0 a ∨ P.lo + fm.totalSize ≤ a0.sp.toNat) {ks : List CutSpec} (hks : ∀ K ∈ ks, K ∈ first.toList ++ cuts ∧ (sited src K.blk = false → K ∈ cuts))
-    (G : Seg W M' f (lay P f fm m0 a0) (P.body f) P.tenv ks setup tbl (full P fm a0 a0) ⟨[φ1], m⟩ a') :
+    (G : Seg W M' f (lay M P f fm m0 a0) (P.body f) P.tenv ks setup tbl (full P fm a0 a0) ⟨[φ1], m⟩ a') :
     Way (contract P M) W M calls f args m0 a0 (Rel W P M M' f n bs cs src fm cuts setup tbl args m0 a0) ⟨[φ], m⟩ a := by
   obtain ⟨n1, n2, n3, n4, n5, n6, n7⟩ := H.nums
   obtain ⟨xs, cs', G', J⟩ := Leaf.Live.mapped_of_close (A64Leaf.close_live H.good.close)
   have hends : ∀ {e : Ir.End}, Ir.Ends W M' ⟨[φ1], m⟩ [] e → Ir.Ends W M ⟨[φ], m⟩ [] e := fun h =>
     Leaf.Split.ends_same H.good.split hb1 (J.endsBack (.refl _) h) hS
-  have hkeep : ∀ {m' : Mem} {b b' : A64.State}, Foot (lay P f fm m0 a0) m a'.mem m' b'.mem → MemHolds (lay P f fm m0 a0) (P.body f) m' b' →
+  have hkeep : ∀ {m' : Mem} {b b' : A64.State}, Foot (lay M P f fm m0 a0) m a'.mem m' b'.mem → MemHolds (lay M P f fm m0 a0) (P.body f) m' b' →
       Close P fm a0 b b' → Kept P M f m0 a0 m' b := fun F B h =>
     hK.seg H.ok H.enter.high n6 hn F B h H.enter.block
   cases G with
@@ -808,7 +822,7 @@ theorem Scene.step (hb1 : LeafBody M1 f) {φ φ1 : Frame} {m : Mem} {a a' : A64.
   | ret v m' b' k he hst hx hf =>
     rcases hn.path (path_of hst.1) with h1 | ⟨b, h1, h2⟩
     · exact H.fall hsince h1
-    have B : MemHolds (lay P f fm m0 a0) (P.body f) m' b' := by
+    have B : MemHolds (lay M P f fm m0 a0) (P.body f) m' b' := by
       obtain ⟨_, _, _, _, _, x5, x6, x7, x8, x9, x10, _⟩ := hx
       exact ⟨x5, x6, x7, x8, x9, x10⟩
     exact .turn (.ret v m' b (hends he) (reach_of h1) (H.leave (hkeep hf B h2) h2 hx))

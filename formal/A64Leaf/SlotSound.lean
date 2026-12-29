@@ -199,7 +199,7 @@ theorem open_entry (A : Accepted core M hint f M1 b os)
     (by rw [List.map_map]; exact S.bases)
   have hargs := Leaf.Seat.held_more (g := readReg a0) (g' := Agg.spotRead (holedLayout L (Ir.slotLays M.tab.types b) os) a0)
     (i := .inl) (fun _ => rfl) ha h14 hflat
-  refine ⟨⟨openHead hd b, _, hh1, G.new, ?_, h4, S.put.ok, S.layout, S.apart, h8, S.put.text h9, ⟨h10.mapped, h10.block⟩, ?_, h12, h13, ?_⟩, ?_⟩
+  refine ⟨⟨openHead hd b, _, hh1, G.new, ?_, h4, S.put.ok, S.layout, S.apart, h8, S.put.text h9, ⟨⟨h10.mapped, h10.block⟩, by rw [G.tab]; exact h10.seat⟩, ?_, h12, h13, ?_⟩, ?_⟩
   · show (b.params ++ seats b).map Prod.snd = hd.params ++ (seats b).map Prod.snd
     rw [List.map_append, h3]
   · refine S.put.agree (g := a0.mem) h11 fun x hx1 hx2 => ?_

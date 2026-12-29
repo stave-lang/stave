@@ -61,6 +61,7 @@ import Leaf.Heeds
 import Leaf.CallA64
 import Leaf.SlotStartA64
 import A64Leaf.SlotSound
+import A64Leaf.MacPlanted
 import X64Leaf.SlotSound
 import A64Leaf.SlotLowSound
 import X64Leaf.SlotLowSound
@@ -69,6 +70,7 @@ import Leaf.CallOutX64
 import Leaf.CallSlotX64
 import Leaf.CallDuoStart
 import Leaf.HeedsA64
+import Leaf.DoorsA64
 import Leaf.ProbedA64
 import Leaf.CloseStart
 import Leaf.CloseSetDuo
@@ -135,6 +137,10 @@ def requiredTheorems : List Name :=
    `A64Leaf.checkLeaf_sound_ret_footprint,
    `A64Leaf.checkLeaf_sound_trap_footprint,
    `A64Leaf.checkLeaf_entry_exists,
+   `A64Leaf.Mac.clean_word,
+   `A64Leaf.Mac.mute_of,
+   `A64Leaf.resolveCuts_fits,
+   `A64Leaf.MacPlanted.own_entry,
    `A64Leaf.symFrameAddrCheck_not_below_sp,
    `A64Leaf.leaf_forever,
    `A64Leaf.leaf_machine_run,
@@ -315,6 +321,12 @@ def requiredTheorems : List Name :=
    `Leaf.A.Pid.heeds,
    `Leaf.A.Pid.loud_refused,
    `Leaf.A.Bump.heeds,
+   `Leaf.A.HeedsAt.shut,
+   `Leaf.A.HeedsAt.trace,
+   `Leaf.A.Say.heeds,
+   `Leaf.A.Say.answered,
+   `Leaf.A.Say.in_a_register_refused,
+   `Leaf.A.Say.narrow_refused,
    `Leaf.CloseSet.close_closed,
    `Leaf.CloseSet.close_largest,
    `Leaf.CloseSet.start_ok,
@@ -326,9 +338,12 @@ def requiredTheorems : List Name :=
    `Leaf.CloseX.start_enter,
    `Leaf.CloseX.start_runs,
    `Leaf.CloseA.set_sound,
+   `Leaf.CloseA.set_sound_at,
+   `Leaf.CloseA.closed_tame,
    `Leaf.CloseA.set_alone,
    `Leaf.CloseA.start_enter,
    `Leaf.CloseA.start_runs,
+   `Leaf.CloseA.start_runs_at,
    `Leaf.CloseA.Duo.duo_meets,
    `Leaf.CloseA.Duo.caller_open,
    `Ptx.read_print,

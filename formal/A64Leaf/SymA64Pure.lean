@@ -61,7 +61,7 @@ theorem A64FrameRel.writeGpr_advance {L : Layout} {c : Code} {spVarId fpVarId : 
   · intro i hi; change (a.writeGpr r wd va).mem _ = _; rw [hmem]; exact h.2.2.2.2.2.1 i hi
   · refine ⟨fun i hi => ?_, ?_⟩
     · change ∃ b, (a.writeGpr r wd va).mem _ = some b; rw [hmem]; exact h.2.2.2.2.2.2.1 i hi
-    · change (a.writeGpr r wd va).sysregs .tpidr_el0 = _; rw [hsys]; exact h.2.2.2.2.2.2.1.block
+    · intro hx; change (a.writeGpr r wd va).sysregs .tpidr_el0 = _; rw [hsys]; exact h.2.2.2.2.2.2.1.block hx
   · have hwreq : (s.writeGpr r wd ve).advance.writes = s.writes := hwr
     rw [hwreq]
     exact h.2.2.2.2.2.2.2.1.still hmem
@@ -128,7 +128,7 @@ theorem A64FrameRel.writeGprSp_flags_advance {L : Layout} {c : Code} {spVarId fp
     · intro i hi; change (a.writeGprSp r wd va).mem _ = _; rw [hmem]; exact h.2.2.2.2.2.1 i hi
     · refine ⟨fun i hi => ?_, ?_⟩
       · change ∃ b, (a.writeGprSp r wd va).mem _ = some b; rw [hmem]; exact h.2.2.2.2.2.2.1 i hi
-      · change (a.writeGprSp r wd va).sysregs .tpidr_el0 = _; rw [hsys]; exact h.2.2.2.2.2.2.1.block
+      · intro hx; change (a.writeGprSp r wd va).sysregs .tpidr_el0 = _; rw [hsys]; exact h.2.2.2.2.2.2.1.block hx
     · have hwreq : (s.writeGprSp r wd ve).advance.writes = s.writes := hwr
       rw [hwreq]
       exact h.2.2.2.2.2.2.2.1.still hmem
@@ -212,7 +212,7 @@ theorem symStepA64_pure_next_sound {L : Layout} {c : Code} {spVarId fpVarId : Na
       | .ldr _ _ _ | .ldrs _ _ _ _ | .str _ _ _ | .ldp _ _ _ _ | .stp _ _ _ _ => False
       | _ => True)
     (hrel : A64FrameRel L c spVarId fpVarId initRegs ρ ss a)
-    (hthr : ρ.vars threadVar = L.thread)
+    (hthr : Homes L ρ.vars) (hmrs : ∀ r, instr = .mrs r .tpidr_el0 → L.x28 = none)
     (hstep : symStepA64 L.frameMode spVarId fpVarId initRegs ss w instr = .ok (.next s')) :
     ∃ a' : A64.State,
       A64.execInstr a w instr = .next a' ∧
@@ -235,7 +235,7 @@ theorem symStepA64_pure_next_sound {L : Layout} {c : Code} {spVarId fpVarId : Na
     | tpidr_el0 =>
       simp only [Except.ok.injEq, SymA64Step.next.injEq] at hstep
       subst hstep
-      exact ⟨_, rfl, hrel.writeGpr_advance rt .x _ _ (hrel.2.2.2.2.2.2.1.block.trans hthr.symm)⟩
+      exact ⟨_, rfl, hrel.writeGpr_advance rt .x _ _ ((hrel.2.2.2.2.2.2.1.block (hmrs _ rfl)).trans hthr.thread.symm)⟩
     | _ => simp [isLeafA64Instr] at hleaf
   | movWide op wd rd imm16 hw =>
     simp only [Except.ok.injEq, SymA64Step.next.injEq] at hstep

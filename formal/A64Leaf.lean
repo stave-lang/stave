@@ -20,4 +20,5 @@ import A64Leaf.Footprint
 import A64Leaf.EntryExists
 import A64Leaf.WitnessMem
 import A64Leaf.Planted
+import A64Leaf.MacPlanted
 import A64Leaf.QuadRun

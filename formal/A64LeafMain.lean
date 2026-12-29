@@ -1,4 +1,5 @@
 import A64Leaf.SlotLow
+import A64Leaf.Mac
 import Leaf.CallCheckA64
 import Leaf.Blockers
 import Ir.Typed
@@ -23,6 +24,7 @@ structure Args where
   calls : Bool := false
   fromFn : Nat := 0
   handler : Option (BitVec 64) := none
+  stubsPath : Option String := none
 
 private def parseArgs : List String → Args → Except String Args
   | [], a => .ok a
@@ -51,6 +53,7 @@ private def parseArgs : List String → Args → Except String Args
     match A64Leaf.parseHexBv64 s with
     | some bv => parseArgs rest { a with handler := some bv }
     | none => .error s!"bad --linked hex: {s}"
+  | "--stubs" :: p :: rest, a => parseArgs rest { a with stubsPath := some p }
   | tok :: _, _ => .error s!"unknown argument: {tok}"
 
 private def parseTrapTable (txt : String) : Except String A64Leaf.TrapEnv := do
@@ -243,13 +246,32 @@ private def calleeOf (mf? : Option A64Leaf.MapFile) (code : A64Leaf.FnHint → A
       some ⟨h.vaddr, h.size, (A64Leaf.Descend.follow c c.base [A64Leaf.Descend.Asm.push]).isSome⟩
     else none
 
-private def checkAny (cfg : A64Leaf.CheckConfig) (ranks : Option (Array Nat)) (M : Ir.Module) (mf? : Option A64Leaf.MapFile)
+private structure Stops where
+  fault : Ir.FnId → Option String := fun _ => none
+  asks : Ir.FnId → Option String := fun _ => none
+
+private def stopsOf (M : Ir.Module) (mf? : Option A64Leaf.MapFile) (text : A64Leaf.Code) (stubs : List A64Leaf.Mac.Stub) : Stops :=
+  match mf?, A64Leaf.inX28 M.tab.target with
+  | some mf, true =>
+    let names : Std.HashSet String := .ofList (mf.fns.map (·.sym))
+    let outside : Std.HashSet String := .ofList (A64Leaf.Mac.cNames M)
+    { fault := fun f => (mf.findFn? f).bind fun h =>
+        A64Leaf.Mac.codeFault M f text (codeSliceForFn text.base text.bytes (some h)) names.contains outside.contains stubs h.relocs
+      asks := fun f => match A64Leaf.Mac.cCallees M f with
+        | [] => none
+        | cs => some s!"calls the C functions {", ".intercalate cs}: no rule checks such a call" }
+  | _, _ => {}
+
+private def checkAny (stops : Stops) (cfg : A64Leaf.CheckConfig) (ranks : Option (Array Nat)) (M : Ir.Module) (mf? : Option A64Leaf.MapFile)
     (code : A64Leaf.FnHint → A64Leaf.Code) (c : A64Leaf.Code) (hint : A64Leaf.FnHint) (tenv : A64Leaf.TrapEnv) (f : Ir.FnId) :
     Except A64Leaf.Refusal Leaf.CallA.Info :=
-  if hasCallInst M f then Leaf.CallA.checkCallsA64 cfg M c hint tenv (calleeOf mf? code) f
-  else match A64Leaf.Slot.checkLowFn cfg M ranks c hint tenv f with
-    | .ok () => .ok ⟨[], 0, A64Leaf.Slot.frameSize hint⟩
-    | .error e => .error e
+  if let some e := stops.fault f then .error (.unsupportedAbi e)
+  else A64Leaf.Mac.guarded M c fun _ =>
+    if let some e := stops.asks f then .error (.unsupportedAbi e)
+    else if hasCallInst M f then Leaf.CallA.checkCallsA64 cfg M c hint tenv (calleeOf mf? code) f
+    else match A64Leaf.Slot.checkLowFn cfg M ranks c hint tenv f with
+      | .ok () => .ok ⟨[], 0, A64Leaf.Slot.frameSize hint⟩
+      | .error e => .error e
 
 private def provedBy (cfg : A64Leaf.CheckConfig) (M : Ir.Module) (c : A64Leaf.Code) (hint : A64Leaf.FnHint) (tenv : A64Leaf.TrapEnv)
     (f : Ir.FnId) : String :=
@@ -262,7 +284,7 @@ private def okLine (M : Ir.Module) (mf? : Option A64Leaf.MapFile) (f : Ir.FnId) 
   let gs := if i.calls.isEmpty then "-" else ",".intercalate (i.calls.map (fnLabel M mf?))
   s!"ok {fnLabel M mf? f} calls={gs} size={i.size} own={i.own} by={way}"
 
-private def emitRecord (cfg : A64Leaf.CheckConfig) (ranks : Option (Array Nat)) (M : Ir.Module) (mf? : Option A64Leaf.MapFile)
+private def emitRecord (stops : Stops) (cfg : A64Leaf.CheckConfig) (ranks : Option (Array Nat)) (M : Ir.Module) (mf? : Option A64Leaf.MapFile)
     (base : BitVec 64) (codeBytes : ByteArray) (tenv : A64Leaf.TrapEnv) (f : Ir.FnId) : IO Bool := do
   let out ← IO.getStdout
   match mf?.bind (fun mf => mf.findFn? f) with
@@ -275,7 +297,7 @@ private def emitRecord (cfg : A64Leaf.CheckConfig) (ranks : Option (Array Nat)) 
     let blockers := irBlockers M ranks f ++ hintBlockers h ++ codeBlockers c h
     out.putStrLn s!"begin\t{f}"
     out.flush
-    match checkAny cfg ranks M mf? (codeSliceForFn base codeBytes ∘ some) c h tenv f with
+    match checkAny stops cfg ranks M mf? (codeSliceForFn base codeBytes ∘ some) c h tenv f with
     | .ok _ =>
       out.putStrLn (record M ranks mf? f "accept" "" "" "" blockers)
       out.flush
@@ -292,7 +314,7 @@ def run (argv : List String) : IO UInt32 := do
       IO.eprintln s!"error: {e}"
       return 2
   if args.irPath.isEmpty || args.codePath.isEmpty || !args.hasBase then
-    IO.eprintln "usage: a64leaf --ir TEXT --code BIN --base HEX [--map MAP] [--trap-table TBL] [--fn NAME_OR_ID] [--names FILE] [--max-steps N] [--linked HANDLER_HEX] [--calls] [--summary] [--records] [--from ID]"
+    IO.eprintln "usage: a64leaf --ir TEXT --code BIN --base HEX [--map MAP] [--trap-table TBL] [--fn NAME_OR_ID] [--names FILE] [--max-steps N] [--linked HANDLER_HEX] [--stubs FILE] [--calls] [--summary] [--records] [--from ID]"
     return 2
   let irRaw ← IO.FS.readBinFile args.irPath
   let M ← match Ir.Read.texts [irRaw] with
@@ -313,6 +335,9 @@ def run (argv : List String) : IO UInt32 := do
         if let some e := wrongName? M mf then
           IO.eprintln s!"error: map of another program: {e}"
           return 2
+        if A64Leaf.inX28 mf.target != A64Leaf.inX28 M.tab.target then
+          IO.eprintln s!"error: map of another program: the map is for {mf.target}, the IR for {M.tab.target}"
+          return 2
         pure (some mf)
       | .error e =>
         IO.eprintln s!"error: bad map file: {e}"
@@ -326,6 +351,20 @@ def run (argv : List String) : IO UInt32 := do
       | .error e =>
         IO.eprintln s!"error: bad trap table: {e}"
         return 2
+  let stubs ← match args.stubsPath with
+    | none => pure []
+    | some p => match A64Leaf.Mac.parseStubs (← IO.FS.readFile p) with
+      | .ok l => pure l
+      | .error e =>
+        IO.eprintln s!"error: bad stub table: {e}"
+        return 2
+  if let some e := A64Leaf.Mac.tableFault M ⟨args.base, codeBytes⟩ stubs then
+    IO.eprintln s!"error: bad stub table: {e}"
+    return 2
+  if args.stubsPath.isSome && args.handler.isNone then
+    IO.eprintln "error: --stubs needs --linked"
+    return 2
+  let stops := if args.handler.isSome then stopsOf M mf? ⟨args.base, codeBytes⟩ stubs else {}
   let (mf?, tenv) ← match args.handler, mf? with
     | none, _ => pure (mf?, tenv)
     | some _, none =>
@@ -358,13 +397,13 @@ def run (argv : List String) : IO UInt32 := do
     if mf?.isSome && hint?.isNone then continue
     checked := checked + 1
     if args.records then
-      if ← emitRecord cfg ranks M mf? args.base codeBytes tenv f then
+      if ← emitRecord stops cfg ranks M mf? args.base codeBytes tenv f then
         accepted := accepted + 1
       continue
     let hint := hint?.getD (A64Leaf.FnHint.empty f)
     let c := codeSliceForFn args.base codeBytes hint?
     let name := fnLabel M mf? f
-    match checkAny cfg ranks M mf? (codeSliceForFn args.base codeBytes ∘ some) c hint tenv f with
+    match checkAny stops cfg ranks M mf? (codeSliceForFn args.base codeBytes ∘ some) c hint tenv f with
     | .ok i =>
       accepted := accepted + 1
       unless args.summary do

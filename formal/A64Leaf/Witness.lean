@@ -145,7 +145,7 @@ theorem witness_compress_bound_u64_entry :
   · exact ⟨rfl, fun _ h => nomatch h⟩
   · intro _ _; rfl
   · intro _ h; nomatch h
-  · exact ⟨fun _ hi => by simp [compressBoundLayout] at hi, rfl⟩
+  · exact .plain ⟨fun _ hi => by simp [compressBoundLayout] at hi, fun _ => rfl⟩ rfl (by decide +kernel)
   · intro _ h; nomatch h
   · intro k t v ht hv
     cases k with
@@ -607,7 +607,7 @@ theorem witness_sum_to_u64_entry :
   · exact ⟨rfl, fun _ h => nomatch h⟩
   · intro _ _; rfl
   · intro _ h; nomatch h
-  · exact ⟨fun _ hi => by simp [sumToLayout] at hi, rfl⟩
+  · exact .plain ⟨fun _ hi => by simp [sumToLayout] at hi, fun _ => rfl⟩ rfl (by decide +kernel)
   · intro _ h; nomatch h
   · intro k t v ht hv
     cases k with

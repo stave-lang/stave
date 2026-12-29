@@ -1034,6 +1034,7 @@ private theorem runIrInsts_sound_thread {W : Ir.World} {M : Ir.Module} {f : Ir.F
     (hwOk : IrWritesOk memId writes)
     (hrOk : IrReadsOk memId reads)
     (hstep : MemIrStepOk L ρ writes reads)
+    (hhv : homeOf M = L.homeVar)
     (hcd : IrWritesCodeDisj c ρ writes)
     (hrd : IrReadsFrameDisj L ρ reads)
     (hmOk : m.Ok) (hdisj : DisjointMem L m) (hcmt : CodeMatchesText c m)
@@ -1060,7 +1061,7 @@ private theorem runIrInsts_sound_thread {W : Ir.World} {M : Ir.Module} {f : Ir.F
         IrEndsInitN W M n.pred ⟨[⟨f, blk, pos', irEnv', [], .none⟩], m'⟩ endOut →
         ∃ io ∈ outs', IrSymRunRes W M f L c aTpl ρ' memId' n.pred endOut io) :
     ∃ io ∈ outs, IrSymRunRes W M f L c aTpl ρ memId n endOut io := by
-  have hthr : ρ.vars threadVar = m.thread := hstep.2.2.2.2.trans hdisj.thread.symm
+  have hthr : ρ.vars (homeOf M) = m.thread := by rw [hhv, hstep.2.2.2.2.home, hdisj.thread]
   unfold runIrInsts at hrun; dsimp only at hrun; rw [hop] at hrun; dsimp only at hrun
   cases hty : inst.ty with
   | none => rw [hty] at hrun; cases hrun
@@ -1085,7 +1086,7 @@ private theorem runIrInsts_sound_thread {W : Ir.World} {M : Ir.Module} {f : Ir.F
           rw [ite_eq_right (by intro hp; simp only [Option.getD_some] at hp; exact absurd (hp_ir.symm.trans hp) Bool.false_ne_true)]
           simp only [hself, Bool.false_eq_true, ite_false, Option.getD_some]
           dsimp only [Ir.Frame.after])
-      have hvr : ValRep M.tab.types ty ((M.tab.types.key ty).val m.thread.toNat) (evalSymExpr ρ (.var threadVar)) := by
+      have hvr : ValRep M.tab.types ty ((M.tab.types.key ty).val m.thread.toNat) (evalSymExpr ρ (.var (homeOf M))) := by
         rw [hk]
         unfold ValRep
         rw [hk]
@@ -1094,9 +1095,9 @@ private theorem runIrInsts_sound_thread {W : Ir.World} {M : Ir.Module} {f : Ir.F
         · show (decide _ && decide _) = true
           simp only [Bool.and_eq_true, decide_eq_true_eq]
           constructor <;> simp [Ir.IT.lo, Ir.IT.hi, Ir.IntW.bits] <;> omega
-        · show ρ.vars threadVar = _
+        · show ρ.vars (homeOf M) = _
           rw [hthr, BitVec.ofInt_natCast, BitVec.ofNat_toNat, BitVec.setWidth_eq]
-      have ⟨hrel', hle'⟩ := bind_ir_res_step hty henv henvLe hvr (exprMemLe_var threadVar)
+      have ⟨hrel', hle'⟩ := bind_ir_res_step hty henv henvLe hvr (exprMemLe_var (homeOf M))
       rw [hty] at hrel' hle'
       obtain ⟨io, hio, hres⟩ := hih (pos + 1) _ m _ ρ path writes _ memId outs hdrop' hrun hrel' hle' hnnOk hpath hpathLe
         hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree (by subst hn1; exact hnext)
@@ -1145,25 +1146,25 @@ private theorem runIrInsts_sound_thread {W : Ir.World} {M : Ir.Module} {f : Ir.F
       have ⟨w_ld, hrm_ld, hvr_ld⟩ := load_scalar_eq_sym (signed := false) (lwd := .x) (mw := .x) (r := m.raw m.thread fill)
         (a := { aTpl with mem := ρ.memAt memId }) (fun _ _ => rfl) hfilled hsize hsw rfl (by rw [hk]; simp) (by rw [hk]; exact ⟨rfl, rfl⟩)
       have hvr : ValRep M.tab.types ty (M.tab.types.load ty (m.raw m.thread fill))
-          (evalSymExpr ρ (.load memId .x false .x (.var threadVar))) := by
+          (evalSymExpr ρ (.load memId .x false .x (.var (homeOf M)))) := by
         simp only [evalSymExpr, hthr, hrm_ld, Option.getD_some]
         exact hvr_ld
-      have hrd_ok : IrReadsOk memId ({ memId := memId, addr := .var threadVar, mw := .x } :: reads) :=
-        hrOk.cons rfl (exprMemLe_var threadVar)
-      have hrd_frame : IrReadsFrameDisj L ρ ({ memId := memId, addr := .var threadVar, mw := .x } :: reads) := by
+      have hrd_ok : IrReadsOk memId ({ memId := memId, addr := .var (homeOf M), mw := .x } :: reads) :=
+        hrOk.cons rfl (exprMemLe_var (homeOf M))
+      have hrd_frame : IrReadsFrameDisj L ρ ({ memId := memId, addr := .var (homeOf M), mw := .x } :: reads) := by
         intro r' hr'
         rcases List.mem_cons.mp hr' with rfl | hrm
         · intro j hj
-          show L.frameSpan.contains (ρ.vars threadVar + BitVec.ofNat 64 j) 1 = false
+          show L.frameSpan.contains (ρ.vars (homeOf M) + BitVec.ofNat 64 j) 1 = false
           rw [hthr]; exact hfd_ld j hj
         · exact hrd r' hrm
-      have hstep' : MemIrStepOk L ρ writes ({ memId := memId, addr := .var threadVar, mw := .x } :: reads) :=
+      have hstep' : MemIrStepOk L ρ writes ({ memId := memId, addr := .var (homeOf M), mw := .x } :: reads) :=
         ⟨hstep.1, hstep.2.1, hstep.2.2.1, fun r' hr' j hj => by
           rcases List.mem_cons.mp hr' with rfl | hrm
-          · exact ⟨_, by show ρ.memAt memId (ρ.vars threadVar + BitVec.ofNat 64 j) = _; rw [hthr]; exact hfilled j hj⟩
+          · exact ⟨_, by show ρ.memAt memId (ρ.vars (homeOf M) + BitVec.ofNat 64 j) = _; rw [hthr]; exact hfilled j hj⟩
           · exact hstep.2.2.2.1 r' hrm j hj, hstep.2.2.2.2⟩
       have ⟨hrel', hle'⟩ := bind_ir_res_step hty henv henvLe hvr
-        (exprMemLe_load (Nat.le_refl memId) .x false .x (exprMemLe_var threadVar))
+        (exprMemLe_load (Nat.le_refl memId) .x false .x (exprMemLe_var (homeOf M)))
       rw [hty] at hrel' hle'
       obtain ⟨io, hio, hres⟩ := hih (pos + 1) _ m _ ρ path writes _ memId outs hdrop' hrun hrel' hle' hnnOk hpath hpathLe
         hwOk hrd_ok hstep' hcd hrd_frame hmOk hdisj hcmt hagree (by subst hn1; exact hnext)
@@ -2205,7 +2206,7 @@ theorem runIrInsts_sound {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.
         (∀ u ∈ inst.tys, match u with | some t => (M.tab.types.key t).opaque = false | none => True)))
     (hblocks_eq : ∀ bi, blocks[bi]? = M.block? f bi)
     (hb : blocks[blk]? = some b)
-    (hnotWrong : ∀ w, ¬ endOut (.wrong w)) :
+    (hnotWrong : ∀ w, ¬ endOut (.wrong w)) (hhv : homeOf M = L.homeVar) :
     ∀ (insts : List Ir.Inst) (pos : Nat) (irEnv : Ir.Env) (m : Ir.Mem)
       (symEnv : List (Ir.Vid × Ir.Ty × SymExpr)) (ρ : SymEnv)
       (path : SymCond) (writes : List SymWrite) (reads : List SymRead) (memId : Nat) (n : RunLen)
@@ -3208,7 +3209,7 @@ theorem runIrInsts_sound {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.
         (fun p ie mm se rr pp ws rs mi os => ih p ie mm se rr pp ws rs mi n.pred os)
     | threadBlock =>
       exact runIrInsts_sound_thread hbM hdrop hdrop' hns hop hrun0 henv henvLe hnnOk hpath hpathLe
-        hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds hnotWrong
+        hwOk hrOk hstep hhv hcd hrd hmOk hdisj hcmt hagree hEnds hnotWrong
         (fun p ie mm se rr pp ws rs mi os => ih p ie mm se rr pp ws rs mi n.pred os)
     | _ => rw [hop] at hrun; cases hrun
 

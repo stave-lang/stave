@@ -606,7 +606,7 @@ theorem witness_add_i64_entry :
   · exact ⟨rfl, fun _ h => nomatch h⟩
   · intro _ _; rfl
   · intro _ h; nomatch h
-  · exact ⟨fun _ hi => by simp [addI64Layout] at hi, rfl⟩
+  · exact .plain ⟨fun _ hi => by simp [addI64Layout] at hi, fun _ => rfl⟩ rfl (by decide +kernel)
   · intro _ h; nomatch h
   · intro k t v ht hv
     cases k with
@@ -639,7 +639,7 @@ theorem witness_add_i64_exec :
     rfl
   refine ⟨s1.setPc 0x5000#64, .succ (by decide) hstep0 (.succ (by decide) hstep1 .zero), ?_⟩
   refine ⟨_, rfl, rfl, rfl, ?_, empty_mem_ok, ⟨rfl, fun _ h => nomatch h⟩, (fun _ _ => rfl),
-    (fun _ h => nomatch h), ⟨fun _ hi => by simp [addI64Layout] at hi, rfl⟩, (fun _ h => nomatch h), ⟨by decide, rfl⟩⟩
+    (fun _ h => nomatch h), ⟨fun _ hi => by simp [addI64Layout] at hi, fun _ => rfl⟩, (fun _ h => nomatch h), ⟨by decide, rfl⟩⟩
   intro r hr
   simp only [calleeSavedRegs, calleeSavedNoLr, List.mem_append, List.mem_map, List.mem_cons, List.not_mem_nil, or_false] at hr
   rcases hr with ⟨n, hn, rfl⟩ | rfl
@@ -664,7 +664,7 @@ theorem witness_high_half_sp_cutrel :
       witnessHighSpState := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, by decide, by decide, ?_, empty_mem_ok,
     ⟨rfl, fun _ h => nomatch h⟩, (fun _ _ => rfl), (fun _ h => nomatch h),
-    ⟨fun _ hi => by simp [witnessHighSpLayout] at hi, rfl⟩, (fun _ h => nomatch h),
+    ⟨fun _ hi => by simp [witnessHighSpLayout] at hi, fun _ => rfl⟩, (fun _ h => nomatch h),
     (fun _ _ => rfl), (fun _ hb => nomatch hb)⟩
   unfold Layout.Ok witnessHighSpLayout addI64Code Code.size Span.fits64 Span.disjoint
   decide
@@ -758,7 +758,7 @@ theorem witness_brk_trap_stub_sound :
   have hcl : CodeLoaded brkStubCode brkStubState := fun _ _ => rfl
   have ⟨hr, _, himm, hsa⟩ := runTrapStub_brk_sound hcl rfl hd
   refine ⟨hd, hr, empty_mem_ok, ⟨rfl, fun _ h => nomatch h⟩, himm, hsa, hcl,
-    (fun _ h => nomatch h), ⟨fun _ hi => by simp [addI64Layout] at hi, rfl⟩, (fun _ h => nomatch h)⟩
+    (fun _ h => nomatch h), ⟨fun _ hi => by simp [addI64Layout] at hi, fun _ => rfl⟩, (fun _ h => nomatch h)⟩
 
 def udfStubCode : Code where
   base := 0x1000#64
@@ -780,7 +780,7 @@ theorem witness_udf_trap_stub_sound :
   have hcl : CodeLoaded udfStubCode udfStubState := fun _ _ => rfl
   have ⟨hr, _, himm, hsa⟩ := runTrapStub_udf_sound hcl rfl hd
   refine ⟨hd, hr, empty_mem_ok, ⟨rfl, fun _ h => nomatch h⟩, himm, hsa, hcl,
-    (fun _ h => nomatch h), ⟨fun _ hi => by simp [addI64Layout] at hi, rfl⟩, (fun _ h => nomatch h)⟩
+    (fun _ h => nomatch h), ⟨fun _ hi => by simp [addI64Layout] at hi, fun _ => rfl⟩, (fun _ h => nomatch h)⟩
 
 def witnessStubMovzCode : Code where
   base := 0x1000#64

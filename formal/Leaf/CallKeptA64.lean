@@ -18,7 +18,7 @@ structure Kept (P : Prog A64.Reg) (M : Module) (f : FnId) (m0 : Mem) (a0 : A64.S
   maps : Maps m0 a0.mem a.mem
   kept : ∀ (x : BitVec 64) (b : BitVec 8), a0.mem x = some b → ¬ Below P (P.edge f a0.sp.toNat) x →
     (∀ r ∈ m0.live, r.has x 1 = false) → ¬ InOut P M f a0 x → a.mem x = some b
-  sys : a.sysregs .tpidr_el0 = a0.sysregs .tpidr_el0
+  sys : SysSame M a a0
   thread : m.thread = m0.thread
 
 structure KeptSlots (P : Prog A64.Reg) (M : Module) (f : FnId) (rs : List Region) (m0 : Mem) (a0 : A64.State) (m : Mem)
@@ -32,7 +32,7 @@ variable {P : Prog A64.Reg} {M : Module} {f g : FnId} {args : List Val} {rs : Li
   {a0 a a' b b' : A64.State} {fm : FrameMode} {c : Code}
 
 theorem Kept.start (E : Enter P M f args m0 a0) : Kept P M f m0 a0 m0 a0 :=
-  ⟨E.mem, fun _ h => .inl h, fun _ h _ => h, fun _ b h _ => ⟨b, h⟩, fun _ _ h _ _ _ => h, rfl, rfl⟩
+  ⟨E.mem, fun _ h => .inl h, fun _ h _ => h, fun _ b h _ => ⟨b, h⟩, fun _ _ h _ _ _ => h, fun _ => rfl, rfl⟩
 
 theorem InFrame.toKept {sv : List (A64.Reg × Nat)} (F : InFrame P M f sv m0 a0 m a) : Kept P M f m0 a0 m a :=
   ⟨F.mem, F.live, F.slots, F.maps, F.kept, F.sys, F.thread⟩
@@ -122,25 +122,26 @@ theorem close_at {s own t : Nat} {g' : X64.MemFn} (hP : P.Ok) (ho : P.lo + own +
     have := x.isLt
     omega
 
-abbrev lay (P : Prog A64.Reg) (f : FnId) (fm : FrameMode) (m0 : Mem) (a0 : A64.State) : Layout := layoutOf (P.body f) a0.sp fm m0.thread
+abbrev lay (M : Module) (P : Prog A64.Reg) (f : FnId) (fm : FrameMode) (m0 : Mem) (a0 : A64.State) : Layout :=
+  layoutOf (P.body f) a0.sp fm m0.thread M.tab.target
 
-theorem solid_has {x : BitVec 64} {th : BitVec 64} (hs : fm.totalSize ≤ a0.sp.toNat)
-    (h : (layoutOf c a0.sp fm th).frameSpan.solid.contains x 1 = true) : a0.sp.toNat ≤ x.toNat + fm.totalSize ∧ x.toNat < a0.sp.toNat := by
+theorem solid_has {x : BitVec 64} {th : BitVec 64} {t : String} (hs : fm.totalSize ≤ a0.sp.toNat)
+    (h : (layoutOf c a0.sp fm th t).frameSpan.solid.contains x 1 = true) : a0.sp.toNat ≤ x.toNat + fm.totalSize ∧ x.toNat < a0.sp.toNat := by
   have hb : (a0.sp - BitVec.ofNat 64 fm.totalSize).toNat = a0.sp.toNat - fm.totalSize := Leaf.X.sub_toNat hs
   unfold layoutOf A64Leaf.Span.solid A64Leaf.Span.contains at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   obtain ⟨h1, h2, _⟩ := h
   omega
 
-theorem span_has {x : BitVec 64} {th : BitVec 64} (hs : fm.totalSize ≤ a0.sp.toNat)
-    (h : (layoutOf c a0.sp fm th).frameSpan.contains x 1 = true) : a0.sp.toNat ≤ x.toNat + fm.totalSize ∧ x.toNat < a0.sp.toNat :=
+theorem span_has {x : BitVec 64} {th : BitVec 64} {t : String} (hs : fm.totalSize ≤ a0.sp.toNat)
+    (h : (layoutOf c a0.sp fm th t).frameSpan.contains x 1 = true) : a0.sp.toNat ≤ x.toNat + fm.totalSize ∧ x.toNat < a0.sp.toNat :=
   solid_has hs (A64Leaf.Span.contains_solid h)
 
-theorem frame_byte {th x : BitVec 64} (hs : fm.totalSize ≤ a0.sp.toNat) (H : A64Leaf.FrameMapped (layoutOf c a0.sp fm th) b)
+theorem frame_byte {th x : BitVec 64} {t : String} (hs : fm.totalSize ≤ a0.sp.toNat) (H : A64Leaf.FrameMapped (layoutOf c a0.sp fm th t) b)
     (h : a0.sp.toNat ≤ x.toNat + fm.totalSize ∧ x.toNat < a0.sp.toNat) : ∃ d : BitVec 8, b.mem x = some d := by
   have hb : (a0.sp - BitVec.ofNat 64 fm.totalSize).toNat = a0.sp.toNat - fm.totalSize := Leaf.X.sub_toNat hs
   obtain ⟨d, h2⟩ := H (x.toNat - (a0.sp.toNat - fm.totalSize)) (by show _ < fm.totalSize; omega)
-  have e : (layoutOf c a0.sp fm th).frameSpan.base + BitVec.ofNat 64 (x.toNat - (a0.sp.toNat - fm.totalSize)) = x := by
+  have e : (layoutOf c a0.sp fm th t).frameSpan.base + BitVec.ofNat 64 (x.toNat - (a0.sp.toNat - fm.totalSize)) = x := by
     show a0.sp - BitVec.ofNat 64 fm.totalSize + _ = x
     apply BitVec.eq_of_toNat_eq
     rw [BitVec.toNat_add, BitVec.toNat_ofNat, hb]
@@ -152,7 +153,7 @@ theorem frame_byte {th x : BitVec 64} (hs : fm.totalSize ≤ a0.sp.toNat) (H : A
 theorem seg_code {O : BitVec 64 → Prop} (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤ P.hi)
     (ho : P.lo + fm.totalSize + 16 ≤ a0.sp.toNat + P.guard) (K : Kept P M f m0 a0 m a)
     (h1 : Cut P.InGuard (Lack P a0.sp.toNat fm.totalSize) a a') (F : Keeps m m')
-    (far : ∀ (p : BitVec 64) (b : BitVec 8), a'.mem p = some b → (lay P f fm m0 a0).frameSpan.contains p 1 = false →
+    (far : ∀ (p : BitVec 64) (b : BitVec 8), a'.mem p = some b → (lay M P f fm m0 a0).frameSpan.contains p 1 = false →
       (∀ r ∈ m.live, r.has p 1 = false) → ¬ O p → b'.mem p = some b)
     (hO : ∀ x, O x → P.code.inBounds x 1 = false) (H : MemAgree m' b'.mem)
     (h2 : Cut P.InGuard (Lack P a0.sp.toNat fm.totalSize) b b') :
@@ -167,7 +168,7 @@ theorem seg_code {O : BitVec 64 → Prop} (hP : P.Ok) (hhi : P.edge f a0.sp.toNa
   obtain ⟨_, _, _, _, _, e4⟩ := cut_facts h1
   obtain ⟨_, _, _, e5, e3, e6⟩ := cut_facts h2
   have hB : ∀ x : BitVec 64, ¬ Below P (P.edge f a0.sp.toNat) x →
-      (lay P f fm m0 a0).frameSpan.contains x 1 = false ∧ ¬ Lack P a0.sp.toNat fm.totalSize x := by
+      (lay M P f fm m0 a0).frameSpan.contains x 1 = false ∧ ¬ Lack P a0.sp.toNat fm.totalSize x := by
     intro x hx
     unfold Below at hx
     refine ⟨Bool.eq_false_iff.mpr fun h => ?_, by unfold Lack; omega⟩
@@ -219,11 +220,11 @@ theorem seg_code {O : BitVec 64 → Prop} (hP : P.Ok) (hhi : P.edge f a0.sp.toNa
 theorem Kept.seg_but {O : BitVec 64 → Prop} (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤ P.hi)
     (ho : P.lo + fm.totalSize + 16 ≤ a0.sp.toNat + P.guard) (K : Kept P M f m0 a0 m a)
     (h1 : Cut P.InGuard (Lack P a0.sp.toNat fm.totalSize) a a') (F : Keeps m m')
-    (far : ∀ (p : BitVec 64) (b : BitVec 8), a'.mem p = some b → (lay P f fm m0 a0).frameSpan.contains p 1 = false →
+    (far : ∀ (p : BitVec 64) (b : BitVec 8), a'.mem p = some b → (lay M P f fm m0 a0).frameSpan.contains p 1 = false →
       (∀ r ∈ m.live, r.has p 1 = false) → ¬ O p → b'.mem p = some b)
     (hO : ∀ x, O x → P.code.inBounds x 1 = false ∧ (∃ d : BitVec 8, b'.mem x = some d) ∧ InOut P M f a0 x)
-    (H : MemHolds (lay P f fm m0 a0) (P.body f) m' b') (h2 : Cut P.InGuard (Lack P a0.sp.toNat fm.totalSize) b b')
-    (hblk : Block m0 a0) : Kept P M f m0 a0 m' b := by
+    (H : MemHolds (lay M P f fm m0 a0) (P.body f) m' b') (h2 : Cut P.InGuard (Lack P a0.sp.toNat fm.totalSize) b b')
+    (hblk : Block M m0 a0) : Kept P M f m0 a0 m' b := by
   have hh := hP.hi
   have hgl := hP.low
   have ht : P.edge f a0.sp.toNat = a0.sp.toNat + (P.abi f).stack := rfl
@@ -239,7 +240,7 @@ theorem Kept.seg_but {O : BitVec 64 → Prop} (hP : P.Ok) (hhi : P.edge f a0.sp.
       exact agree_byte hagree (F.live ▸ hr) h7
     have h6 : ∀ r ∈ m.live, r.has x 1 = false := fun r hr => Bool.eq_false_iff.mpr fun h => h6 ⟨r, hr, h⟩
     rw [e6 x h5]
-    by_cases h7 : (lay P f fm m0 a0).frameSpan.contains x 1 = true
+    by_cases h7 : (lay M P f fm m0 a0).frameSpan.contains x 1 = true
     · exact frame_byte hos H.frame (span_has hos h7)
     · by_cases h8 : O x
       · exact (hO x h8).2.1
@@ -247,7 +248,7 @@ theorem Kept.seg_but {O : BitVec 64 → Prop} (hP : P.Ok) (hhi : P.edge f a0.sp.
         exact ⟨d, far x d (by rw [← e4 x h5]; exact h4) (Bool.eq_false_iff.mpr h7) h6 h8⟩
   refine ⟨⟨H.ok, hcode, fun r hr hk i hi hin => ?_, hagree, fun x h3 h4 => hmap x h3 (K.mem.stack x h3 h4), e3,
     fun r hr => K.mem.off r (F.live ▸ hr), fun r hr => K.mem.bare r (F.live ▸ hr)⟩, fun r hr => K.live r (F.live ▸ hr),
-    fun r hr hk => F.live ▸ K.slots r hr hk, fun x d h3 h4 => ?_, fun x d h3 h4 h5 h6 => ?_, ?_, H.disjoint.thread⟩
+    fun r hr hk => F.live ▸ K.slots r hr hk, fun x d h3 h4 => ?_, fun x d h3 h4 h5 h6 => ?_, ?_, H.disjoint.thread.trans lay_home⟩
   · have hr0 : r ∈ m.live := F.live ▸ hr
     rw [F.text r hr0 hk _ (has_byte K.mem.ok hr0 hi)]
     exact K.mem.text r hr0 hk i hi hin
@@ -274,20 +275,21 @@ theorem Kept.seg_but {O : BitVec 64 → Prop} (hP : P.Ok) (hhi : P.edge f a0.sp.
       · rcases h7 x (.inl hz) with h8 | ⟨q, hq, h8⟩
         · rw [h3] at h8; cases h8
         · rw [h5 q hq] at h8; cases h8
-  · rw [e5, H.frame.block]
-    exact hblk.symm
+  · intro ht
+    rw [e5]
+    exact (H.frame.block (lay_x28 ht)).trans (hblk.sys ht).symm
 
 theorem Kept.seg (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤ P.hi) (ho : P.lo + fm.totalSize + 16 ≤ a0.sp.toNat + P.guard)
     (K : Kept P M f m0 a0 m a) (h1 : Cut P.InGuard (Lack P a0.sp.toNat fm.totalSize) a a')
-    (F : Foot (lay P f fm m0 a0) m a'.mem m' b'.mem) (H : MemHolds (lay P f fm m0 a0) (P.body f) m' b')
-    (h2 : Cut P.InGuard (Lack P a0.sp.toNat fm.totalSize) b b') (hblk : Block m0 a0) : Kept P M f m0 a0 m' b :=
+    (F : Foot (lay M P f fm m0 a0) m a'.mem m' b'.mem) (H : MemHolds (lay M P f fm m0 a0) (P.body f) m' b')
+    (h2 : Cut P.InGuard (Lack P a0.sp.toNat fm.totalSize) b b') (hblk : Block M m0 a0) : Kept P M f m0 a0 m' b :=
   Kept.seg_but (O := fun _ => False) hP hhi ho K h1 F.keeps (fun p b h3 h4 h5 _ => F.far p b h3 h4 h5) (fun _ h => h.elim) H h2 hblk
 
 theorem holds_of (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤ P.hi) (ho : P.lo + fm.totalSize + 16 ≤ a0.sp.toNat + P.guard)
     (hin : Inside (P.body f) P.code) (hm : MemOk P (P.edge f a0.sp.toNat) m a.mem) (hth : m.thread = m0.thread)
-    (hsys : a'.sysregs .tpidr_el0 = m0.thread) (hs : ∀ x, ¬ Lack P a0.sp.toNat fm.totalSize x → a.mem x = a'.mem x)
+    (hsys : A64Leaf.inX28 M.tab.target = false → a'.sysregs .tpidr_el0 = m0.thread) (hs : ∀ x, ¬ Lack P a0.sp.toNat fm.totalSize x → a.mem x = a'.mem x)
     (hf : ∀ x, Lack P a0.sp.toNat fm.totalSize x → ∃ d : BitVec 8, a'.mem x = some d) :
-    MemHolds (lay P f fm m0 a0) (P.body f) m a' := by
+    MemHolds (lay M P f fm m0 a0) (P.body f) m a' := by
   have hh := hP.hi
   have hgl := hP.low
   have hfit := hP.fits
@@ -309,7 +311,7 @@ theorem holds_of (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤ P.hi) (ho : P.lo + 
     refine ⟨(in_iff hfit).mpr (by omega), ?_⟩
     unfold Lack
     omega
-  refine ⟨hm.ok, ⟨hth, fun r hr => ?_⟩, ?_, ?_, ⟨?_, hsys⟩, ?_⟩
+  refine ⟨hm.ok, ⟨hth.trans lay_home.symm, fun r hr => ?_⟩, ?_, ?_, ⟨?_, fun h => hsys (lay_linux h)⟩, ?_⟩
   · refine ⟨overlap (hm.ok.fits r hr) ?_ fun x hx h3 h4 => ?_, hz _, fun hk => overlap (hm.ok.fits r hr) hcf fun x hx h3 h4 => ?_⟩
     · show (a0.sp - BitVec.ofNat 64 fm.totalSize).toNat + fm.totalSize ≤ 2 ^ 64
       omega
@@ -369,7 +371,8 @@ theorem enter_callee {as : List Val} (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤
     (h4 : a.pc.toNat % 4 = 0) (hi : P.code.inBounds a.pc 4 = true) (hal : a.sp.toNat % 16 = 0)
     (hd : P.edge g a.sp.toNat ≤ P.edge f a0.sp.toNat) (hnear : P.lo ≤ a.sp.toNat + P.guard / 2)
     (hback : P.loops g = false → (P.body g).inBounds (a.pc + 4#64) 1 = false) (hu : ∀ r ∈ rs, P.edge g a.sp.toNat ≤ r.base.toNat)
-    (hq : Places (P.abi g)) (ho : (P.abi g).out = none) (A : Takes M (P.abi g) g as a) (hb : Block m0 a0) :
+    (hq : Places (P.abi g)) (ho : (P.abi g).out = none) (A : Takes M (P.abi g) g as a) (hb : Block M m0 a0)
+    (hseat : A64Leaf.inX28 M.tab.target = true → readReg a 28#5 = readReg a0 28#5) :
     ∃ b, A64.step a = .next b ∧ Enter P M g as m b ∧ b.sp = a.sp ∧ b.mem = a.mem ∧ readReg b A64.Reg.lr = a.pc + 4#64 ∧
       b.sysregs = a.sysregs ∧ ∀ r, r ≠ A64.Reg.lr → readReg b r = readReg a r := by
   obtain ⟨w, imm, hdec, htgt⟩ := hcode
@@ -399,9 +402,7 @@ theorem enter_callee {as : List Val} (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤
   · obtain ⟨r, hr, _⟩ := hx
     rw [ho] at hr
     cases hr
-  · show b.sysregs _ = m.thread
-    rw [b5]
-    exact F.shut.sys.trans (Eq.trans hb F.shut.thread.symm)
+  · exact hb.keep ((SysSame.of b5).trans F.shut.sys) (fun t => (b3 _ (by decide)).trans (hseat t)) F.shut.thread
 
 end Kept
 

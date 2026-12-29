@@ -209,8 +209,8 @@ theorem unfit_pre {H : Type} {Q : Ask → List Val → A64.State → Prop} {K : 
     (h : Calm ((contract P M).heard H Q K) (Unfit I gs Pre) a) {g : FnId} (hg : g ∈ gs) (hp : a.1.pc = (I.body g).base) : Pre g a.1 :=
   Classical.byContradiction fun hn => h _ _ (.here _) ⟨g, hg, hp, hn⟩
 
-def startState (P : Prog A64.Reg) (f : FnId) (m : Mem) (s : BitVec 64) : A64.State where
-  gprs _ := 0#64
+def startState (t : String) (P : Prog A64.Reg) (f : FnId) (m : Mem) (s : BitVec 64) : A64.State where
+  gprs i := if A64Leaf.inX28 t && i.val == 28 then m.thread else 0#64
   sp := s
   pc := (P.body f).base
   nzcv := A64.Nzcv.zero
@@ -223,7 +223,7 @@ variable {I : Linked} {lo hi guard : Nat} {W : World}
 
 theorem start_enter (S : Stack I lo hi guard) (h0 : 0 < I.code.base.toNat) {f : FnId} (hf : starts I.M f = true) {m : Mem}
     (hm : Away (prog I lo hi guard) m) {s : BitVec 64} (hs : s.toNat % 16 = 0) (hl : lo ≤ s.toNat) (hu : s.toNat ≤ hi) :
-    Enter (prog I lo hi guard) I.M f [] m (startState (prog I lo hi guard) f m s) := by
+    Enter (prog I lo hi guard) I.M f [] m (startState I.M.tab.target (prog I lo hi guard) f m s) := by
   have hP := prog_ok S
   obtain ⟨h1, hd, b, h2, h3, h4, h5, h6, h7⟩ := starts_ok hf
   have ha : (prog I lo hi guard).abi f = callAbi hd := table_call h1 h2
@@ -237,12 +237,17 @@ theorem start_enter (S : Stack I lo hi guard) (h0 : 0 < I.code.base.toNat) {f : 
   refine ⟨⟨hd, b, h2, h3, h4, h5, by rw [h6, h7]; rfl, by rw [h6]; rfl, by rw [h6, ha]; show 0 = ((List.range hd.params.length).map _).length; rw [h6]; rfl,
       fun k t v p h8 => by rw [h6] at h8; cases h8⟩,
     ⟨hd, h2, by rw [h6]; rfl, fun i t v h8 => by rw [h6] at h8; cases h8⟩, rfl, hs, Nat.le_trans hl (Nat.le_add_right _ _), ?_, ?_, fun _ => ?_,
-    ⟨fun r hr => ?_, fun x hx => ?_⟩, rfl⟩
+    ⟨fun r hr => ?_, fun x hx => ?_⟩, Leaf.A.Block.of (fun _ => rfl) fun t => ?_⟩
   · show (prog I lo hi guard).edge f s.toNat ≤ hi
     omega
   · show MemOk _ ((prog I lo hi guard).edge f s.toNat) m _
     exact start_ok hP (by show lo ≤ hi; omega) hm (by show _ ≤ hi; omega)
-  · show ((prog I lo hi guard).body f).inBounds 0#64 1 = false
+  · have hz : A64Leaf.readReg (startState I.M.tab.target (prog I lo hi guard) f m s) A64.Reg.lr = 0#64 := by
+      show (if A64Leaf.inX28 I.M.tab.target && (30 == 28) then m.thread else 0#64) = 0#64
+      rw [show ((30 : Nat) == 28) = false from rfl, Bool.and_false]
+      rfl
+    rw [hz]
+    show ((prog I lo hi guard).body f).inBounds 0#64 1 = false
     refine Bool.eq_false_iff.mpr fun h9 => ?_
     have h10 := (I.inside f).low
     have h11 := (I.inside f).high
@@ -254,21 +259,34 @@ theorem start_enter (S : Stack I lo hi guard) (h0 : 0 < I.code.base.toNat) {f : 
   · obtain ⟨r, hr, _⟩ := hx
     rw [hout] at hr
     cases hr
+  · show (if A64Leaf.inX28 I.M.tab.target && (28 == 28) then m.thread else 0#64) = m.thread
+    rw [t]
+    rfl
+
+theorem start_runs_at {H : Type} {Q : Ask → List Val → A64.State → Prop} {K : H → A64.State → Option (Event × A64.State × H)}
+    {D : Doors} (hk : HeedsAt D Q K) (S : Stack I lo hi guard) (h0 : 0 < I.code.base.toNat) {gs names : List FnId} {Z : A64.State × H → Prop}
+    (runtime : ∀ g ∈ (closed I gs names).asked, Meets (((contract (prog I lo hi guard) I.M).heard H Q K).steady Z) W I.M g)
+    {r : Row} (hr : r ∈ (closed I gs names).rows) (hf : starts I.M r.1 = true) {m : Mem} (hm : Away (prog I lo hi guard) m)
+    {s : BitVec 64} (hs : s.toNat % 16 = 0) (hl : lo + r.2.own ≤ s.toNat) (hu : s.toNat ≤ hi) (h : H)
+    (calm : Calm ((contract (prog I lo hi guard) I.M).heard H Q K) Z (startState I.M.tab.target (prog I lo hi guard) r.1 m s, h)) :
+    ∃ c s0, Ir.start I.M c r.1 [] m = some s0 ∧
+      Outcome ((contract (prog I lo hi guard) I.M).heard H Q K) W I.M r.1 [] m (startState I.M.tab.target (prog I lo hi guard) r.1 m s, h) s0 := by
+  have hw : (prog I lo hi guard).own r.1 ≤ s.toNat - lo := by
+    rw [(row_size hr).2]
+    omega
+  obtain ⟨c, s0, h1, h2⟩ := root (args := []) (m0 := m) (a0 := (startState I.M.tab.target (prog I lo hi guard) r.1 m s, h))
+    ((set_sound_at hk S runtime).1 r hr) ⟨start_enter S h0 hf hm hs (by omega) hu, calm⟩ hw
+  exact ⟨c, s0, h1, Outcome.loose h2⟩
 
 theorem start_runs {H : Type} {Q : Ask → List Val → A64.State → Prop} {K : H → A64.State → Option (Event × A64.State × H)}
     (hk : Heeds Q K) (S : Stack I lo hi guard) (h0 : 0 < I.code.base.toNat) {gs names : List FnId} {Z : A64.State × H → Prop}
     (runtime : ∀ g ∈ (closed I gs names).asked, Meets (((contract (prog I lo hi guard) I.M).heard H Q K).steady Z) W I.M g)
     {r : Row} (hr : r ∈ (closed I gs names).rows) (hf : starts I.M r.1 = true) {m : Mem} (hm : Away (prog I lo hi guard) m)
     {s : BitVec 64} (hs : s.toNat % 16 = 0) (hl : lo + r.2.own ≤ s.toNat) (hu : s.toNat ≤ hi) (h : H)
-    (calm : Calm ((contract (prog I lo hi guard) I.M).heard H Q K) Z (startState (prog I lo hi guard) r.1 m s, h)) :
+    (calm : Calm ((contract (prog I lo hi guard) I.M).heard H Q K) Z (startState I.M.tab.target (prog I lo hi guard) r.1 m s, h)) :
     ∃ c s0, Ir.start I.M c r.1 [] m = some s0 ∧
-      Outcome ((contract (prog I lo hi guard) I.M).heard H Q K) W I.M r.1 [] m (startState (prog I lo hi guard) r.1 m s, h) s0 := by
-  have hw : (prog I lo hi guard).own r.1 ≤ s.toNat - lo := by
-    rw [(row_size hr).2]
-    omega
-  obtain ⟨c, s0, h1, h2⟩ := root (args := []) (m0 := m) (a0 := (startState (prog I lo hi guard) r.1 m s, h))
-    ((set_sound hk S runtime).1 r hr) ⟨start_enter S h0 hf hm hs (by omega) hu, calm⟩ hw
-  exact ⟨c, s0, h1, Outcome.loose h2⟩
+      Outcome ((contract (prog I lo hi guard) I.M).heard H Q K) W I.M r.1 [] m (startState I.M.tab.target (prog I lo hi guard) r.1 m s, h) s0 :=
+  start_runs_at (hk.anywhere ⟨I.M.tab.types, fun _ => none⟩) S h0 runtime hr hf hm hs hl hu h calm
 
 end Start
 

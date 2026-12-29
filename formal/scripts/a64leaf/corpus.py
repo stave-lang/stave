@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import collections
+import importlib.util
 import os
 import queue
 import re
@@ -12,12 +13,20 @@ import threading
 import time
 
 TARGET = "aarch64-linux"
+MACOS = "aarch64-macos"
 HANDLER = "runtime.panic.trap"
 
 
-def build(stave, src, out, all_fns):
+def beside(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def build(stave, src, out, all_fns, target=TARGET):
     os.makedirs(out, exist_ok=True)
-    cmd = [stave, "build", src, "--release", "--target", TARGET, "-o", os.path.join(out, "bin"),
+    cmd = [stave, "build", src, "--release", "--target", target, "-o", os.path.join(out, "bin"),
            "--dump=opt,map", "--dump-dir", out] + (["--all-fns"] if all_fns else [])
     started = time.time()
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -56,7 +65,25 @@ def functions(path, data, headers, named):
     return out
 
 
+def target_of(out):
+    with open(os.path.join(out, "map.txt")) as f:
+        head = [f.readline().split() for _ in range(2)][1]
+    if len(head) != 2 or head[0] != "target":
+        sys.exit(f"corpus: {os.path.join(out, 'map.txt')} names no target")
+    return head[1]
+
+
+def prepare_macos(out):
+    macho = beside("macho")
+    try:
+        return macho.prepare(out)
+    except macho.Wrong as e:
+        sys.exit(f"corpus: {os.path.join(out, 'bin')}: {e}")
+
+
 def prepare(out):
+    if target_of(out) == MACOS:
+        return prepare_macos(out)
     path = os.path.join(out, "bin")
     data, headers, named = sections(path)
     _, _, _, addr, off, size, _, _ = section(path, named, ".text")
@@ -296,6 +323,7 @@ def main():
     ap.add_argument("source")
     ap.add_argument("--stave", required=True)
     ap.add_argument("--a64leaf", required=True)
+    ap.add_argument("--target", choices=(TARGET, MACOS), default=TARGET)
     ap.add_argument("--out")
     ap.add_argument("--require")
     ap.add_argument("--idle", type=float, default=30)
@@ -305,7 +333,7 @@ def main():
         groups, bad, failed = required(args.require), [], False
         for source, names in groups:
             with tempfile.TemporaryDirectory() as td:
-                build(args.stave, source or args.source, td, source is None)
+                build(args.stave, source or args.source, td, source is None, args.target)
                 inputs = prepare(td)
                 records, stopped = check(args.a64leaf, inputs, args.idle, None)
                 found_ways = ways(args.a64leaf, inputs, [name for name, way in names if way])
@@ -321,7 +349,7 @@ def main():
         sys.exit(1 if bad or failed else 0)
     with tempfile.TemporaryDirectory() as td:
         out = args.out or td
-        build(args.stave, args.source, out, False)
+        build(args.stave, args.source, out, False, args.target)
         deadline = time.time() + args.budget if args.budget else None
         records, stopped = check(args.a64leaf, prepare(out), args.idle, deadline)
         if args.out:

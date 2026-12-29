@@ -61,7 +61,7 @@ theorem checkClosed_sound_frameless_entry {cfg : CheckConfig} {M : Ir.Module} {c
               rw [hpc0]; have := hLOk.2.1; rw [hLOk.1] at this; exact this
             rw [← hpc0] at hproFl
             obtain ⟨k, a1, hsteps, hpc1, hsp1, hgprs1, hmem1, _, hCL1, hFM1, hAg1⟩ :=
-              checkPrologueFrameless_sound 16 a0 hproFl hal0 hCL0 hFM0 hAg0
+              checkPrologueFrameless_sound 16 a0 hproFl hal0 hCL0 hFM0.toFrameMapped hAg0
             exact ⟨blocks, entryCut, k, a1, rfl, rfl, hbodyOps,
               hsteps, hpc1, hsp1, hgprs1, hmem1, hCL1, hFM1, hAg1⟩
 
@@ -101,7 +101,7 @@ theorem checkClosed_sound_frameless_entry_any_hint {cfg : CheckConfig} {M : Ir.M
           | some bs =>
             rw [hb] at hgo
             simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, hfl, ite_true] at hgo
-            by_cases c1 : (!isLeafTarget M.tab.target) = true
+            by_cases c1 : (!Mac.fits M.tab.target c) = true
             · rw [ite_eq_left c1] at hgo; cases hgo
             rw [ite_eq_right c1] at hgo
             by_cases c2 : hd.variadic = true

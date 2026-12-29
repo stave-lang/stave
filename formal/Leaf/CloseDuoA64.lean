@@ -236,7 +236,7 @@ theorem begin_enter {lo hi guard : Nat} {fn : FnId} (hf : fn = 0 ∨ fn = 1) (h1
   have hu64 : A64Leaf.isScalarTy types 0 = true := by decide +kernel
   obtain ⟨h, b0, hh, hp, hb0, hb1, hv, hps, hlr⟩ := hhead
   refine ⟨?_, ⟨h, hh, by rw [hp]; rfl, fun i t v h5 h6 => ?_⟩, rfl, hs, Nat.le_trans hl (Nat.le_add_right _ _), hu, ?_,
-    fun _ => hlr, ⟨(fun _ h => nomatch h), fun _ h => ?_⟩, rfl⟩
+    fun _ => hlr, ⟨(fun _ h => nomatch h), fun _ h => ?_⟩, Block.of (fun _ => rfl) fun t => absurd t (by decide +kernel)⟩
   · refine ⟨h, b0, hh, hb0, hb1, hv, hps, by rw [hp]; rfl, by rw [hp]; rfl, fun k t v p h5 h6 h7 => ?_⟩
     rw [hp] at h5
     match k with

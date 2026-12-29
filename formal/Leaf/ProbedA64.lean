@@ -90,7 +90,7 @@ theorem InFrame.quiet {P : Prog A64.Reg} {M : Module} {f : FnId} {sv : List (A64
     (hs : b.sysregs = a.sysregs) : InFrame P M f sv m0 a0 m b :=
   ⟨(hr _ (by decide)).trans F.fp, hm ▸ F.old, hm ▸ F.link, fun p hp => hm ▸ F.saved p hp,
     fun r h1 h2 h3 => (hr r h1).trans (F.regs r h1 h2 h3), hm ▸ F.mem, F.live, F.slots, hm ▸ F.maps,
-    fun x c h1 h2 h3 h4 => hm ▸ F.kept x c h1 h2 h3 h4, (congrFun hs _).trans F.sys, F.thread⟩
+    fun x c h1 h2 h3 h4 => hm ▸ F.kept x c h1 h2 h3 h4, (SysSame.of hs).trans F.sys, F.thread⟩
 
 theorem InFrame.store {P : Prog A64.Reg} (hP : P.Ok) {M : Module} {f : FnId} {sv : List (A64.Reg × Nat)} {m0 m : Mem}
     {a0 a b : A64.State} (F : InFrame P M f sv m0 a0 m a) (hhi : P.edge f a0.sp.toNat ≤ P.hi) {x v : BitVec 64}
@@ -102,7 +102,7 @@ theorem InFrame.store {P : Prog A64.Reg} (hP : P.Ok) {M : Module} {f : FnId} {sv
   have h8 : (a0.sp - 8#64).toNat = a0.sp.toNat - 8 := sub_toNat (k := 8) (by omega)
   have h16 : (a0.sp - 16#64).toNat = a0.sp.toNat - 16 := sub_toNat (k := 16) (by omega)
   refine ⟨(hr _ (by decide)).trans F.fp, ?_, ?_, ?_, fun r k1 k2 k3 => (hr r k1).trans (F.regs r k1 k2 k3), ?_, F.live, F.slots,
-    ?_, ?_, (congrFun hs _).trans F.sys, F.thread⟩
+    ?_, ?_, (SysSame.of hs).trans F.sys, F.thread⟩
   · rw [hm, load64_other (.inr (by omega)) (by omega) (by omega)]; exact F.old
   · rw [hm, load64_other (.inr (by omega)) (by omega) (by omega)]; exact F.link
   · intro p hp
@@ -293,7 +293,7 @@ theorem opened (hP : P.Ok) (E : Enter P M f args m0 a0) (h1 : Here P.code (P.bod
       · rw [e, off_add (by omega) hj]; omega
     rw [w4, w3, store_other _ _ _ _ (far 8 (by decide) (by decide)), store_other _ _ _ _ (far 16 (by decide) (by decide))]
     exact hc
-  · rw [y4, y3]
+  · exact SysSame.of (y4.trans y3)
 
 theorem Down.start (hP : P.Ok) (E : Enter P M f args m0 a0) (h : follow P.code (P.body f).base (Asm.push :: Asm.link :: is) = some e) :
     (∃ pc a, Down P M f m0 a0 pc 16 16 a ∧ follow P.code pc is = some e) ∨ Stops P M a0 := by

@@ -544,7 +544,7 @@ def MemIrStepOk (L : Layout) (ρ : SymEnv) (irRev : List SymWrite) (irReads : Li
     ∃ b : BitVec 8, ρ.memAt k (evalSymExpr ρ (irRev[irRev.length - 1 - k]).addr + BitVec.ofNat 64 j) = some b) ∧
   (∀ r ∈ irReads, ∀ j : Nat, j < r.mw.bytes →
     ∃ b : BitVec 8, ρ.memAt r.memId (evalSymExpr ρ r.addr + BitVec.ofNat 64 j) = some b) ∧
-  ρ.vars threadVar = L.thread
+  Homes L ρ.vars
 
 theorem symWriteIr_next_eq {ρ : SymEnv} {sWrites aoWrites irRev : List SymWrite}
     {w : SymWrite}

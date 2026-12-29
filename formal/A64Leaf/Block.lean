@@ -4,6 +4,8 @@ set_option autoImplicit false
 
 namespace A64Leaf
 
+def homeKept (M : Ir.Module) (cs : CutSpec) : Bool := !inX28 M.tab.target || (slotOf cs.saved 28).isNone
+
 def checkBlock (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (tenv : TrapEnv)
     (fm : FrameMode) (cuts : List CutSpec) (blocks : Array Ir.Block) (afterFramePc : BitVec 64)
     (b0HasSetup : Bool) (tbl : Known) (cs : CutSpec) : Except Refusal Unit := do
@@ -12,7 +14,7 @@ def checkBlock (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (ten
     | none => .error (.badBlockHint cs.blk "block index out of range")
   let spVarId : Nat := 10000
   let fpVarId : Nat := 10001
-  if !savedOk fm spVarId fpVarId cs then
+  if !(savedOk fm spVarId fpVarId cs && homeKept M cs) then
     .error (.badPrologue cs.pc "saved registers without a slot of their own")
   let lrCurVarId : Nat := 10002
   let baseReg (i : Fin 31) : SymExpr := .var (20000 + i.val)

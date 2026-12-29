@@ -164,12 +164,43 @@ set -e
 test "$crc" -eq 1
 grep -q "src/other.stv:2:8: error\[E0812\]: C symbol .munmap. is imported from two libraries" "$WORK/clash.err"
 
+"$STAVE" build "$WORK/hello.stv" --target aarch64-macos --dump=map --dump-dir "$WORK/map-dbg" -o "$WORK/hello-dbg-map"
+"$STAVE" build "$WORK/hello.stv" --release --target aarch64-macos --dump=map --dump-dir "$WORK/map-rel" -o "$WORK/hello-rel-map"
+"$STAVE" build "$ROOT/tests/ccall/pkg" --release --target aarch64-macos --dump=map --dump-dir "$WORK/map-ccall" -o "$WORK/ccall-rel-map"
+cmp "$WORK/hello-dbg" "$WORK/hello-dbg-map"
+cmp "$WORK/hello-rel" "$WORK/hello-rel-map"
+cmp "$WORK/ccall-rel" "$WORK/ccall-rel-map"
+for part in map-dbg:hello-dbg:debug map-rel:hello-rel:release map-ccall:ccall-rel:release; do
+    dir="${part%%:*}"
+    mode="${part##*:}"
+    bin="${part#*:}"
+    bin="${bin%:*}"
+    printf 'stave.map 1\ntarget aarch64-macos\nmode %s\ntext_vaddr 0x0\n' "$mode" > "$WORK/$dir.want"
+    head -n 4 "$WORK/$dir/map.txt" | cmp - "$WORK/$dir.want"
+    absent " stub 0x" "$WORK/$dir/map.txt"
+    "$READOBJ" --sections "$WORK/$bin" > "$WORK/$dir.sect"
+    base=$(awk '$1 == "Name:" { name = $2 } $1 == "Address:" && name == "__text" { print $2; exit }' "$WORK/$dir.sect")
+    test -n "$base"
+    "$OBJDUMP" --syms "$WORK/$bin" | awk '{ print $1, $NF }' > "$WORK/$dir.syms"
+    awk '$1 == "fn" && $3 !~ /^[lL]/ { print $3, substr($8, 3) }' "$WORK/$dir/map.txt" > "$WORK/$dir.fns"
+    test -s "$WORK/$dir.fns"
+    awk -v bin="$bin" '$1 == "fn" && $3 ~ /^[lL]/ { print "macos-link-gate: " bin ": the linker keeps no symbol for " $3 ", its place is not compared" }' "$WORK/$dir/map.txt"
+    while read -r sym at; do
+        want=$(printf '%016x' $((base + 0x$at)))
+        grep -q -x -F -e "$want $sym" -e "$want _$sym" "$WORK/$dir.syms" || {
+            echo "macos-link-gate: the map says $sym is at $want in $bin" >&2
+            exit 1
+        }
+    done < "$WORK/$dir.fns"
+done
+grep -q " a64_branch26 write +0$" "$WORK/map-rel/map.txt"
+
 set +e
-"$STAVE" build "$WORK/hello.stv" --target aarch64-macos --dump=map --dump-dir "$WORK/map" -o "$WORK/hello-map" > "$WORK/map.out" 2> "$WORK/map.err"
+"$STAVE" build "$WORK/hello.stv" --target aarch64-windows --dump=map --dump-dir "$WORK/map-win" -o "$WORK/hello-win" > "$WORK/map.out" 2> "$WORK/map.err"
 prc=$?
 set -e
 test "$prc" -eq 2
-grep -q -e "--dump=map is not supported for .aarch64-macos." "$WORK/map.err"
+grep -q -e "--dump=map is not supported for the Windows targets" "$WORK/map.err"
 
 "$OBJDUMP" --macho --private-headers "$WORK/hello-rel" > "$WORK/hello.hdr"
 grep -q "platform macos" "$WORK/hello.hdr"

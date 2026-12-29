@@ -342,7 +342,7 @@ theorem once_goal (hP : (prog lo hi guard).Ok) : FnGoal (contract (prog lo hi gu
         by rw [s8]; show _ ≤ _ + 48; omega, by rw [s8]; show lo ≤ _ + guard / 2; omega, fun h => nomatch h⟩
     refine turn_slots hP hhi (by show lo ≤ _; omega) (.more (tr := []) (.silent g1) (.more (tr := []) (.silent g2) (.here _)))
       (at_call n hn x) rfl (List.mem_singleton.mpr rfl) T8 S8 site
-      (fun r hr => by rw [(hrs r hr).1, s8]; exact Nat.le_refl _) (places 1) rfl (takes hn x8 v8) E.block fun v m' b' K => ?_
+      (fun r hr => by rw [(hrs r hr).1, s8]; exact Nat.le_refl _) (places 1) rfl (takes hn x8 v8) E.block (fun _ => by decide) fun v m' b' K => ?_
     exact .inr ⟨v.getD (.int 0), m', rfl, by rw [K.pc, r8]; rfl, K.sp.trans s8, K.frame⟩
   · have hreach := hx1 m (fun r hr => ⟨(F.slots.held r hr).1, (F.slots.held r hr).2.1⟩)
     have r48 : lo ≤ x.toNat := (F.slots.inside ⟨x, 8, .slot⟩ (by rw [spot_eq]; exact List.mem_cons_self)).1

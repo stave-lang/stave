@@ -60,7 +60,7 @@ theorem begin_enter {lo hi guard : Nat} (h1 : 4096 ≤ guard) (h3 : hi < 2 ^ 64)
       unfold stackMem
       rw [ite_eq_right (by rw [hc x h7]; decide), ite_eq_right (by omega)]
   refine ⟨⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun k t v p h1 h2 h3 => ?_⟩, ⟨_, rfl, rfl, fun i t v h1 h2 => ?_⟩, rfl, hs, ?_, hu, hm,
-    fun _ => ?_, ⟨(fun _ h => nomatch h), fun x hx => ?_⟩, rfl⟩
+    fun _ => ?_, ⟨(fun _ h => nomatch h), fun x hx => ?_⟩, Block.of (fun _ => rfl) fun t => absurd t (by decide +kernel)⟩
   · match k with
     | 0 =>
       cases h1; cases h2; cases h3

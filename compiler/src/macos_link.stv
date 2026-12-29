@@ -7,6 +7,7 @@ import text;
 import ir.bytes;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
+import obj.elf;
 import obj.image;
 import obj.macho;
 import std.env;
@@ -212,7 +213,7 @@ pub fn push_err(err: &mut vec.Vec<u8>, s: &str) {
     err.push(10);
 }
 
-pub fn link(m: &model.Module, img: &image.Image, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+pub fn link(m: &model.Module, img: &image.Image, err: &mut vec.Vec<u8>) -> Result<(vec.Vec<u8>, elf.TextLayout), i32> {
     let mut lld = string.String.new();
     match locate_lld() {
         Option.Some(p) => { lld = p; }
@@ -221,9 +222,9 @@ pub fn link(m: &model.Module, img: &image.Image, err: &mut vec.Vec<u8>) -> Resul
             return Result.Err(fmt_cmd.EXIT_USAGE);
         }
     }
-    let mut obj_bytes = vec.Vec::<u8>.new();
-    match macho.link_object(img) {
-        Result.Ok(b) => { obj_bytes = b; }
+    let made = macho.link_object_with_layout(img);
+    match &made {
+        Result.Ok(_) => {}
         Result.Err(msg) => {
             bytes.push_str(err, "stave: link failed: ");
             err.extend_from_slice(msg.as_slice());
@@ -231,6 +232,7 @@ pub fn link(m: &model.Module, img: &image.Image, err: &mut vec.Vec<u8>) -> Resul
             return Result.Err(fmt_cmd.EXIT_BUG);
         }
     }
+    let (obj_bytes, lay) = made.unwrap();
     let mut base_dir = string.String.from_str("/tmp");
     match env.var("TMPDIR") {
         Option.Some(d) => {
@@ -346,5 +348,5 @@ pub fn link(m: &model.Module, img: &image.Image, err: &mut vec.Vec<u8>) -> Resul
         }
     }
     cleanup_tmp(work_dir.as_str(), obj_path.as_str(), out_path.as_str(), &tbd_paths);
-    return Result.Ok(linked);
+    return Result.Ok((linked, lay));
 }

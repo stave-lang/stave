@@ -214,7 +214,7 @@ theorem InFrame.regs_only {b : A64.State} (F : InFrame P M f sv m0 a0 m a) (hm :
     (hr : ∀ r ∈ calleeSavedNoLr, readReg b r = readReg a r) (hs : b.sysregs = a.sysregs) : InFrame P M f sv m0 a0 m b :=
   ⟨(hr _ (by decide)).trans F.fp, hm ▸ F.old, hm ▸ F.link, fun p hp => hm ▸ F.saved p hp,
     fun r h1 h2 h3 => (hr r h1).trans (F.regs r h1 h2 h3), hm ▸ F.mem, F.live, F.slots, hm ▸ F.maps, hm ▸ F.kept,
-    (congrFun hs _).trans F.sys, F.thread⟩
+    (SysSame.of hs).trans F.sys, F.thread⟩
 
 theorem SlotFrame.wrote (hP : P.Ok) {b : A64.State} (F : SlotFrame P M f sv rs m0 a0 m a)
     (hhi : P.edge f a0.sp.toNat ≤ P.hi) (hl : P.lo + 16 ≤ a0.sp.toNat) (hv : ∀ p ∈ sv, P.lo + 16 + p.2 ≤ a0.sp.toNat)
@@ -230,7 +230,7 @@ theorem SlotFrame.wrote (hP : P.Ok) {b : A64.State} (F : SlotFrame P M f sv rs m
   have S := F.slots.wrote hP hhi (Nat.zero_le _) (fun _ _ => Nat.zero_le _) hd hk hw
   have far : ∀ x : BitVec 64, (∀ r ∈ m.live, r.has x 1 = false) → b.mem x = a.mem x := fun x hx =>
     hw.rest x (fun j hj => reach_far F.slots.ok hd hx j (by omega)) no_below
-  refine ⟨⟨(hr _ hbp).trans F.shut.fp, ?_, ?_, ?_, ?_, S.shut, ?_, ?_, ?_, ?_, (congrFun hs _).trans F.shut.sys,
+  refine ⟨⟨(hr _ hbp).trans F.shut.fp, ?_, ?_, ?_, ?_, S.shut, ?_, ?_, ?_, ?_, (SysSame.of hs).trans F.shut.sys,
     (write_thread cs m to).trans F.shut.thread⟩, S, F.under, F.clear⟩
   · rw [F.slots.word hP hhi hd hk hw (by omega) (by omega) fun r hr => by have := F.under r hr; omega]; exact F.shut.old
   · rw [F.slots.word hP hhi hd hk hw (by omega) (by omega) fun r hr => by have := F.under r hr; omega]; exact F.shut.link
@@ -292,7 +292,7 @@ theorem InFrame.leave {b : A64.State} {v : Option Val} (F : InFrame P M f sv m0 
   maps := hm ▸ F.maps
   value := hv
   kept := hm ▸ F.kept
-  sys := (congrFun hs _).trans F.sys
+  sys := (SysSame.of hs).trans F.sys
   thread := F.thread
 
 theorem SlotFrame.leave {b : A64.State} {v : Option Val} (F : SlotFrame P M f sv rs m0 a0 m a) (hm : b.mem = a.mem)
@@ -322,7 +322,8 @@ structure SlotBack (P : Prog A64.Reg) (M : Module) (f g : FnId) (sv : List (A64.
 
 theorem call_slots {as : List Val} (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤ P.hi) (hlo : P.lo ≤ a0.sp.toNat)
     (F : SlotFrame P M f sv rs m0 a0 m a) (S : Site P f g sv a0 a) (hu : ∀ r ∈ rs, P.edge g a.sp.toNat ≤ r.base.toNat)
-    (hq : Places (P.abi g)) (ho : (P.abi g).out = none) (A : Takes M (P.abi g) g as a) (hb : Block m0 a0) :
+    (hq : Places (P.abi g)) (ho : (P.abi g).out = none) (A : Takes M (P.abi g) g as a) (hb : Block M m0 a0)
+    (hv : A64Leaf.inX28 M.tab.target = true → 28#5 ∉ sv.map Prod.fst) :
     ∃ b, A64.step a = .next b ∧ Enter P M g as m b ∧ b.sp.toNat - P.lo < a0.sp.toNat - P.lo ∧
       a0.sp.toNat - P.lo ≤ b.sp.toNat - P.lo + P.size f ∧
       ∀ v m' b', Leave P M g m b v m' b' → SlotBack P M f g sv rs m0 a0 a v m' b' := by
@@ -360,7 +361,7 @@ theorem call_slots {as : List Val} (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤ P
     refine ⟨⟨h, b0, h1, h2, h3, h4, h6, args_congr h7 hsent⟩, A.typed, htgt, by rw [b1]; exact S.align, by rw [b1]; exact S.near,
       by rw [b1]; omega, by rw [b1]; exact Fb.mem_at hP hhi (by omega) hu, fun hq1 => by rw [b4]; exact S.back hq1,
       ⟨fun r hr => (by rw [ho] at hr; cases hr), fun x hx => ?_⟩,
-      Fb.shut.block hb⟩
+      Fb.shut.block hb hv⟩
     obtain ⟨r, hr, _⟩ := hx
     rw [ho] at hr
     cases hr
@@ -388,7 +389,7 @@ theorem copy_leave {h : Ir.Head} {b b' : A64.State} {to src : BitVec 64} {k : Na
   maps := copy_maps hm hd hc
   value := ⟨h, hh, by rw [hn]; trivial⟩
   kept _ _ h1 h2 h3 _ := (copy_kept hm hd hc h2 h3).trans h1
-  sys := congrFun hs' _
+  sys := SysSame.of hs'
   thread := write_thread _ m to
 
 theorem turn_slots {W : World} {calls : FnId → List FnId} {R : Ir.State → A64.State → Prop} {s t : Ir.State}
@@ -396,10 +397,11 @@ theorem turn_slots {W : World} {calls : FnId → List FnId} {R : Ir.State → A6
     (hlo : P.lo ≤ a0.sp.toNat) (hr : Ir.Runs W M s [] t) (hc : AtCall W.toFixed M t g as d [fr]) (hf : fr.fn = f)
     (hg : g ∈ calls f) (hm : Reach (contract P M) a1 a) (F : SlotFrame P M f sv rs m0 a0 t.mem a) (S : Site P f g sv a0 a)
     (hu : ∀ r ∈ rs, P.edge g a.sp.toNat ≤ r.base.toNat) (hq : Places (P.abi g)) (ho : (P.abi g).out = none)
-    (A : Takes M (P.abi g) g as a) (hb : Block m0 a0)
+    (A : Takes M (P.abi g) g as a) (hb : Block M m0 a0)
+    (hv : A64Leaf.inX28 M.tab.target = true → 28#5 ∉ sv.map Prod.fst)
     (hR : ∀ v m' b, SlotBack P M f g sv rs m0 a0 a v m' b → R ⟨[{ fr with env := Ir.give fr.env d v }], m'⟩ b) :
     Turn (contract P M) W M calls f args m0 a0 R s a1 := by
-  obtain ⟨b, h1, h2, h3, h4, h5⟩ := call_slots hP hhi hlo F S hu hq ho A hb
+  obtain ⟨b, h1, h2, h3, h4, h5⟩ := call_slots hP hhi hlo F S hu hq ho A hb hv
   exact .call t g as d fr b hr hc hf hg (Moves.of_goes hm h1) ⟨h2, h3, h4, fun _ _ _ v m' b' _ _ L => hR v m' b' (h5 v m' b' L)⟩
 
 end Slot

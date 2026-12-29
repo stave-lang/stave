@@ -868,7 +868,9 @@ Exit 1: refused, or a planted fault accepted. Exit 2: a file that can not be rea
   An `intrinsic.dl_open` counts in every block, also in one that nothing reaches.
 - Not covered: there is no text after the step, so `map` takes the kept functions as they stand in the last text; `texts` compares two texts. That
   the machine code of a kept function is right is left to `a64leaf` and `x64leaf`, which do it for some. What the x86-64 build changes
-  between the last text and the step (contracts/opt-late.md) is not looked at. wasm32 and macOS have no map.
+  between the last text and the step (contracts/opt-late.md) is not looked at. wasm32 and the Windows targets have no map.
+  For `aarch64-macos` the handler of signals, `runtime.start.macos_signal`, is not among the roots, because only `__stave_signal`, code of the compiler without IR, calls it: a step
+  that lost it would be accepted, and it and what only it calls count as kept but not reachable.
 
 ```
 ircode --compare IR IrCode/Wcheck.lean
@@ -965,7 +967,7 @@ their own, also through a compare with a `cbr`, and to a `panic` block. Two bloc
 
 The theorems of the first five rows share these premises: `checkLeaf` accepted, the layout has the frame mode of the hint, and `EntryRel`
 holds for the machine state at the call. The rows name what they need besides. `EntryRel` says that the code is in memory, `pc` and `sp` are where the layout
-puts them, the arguments are in their registers extended to 64 bits, `tpidr_el0` is the address that the IR memory names as the block of the thread
+puts them, the arguments are in their registers extended to 64 bits, `tpidr_el0` (`x28` for `aarch64-macos`) is the address that the IR memory names as the block of the thread
 (`Ir.Mem.thread`), the stack frame is mapped, the memory of the IR and of
 the machine agree, and code, frame and IR memory lie apart. Loops, traps, frames with spills and frames that save registers of `x19` to `x28` are
 included: at a block that is not the first, each saved register has to be in the slot the map names. Only the axioms `propext`,
@@ -987,6 +989,25 @@ included: at a block that is not the first, each saved register has to be in the
 a store, an overflow trap, and an endless loop. `Source.Pick` has a function of four IR blocks and its machine code for a one-block form of it.
 The one-block form and the certificate for the step between them are written by hand, so `Pick` uses `Source.matched`, on which `source_sound` rests. No
 example in the kernel goes through `source_sound` itself. `Planted` proves in the kernel that single faults are refused, each beside an accepted twin.
+
+### `aarch64-macos`
+
+The target in the head of the IR text decides the rules. The theorems are the same ones; two things differ, and `A64Leaf.inX28` is the only place that asks for the target.
+
+- The block of the thread is in `x28` and not in `tpidr_el0` (`Homed`, `homeOf`). `x28` keeps its value through a function, and the checker refuses a map that saves it.
+- `Mac.fits` reads every word of the function, also the words of a constant between the code. It refuses a word that names `x18`, that writes `x28`, that names `tpidr_el0`, or that
+  is `svc`. `closed_tame` says that no word of a function in the closed set that the model decodes does one of these; `a64leaf` has the same guard (`Mac.guarded`). Which registers an
+  instruction names and writes stands in a table, `Mac.regs`, and no theorem ties it to `A64.step`. A word that the model does not decode passes the scan; the checker refuses it on every
+  path it follows, so it can only stand where no path of an accepted function comes. The kernel may change `x18` and
+  `tpidr_el0` between any two instructions. The model `A64` has no such step, and no theorem has one. For an accepted function it would change nothing that the function reads.
+  For a given function it is part of what is assumed, see `CloseSetMain.lean`.
+- `a64leaf` and `closeset` take `--stubs FILE`, the stubs that the linker made for the functions of libSystem: `stave.stubs 1`, then for each stub, by address, `stub 0xADDR NAME
+  LIBRARY`. For each branch of the map both programs compare the name in the map with the name of the stub it leads to. A branch out of the text that leads to no stub, or that the
+  map does not name, is refused, and so is a branch into the text that the map gives the name of a C function. Words that a literal load of the function reads count as no branch.
+  For each function the stubs that its code calls have to be the C functions that its IR calls. `a64leaf --stubs` needs `--linked`. A stub inside the text is an error, and so are two stubs of one name, a stub from another library than the IR names, and a table of stubs for
+  another target.
+- A function that calls a C function itself is refused, with the names of the C functions, whether its variadic arguments are in the right place or not. A map for Linux beside an
+  IR text for macOS is an error, and so is the reverse.
 
 ### What is not proved
 
@@ -1023,6 +1044,7 @@ example in the kernel goes through `source_sound` itself. `Planted` proves in th
 - `A64Leaf/Spec.lean`: leaf subset predicates, stopped execution relations
   (`A64StepsUntil`, `A64ReachStop`, `A64ForeverStop`), and trap-stub decoding/execution
   (`brk`, `udf`, and `callHandler` via `movz`/`movn`/`movk`/`orr` + `bl`).
+- `A64Leaf/Mac.lean`: the scan of a function for `aarch64-macos`, and the table of stubs. The scan is proved, the comparison of the stubs with the map is not.
 - `A64Leaf/Rel.lean`: `Layout`, `FrameMode` (`frameless` and `leafFrame locals`),
   `DisjointMem`, `CodeLoaded`, `CodeMatchesText`, `FrameMapped`, `MemAgree`, `ValRep`,
   `ValRepAt`, `CutRel`, `EntryRel`, `ExitRel`, `TrapRel`, and initialized-load IR execution
@@ -1049,16 +1071,23 @@ example in the kernel goes through `source_sound` itself. `Planted` proves in th
 - `A64LeafMain.lean`: CLI executable `lake exe a64leaf`. `--linked ADDR` is for the code of a linked image: the relocations of
   the map count as applied, the trap handler is at `ADDR`, and a frameless function is checked from its first instruction. A map
   with a function that the IR does not have or calls otherwise is an error. A function the map does not name is not checked, and one
-  whose range or address in the map does not fit the file is refused.
+  whose range or address in the map does not fit the file is refused. `--stubs FILE` is the table of stubs for `aarch64-macos`.
   `--names FILE` checks the functions named in the file only, `x64leaf` takes it too.
 - `scripts/a64leaf/leaf_suite.stv`: 39 leaf functions for exercising the checker, and a `main` that keeps them in the image.
 - `scripts/a64leaf/planted.py`: planted faults in code, IR and map that `a64leaf` must refuse, and the unchanged functions it must accept.
-- `scripts/a64leaf/corpus.py`: builds a program with `--release` for `aarch64-linux`, runs `a64leaf --records --linked`
+- `scripts/a64leaf/corpus.py`: builds a program with `--release` for `aarch64-linux`, or for `aarch64-macos` with `--target`, runs `a64leaf --records --linked`
   on the optimized IR, the code and the map, and counts the functions accepted and refused, with the first reason of the
   checker and every known obstacle of each function.
+- `scripts/a64leaf/macho.py`: reads the program that `ld64.lld` wrote and compares it with the map: functions, relocations, stubs and what the loader binds behind them. A difference is an
+  error. It gives `a64leaf` the bytes of the finished file, the map with its addresses, and the table of stubs. Code without IR is listed, not checked. The linker writes no symbol for
+  a name that begins with `l` or `L`, so less is checked for these: such a function has to be among the function starts, and all uses of such a constant have to give one address in the data. That it is the
+  right constant is not checked. The script prints these names. Nothing of it is proved.
+- `scripts/a64leaf/macho_planted.py`: planted faults in the finished file, the map and the IR text of `macho_suite` that `macho.py` must refuse, with `--a64leaf` also changed words that the
+  checker must refuse. In no CI job.
 - `scripts/a64leaf/accepted.txt`: functions that must stay accepted (`corpus.py --require`; job `formal`). The names above the first `source` line are functions of the
   leaf suite, which is built with `--all-fns`. The names below a line `source PATH` are functions of that program: the slot suite and the two suites with calls.
   With `by=leaf` or `by=calls` behind a name the function must be accepted in that way, so that it keeps its contract. The list of `x64leaf` has the same form.
+  `corpus.py --target aarch64-macos --require` takes the same list; in no CI job.
 
 ## `X64Leaf`
 
@@ -1228,8 +1257,8 @@ The other files are about calls.
 - `Leaf/CloseOutside.lean`: the same next to a kernel, and above functions that are taken as given. Nothing is proved about a given function.
 - `Leaf/{Stack,Value}.lean`: the stack with its guard area, and values that lie in several registers or stack words.
 - `Leaf/{CallX64,CallStep,CallTurn}.lean`, `Leaf/CallA64.lean`: the contract and one call step for x86-64 and for AArch64, for a callee that returns in registers.
-  `Block` says that the register of the thread, `fs` on x86-64 and `tpidr_el0` on AArch64, is the block of the thread in the IR memory; it holds at the call,
-  and a callee gives both back unchanged.
+  `Block` says that the register of the thread, `fs` on x86-64, `tpidr_el0` on AArch64 and `x28` on `aarch64-macos`, is the block of the thread in the IR memory; it holds at the call,
+  and a callee gives both back unchanged. On `aarch64-macos` nothing is said about `tpidr_el0`.
 - `Leaf/Probed.lean`: `Probed` says that with too little room for a function's own stack the machine stops in the guard, or that all that is missing lies in
   the guard. `accepted_probed` in `Leaf/CallLeaf.lean` proves it for every function `checkLeafX64` accepts, for a guard of 4,120 bytes or more.
 - `Leaf/Reserve.lean`: `Probed` for any function from the instructions of its prologue: pages one by one or in a loop, and the probe of the reserve, which
@@ -1313,12 +1342,24 @@ The other files are about calls.
   No CI job counts again. CI checks that the functions of `accepted.txt` are still accepted in the way that the list names.
 - `Leaf/CloseStart.lean`: `start_enter` gives a start state for a function without parameters in any program: the code, a stack of zeros, the memory of the IR, and a return
   address outside the code. `start_runs` is `set_sound` from there.
+- `Leaf/DoorsA64.lean`: C functions behind stubs, for `aarch64-macos`. `Doors` gives the address of a stub and the types of the named parameters for the IR function that names the
+  C function. The code of libSystem is not in the model: a state at a stub has no byte there, and the outside answers `extern f` in that state (`AtDoor`), as a kernel answers at
+  `svc`. `Handed` says where the arguments are: the named ones in `x0` to `x7`, those under 32 bits extended to 32 bits, as the caller has to do on macOS (`Say.narrow_refused`), and the arguments
+  of a variadic function after them on the stack, eight bytes each. `Say.in_a_register_refused`: for one such call, a state with this argument in a register and another number in its stack word is no question. The IR value of such an argument has no type here: when
+  it fits into 32 bits, only the low word is compared. `HeedsAt` is `Heeds` with these states. `set_sound_at` and `start_runs_at` are the theorems with it, and `set_sound` and
+  `start_runs` are the case without a stub. More than eight named parameters and floats have no answer. What a C function does to memory and registers is part of what is assumed
+  about the given function that calls it. So is that the stack below that function has room for the code of libSystem: the outside answers in one step, and `size` and `own` count only the frames of
+  Stave functions. On Linux this question does not come up, because the kernel uses no stack of the program.
 - `Leaf/CloseSetDuo.lean`: the two functions of `CloseDuoA64` as a `Linked` program. The closed set is both with nothing given, and `duo_meets` follows from `set_alone`. The
   caller alone is accepted and stays outside the set, and it is in the set when its callee is given.
-- `CloseSetMain.lean`: `lake exe closeset x64|a64`, with the inputs of `x64leaf`. It counts the functions that are accepted alone, closed with nothing given, and closed above
-  the list, names each given function that the set reaches, and says for each `--ask NAME` how many functions that name would add; without `--ask`, for each
-  function of `std.slice` and each function that sets the thread block that an accepted function calls and no checker takes. `scripts/call/closed.py` prepares the inputs
-  and takes the names from `records.tsv`. In a linked image every trap calls the handler, so the trap table there is the handler alone and has no entries. The reading of the files is not proved. `scripts/call/closed_planted.py`: planted faults in the inputs of `closeset`; in no CI job.
+- `CloseSetMain.lean`: `lake exe closeset x64|a64`, with the inputs of `x64leaf`. It counts the functions that are accepted alone, closed with nothing given, and closed above the
+  list, names each given function that the set reaches, and says for each `--ask NAME` how many functions that name would add; without `--ask`, for each function of `std.slice` and
+  each function that sets the thread block that an accepted function calls and no checker takes. `scripts/call/closed.py` prepares the inputs and takes the names from
+  `records.tsv`. For `aarch64-macos` it also names each C function that the given functions reach, with its stub, its library, and the number of its named parameters. Those that a
+  given function may reach are in the list `Leaf.CloseSet.libSystem`. Another one counts as a missing premise of the given function and is printed as such; `--also NAME` adds a
+  name, and `--bare` leaves out both lists. For this target it also reads every word of the given functions and of all functions that they call directly or through others: one that names `x18` or
+  `tpidr_el0`, writes `x28` or is `svc` counts as a missing premise too. Code without IR, such as `__stave_fmod`, is not read. In a linked image every trap calls the handler, so the trap table there is the handler alone and has no entries. The reading of the
+  files is not proved. `scripts/call/closed_planted.py`: planted faults in the inputs of `closeset`, with `--macos` those of a program for `aarch64-macos`; in no CI job.
 - `Leaf/{CallDuo,CallDuoRun,CallDuoStart}.lean`: `pair_low` and `pair_high` of `scripts/call/pair_suite.stv` as the compiler made them. They call each other, with a slot
   that lives over the call, a saved register and an argument on the stack. Both keep their contracts, and there is a start state from which this says something.
 - `scripts/call/planted.py`: planted faults in calls, for the functions of `call_suite.stv` that `x64leaf` accepts. It fails when there is none. In no CI job. For AArch64 the

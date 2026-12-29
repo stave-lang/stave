@@ -240,13 +240,40 @@ theorem fill_part {P : Prog A64.Reg} {s own : Nat} (hP : P.Ok) (ho : P.lo + own 
     have := x.isLt
     omega
 
-def layoutOf (c : Code) (sp : BitVec 64) (fm : A64Leaf.FrameMode) (th : BitVec 64) : Layout where
+def layoutOf (c : Code) (sp : BitVec 64) (fm : A64Leaf.FrameMode) (th : BitVec 64) (t : String) : Layout where
   codeSpan := ⟨c.base, c.size, []⟩
   frameSpan := ⟨sp - BitVec.ofNat 64 fm.totalSize, fm.totalSize, fm.holes⟩
   guardSpan := ⟨0#64, 0, []⟩
   entrySp := sp
   frameMode := fm
   thread := th
+  x28 := if A64Leaf.inX28 t then some th else none
+
+theorem lay_linux {c : Code} {sp th : BitVec 64} {fm : A64Leaf.FrameMode} {t : String} (h : (layoutOf c sp fm th t).x28 = none) :
+    A64Leaf.inX28 t = false := by
+  cases e : A64Leaf.inX28 t with
+  | false => rfl
+  | true =>
+    unfold layoutOf at h
+    rw [e] at h
+    cases h
+
+theorem lay_x28 {c : Code} {sp th : BitVec 64} {fm : A64Leaf.FrameMode} {t : String} (h : A64Leaf.inX28 t = false) :
+    (layoutOf c sp fm th t).x28 = none := by
+  unfold layoutOf
+  rw [h]
+  rfl
+
+theorem lay_home {c : Code} {sp th : BitVec 64} {fm : A64Leaf.FrameMode} {t : String} : (layoutOf c sp fm th t).home = th := by
+  unfold layoutOf A64Leaf.Layout.home
+  cases A64Leaf.inX28 t <;> rfl
+
+theorem lay_seat {M : Module} {m : Mem} {a : A64.State} {c : Code} {sp : BitVec 64} {fm : A64Leaf.FrameMode} (h : Block M m a) :
+    (layoutOf c sp fm m.thread M.tab.target).x28 = A64Leaf.seatOf M.tab.target a := by
+  unfold layoutOf A64Leaf.seatOf
+  cases e : A64Leaf.inX28 M.tab.target with
+  | false => rfl
+  | true => exact congrArg some (h.reg e).symm
 
 section Fits
 
@@ -272,10 +299,10 @@ theorem frame_shape {fm : A64Leaf.FrameMode} {hint : FnHint} (he : fm = hint.fra
     have hc : hint.frame.holes = [] := hc
     exact ⟨by show (16 + hint.frame.locals) % 16 = 0; omega, g1, g2, rfl, by rw [hc]; exact fun _ h => nomatch h⟩
 
-theorem layout_ok {c : Code} {s : BitVec 64} {fm : A64Leaf.FrameMode} {th : BitVec 64} (hbase : c.base.toNat % 4 = 0)
+theorem layout_ok {c : Code} {s : BitVec 64} {fm : A64Leaf.FrameMode} {th : BitVec 64} {t : String} (hbase : c.base.toNat % 4 = 0)
     (hfits : c.base.toNat + c.size ≤ 2 ^ 64) (hs : s.toNat % 16 = 0) (hroom : fm.totalSize ≤ s.toNat)
     (hfm : Even16 fm)
-    (hap : s.toNat ≤ c.base.toNat ∨ c.base.toNat + c.size + fm.totalSize ≤ s.toNat) : (layoutOf c s fm th).Ok c := by
+    (hap : s.toNat ≤ c.base.toNat ∨ c.base.toNat + c.size + fm.totalSize ≤ s.toNat) : (layoutOf c s fm th t).Ok c := by
   have hsz : (s - BitVec.ofNat 64 fm.totalSize).toNat = s.toNat - fm.totalSize := by
     have := s.isLt
     rw [BitVec.toNat_sub, BitVec.toNat_ofNat]
@@ -303,9 +330,9 @@ theorem layout_ok {c : Code} {s : BitVec 64} {fm : A64Leaf.FrameMode} {th : BitV
       rw [g3] at hroom
       exact ⟨g1, g2, rfl, by omega, by omega, rfl, g4⟩
 
-structure Opens (P : Prog A64.Reg) (f : FnId) (fm : A64Leaf.FrameMode) (m0 : Mem) (a0 : A64.State) : Prop where
-  layout : (layoutOf (P.body f) a0.sp fm m0.thread).Ok (P.body f)
-  apart : A64Leaf.DisjointMem (layoutOf (P.body f) a0.sp fm m0.thread) m0
+structure Opens (M : Module) (P : Prog A64.Reg) (f : FnId) (fm : A64Leaf.FrameMode) (m0 : Mem) (a0 : A64.State) : Prop where
+  layout : (layoutOf (P.body f) a0.sp fm m0.thread M.tab.target).Ok (P.body f)
+  apart : A64Leaf.DisjointMem (layoutOf (P.body f) a0.sp fm m0.thread M.tab.target) m0
   code : CodeLoaded (P.body f) (fill P a0.sp.toNat fm.totalSize a0.mem)
   text : A64Leaf.CodeMatchesText (P.body f) m0
   mapped : ∀ i : Nat, i < fm.totalSize → ∃ b : BitVec 8,
@@ -315,7 +342,7 @@ structure Opens (P : Prog A64.Reg) (f : FnId) (fm : A64Leaf.FrameMode) (m0 : Mem
 theorem opens {fm : A64Leaf.FrameMode} (hP : P.Ok) (hin : Inside (P.body f) P.code) (hbase : (P.body f).base.toNat % 4 = 0)
     (hfm : Even16 fm)
     (ho : P.lo + fm.totalSize + 16 ≤ a0.sp.toNat + P.guard) (hal : a0.sp.toNat % 16 = 0) (hhi : P.edge f a0.sp.toNat ≤ P.hi)
-    (hm : MemOk P (P.edge f a0.sp.toNat) m0 a0.mem) : Opens P f fm m0 a0 := by
+    (hm : MemOk P (P.edge f a0.sp.toNat) m0 a0.mem) : Opens M P f fm m0 a0 := by
   have hh := hP.hi
   have hg := hP.low
   have hfit := hP.fits
@@ -340,7 +367,7 @@ theorem opens {fm : A64Leaf.FrameMode} (hP : P.Ok) (hin : Inside (P.body f) P.co
     refine ⟨(in_iff hfit).mpr (by omega), ?_⟩
     unfold Lack
     omega
-  refine ⟨layout_ok hbase hcf hal (by omega) hfm (by omega), ⟨rfl, fun r hr => ?_⟩, ?_, ?_, ?_, ?_⟩
+  refine ⟨layout_ok hbase hcf hal (by omega) hfm (by omega), ⟨lay_home.symm, fun r hr => ?_⟩, ?_, ?_, ?_, ?_⟩
   · refine ⟨overlap (hm.ok.fits r hr) ?_ fun x hx h3 h4 => ?_, hz _, fun hk => overlap (hm.ok.fits r hr) hcf fun x hx h3 h4 => ?_⟩
     · show (a0.sp - BitVec.ofNat 64 fm.totalSize).toNat + fm.totalSize ≤ 2 ^ 64
       omega
@@ -390,7 +417,7 @@ theorem reg_eq {a : A64.State} {k : Nat} {r : A64.Reg} (h : A64Leaf.Agg.argRegs[
 theorem leaf_entry (hP : P.Ok) (hck : checkLeaf cfg M (P.body f) hint P.tenv f = .ok ()) (hin : Inside (P.body f) P.code)
     (hbase : (P.body f).base.toNat % 4 = 0) (habi : ∀ h, M.head? f = some h → P.abi f = leafAbi h) (hloop : P.loops f = false)
     (ho : P.lo + hint.frameMode.totalSize + 16 ≤ a0.sp.toNat + P.guard) (E : Enter P M f args m0 a0) :
-    EntryRel M f (layoutOf (P.body f) a0.sp hint.frameMode m0.thread) (P.body f) args m0
+    EntryRel M f (layoutOf (P.body f) a0.sp hint.frameMode m0.thread M.tab.target) (P.body f) args m0
       { a0 with mem := fill P a0.sp.toNat hint.frameMode.totalSize a0.mem } := by
   obtain ⟨hd, b0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11⟩ := accepted_head hck
   have hc : hint.frameMode.holes = [] := by
@@ -399,13 +426,13 @@ theorem leaf_entry (hP : P.Ok) (hck : checkLeaf cfg M (P.body f) hint P.tenv f =
     split
     · rfl
     · exact h
-  have O := opens hP hin hbase (frame_shape rfl hc g11) ho E.align E.high E.mem
+  have O := opens (M := M) hP hin hbase (frame_shape rfl hc g11) ho E.align E.high E.mem
   obtain ⟨h, b, h1, h2, _, _, _, hargs⟩ := E.head
   rw [g1] at h1; cases h1
   rw [g2] at h2; cases h2
   have ha := habi hd g1
   refine ⟨hd, b0, g1, g2, g3, g4, g5, g6, g7, hargs.1, g8, g9, g10, E.back hloop, E.mem.ok, O.layout, O.apart, O.code, O.text,
-    ⟨O.mapped, E.block⟩, O.agree, E.pc, rfl, fun k t v ht hv => ?_⟩
+    ⟨⟨O.mapped, fun h => E.block.sys (lay_linux h)⟩, lay_seat E.block⟩, O.agree, E.pc, rfl, fun k t v ht hv => ?_⟩
   have hk : k < hd.params.length := (List.getElem?_eq_some_iff.mp ht).1
   have h3 := hargs.2.1
   rw [ha] at h3
@@ -432,7 +459,7 @@ theorem cut_facts {E D : BitVec 64 → Prop} {b b' : A64.State} (h : Cut E D b b
 theorem leaf_code {fm : A64Leaf.FrameMode} (hP : P.Ok) (ho : P.lo + fm.totalSize + 16 ≤ a0.sp.toNat + P.guard)
     (hhi : P.edge f a0.sp.toNat ≤ P.hi) (E : MemOk P (P.edge f a0.sp.toNat) m0 a0.mem) {m : Mem} {g' g : X64.MemFn} (K : Keeps m0 m)
     (ha : MemAgree m g')
-    (hU : Untouched (layoutOf (P.body f) a0.sp fm m0.thread) m0 { a0 with mem := fill P a0.sp.toNat fm.totalSize a0.mem } g')
+    (hU : Untouched (layoutOf (P.body f) a0.sp fm m0.thread M.tab.target) m0 { a0 with mem := fill P a0.sp.toNat fm.totalSize a0.mem } g')
     (hg : ∀ x, ¬ Lack P a0.sp.toNat fm.totalSize x → g x = g' x) :
     CodeLoaded P.code g ∧ MemAgree m g ∧
       ∀ (x : BitVec 64) (b : BitVec 8), a0.mem x = some b → ¬ Below P (P.edge f a0.sp.toNat) x →
@@ -447,7 +474,7 @@ theorem leaf_code {fm : A64Leaf.FrameMode} (hP : P.Ok) (ho : P.lo + fm.totalSize
     rw [BitVec.toNat_sub, BitVec.toNat_ofNat]
     omega
   have hF : ∀ x : BitVec 64, ¬ Below P (P.edge f a0.sp.toNat) x →
-      (layoutOf (P.body f) a0.sp fm m0.thread).frameSpan.contains x 1 = false ∧ ¬ Lack P a0.sp.toNat fm.totalSize x := by
+      (layoutOf (P.body f) a0.sp fm m0.thread M.tab.target).frameSpan.contains x 1 = false ∧ ¬ Lack P a0.sp.toNat fm.totalSize x := by
     intro x hx
     unfold Below at hx
     refine ⟨?_, by unfold Lack; omega⟩
@@ -586,12 +613,12 @@ theorem leaf_meets_probed (hP : P.Ok) (hck : checkLeaf cfg M (P.body f) hint P.t
         have h10 : ¬ Lack P a0.sp.toNat hint.frameMode.totalSize x := by unfold Lack; omega
         obtain ⟨c, h8⟩ := h8
         rw [e6 x h10]
-        by_cases h11 : (layoutOf (P.body f) a0.sp hint.frameMode m0.thread).frameSpan.contains x 1 = true
+        by_cases h11 : (layoutOf (P.body f) a0.sp hint.frameMode m0.thread M.tab.target).frameSpan.contains x 1 = true
         · unfold A64Leaf.Span.contains at h11
           simp only [Bool.and_eq_true, decide_eq_true_eq] at h11
-          have h12 := x9 (x.toNat - (layoutOf (P.body f) a0.sp hint.frameMode m0.thread).frameSpan.base.toNat) (by omega)
-          have e5 : (layoutOf (P.body f) a0.sp hint.frameMode m0.thread).frameSpan.base +
-              BitVec.ofNat 64 (x.toNat - (layoutOf (P.body f) a0.sp hint.frameMode m0.thread).frameSpan.base.toNat) = x := by
+          have h12 := x9 (x.toNat - (layoutOf (P.body f) a0.sp hint.frameMode m0.thread M.tab.target).frameSpan.base.toNat) (by omega)
+          have e5 : (layoutOf (P.body f) a0.sp hint.frameMode m0.thread M.tab.target).frameSpan.base +
+              BitVec.ofNat 64 (x.toNat - (layoutOf (P.body f) a0.sp hint.frameMode m0.thread M.tab.target).frameSpan.base.toNat) = x := by
             apply BitVec.eq_of_toNat_eq
             rw [BitVec.toNat_add, BitVec.toNat_ofNat]
             have := x.isLt
@@ -605,7 +632,7 @@ theorem leaf_meets_probed (hP : P.Ok) (hck : checkLeaf cfg M (P.body f) hint P.t
         · exact .inl h
         · exact .inr fun r hr => Bool.eq_false_iff.mpr fun h1 => h ⟨r, hr, h1⟩
       refine ⟨e3.trans x2, e2.trans x3, fun r hr => (reg_gprs e1 r).trans (x4 r (List.mem_append_left _ hr)), ?_,
-        fun r hr => .inl (K.live ▸ hr), fun r hr _ => K.live ▸ hr, ?_, ?_, fun x b' h7 h8 h9 _ => c3 x b' h7 h8 h9, ?_, x6.thread⟩
+        fun r hr => .inl (K.live ▸ hr), fun r hr _ => K.live ▸ hr, ?_, ?_, fun x b' h7 h8 h9 _ => c3 x b' h7 h8 h9, ?_, x6.thread.trans lay_home⟩
       · refine ⟨x5, c1, ?_, c2, ?_, e5, ?_, fun r hr => E.mem.bare r (K.live ▸ hr)⟩
         · intro r hr hk i hi x hin'
           have hr0 : r ∈ m0.live := K.live ▸ hr
@@ -641,9 +668,9 @@ theorem leaf_meets_probed (hP : P.Ok) (hck : checkLeaf cfg M (P.body f) hint P.t
             dsimp only
             rw [hout, h9]
             exact (held_scalar (g10 t hr)).mpr ⟨_, rfl, by rw [reg_gprs e1]; exact x11⟩
-      · show b.sysregs _ = a0.sysregs _
+      · intro ht
         rw [e4]
-        exact (x9.block.trans E.block.symm)
+        exact (x9.block (lay_x28 ht)).trans (E.block.sys ht).symm
     | trap k st m =>
       obtain ⟨j, t, hr, hx⟩ := hre
       have K := k2 k st m rfl

@@ -95,8 +95,12 @@ inductive A64Term where
   | udf (imm : BitVec 16) (s : A64.State)
   | callTrap (handlerPc : BitVec 64) (kind : BitVec 32) (site : BitVec 32) (s : A64.State)
 
+def threadVar : Nat := 10003
+
+def inX28 (target : String) : Bool := target == "aarch64-macos"
+
 def isLeafTarget (target : String) : Bool :=
-  target == "aarch64-none" || target.startsWith "aarch64-linux"
+  target == "aarch64-none" || target.startsWith "aarch64-linux" || inX28 target
 
 def isScalarTy (T : Ir.Types) (t : Ir.Ty) : Bool :=
   match T.key t with

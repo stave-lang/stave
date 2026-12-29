@@ -154,11 +154,12 @@ def patch(edits):
 VERDICTS = {
     0: ("ACCEPT ",),
     1: ("REFUSE ", "refused: readerRefused("),
-    2: ("error: map of another program: ", "error: bad map file: ", "error: bad trap table: "),
+    2: ("error: map of another program: ", "error: bad map file: ", "error: bad trap table: ", "error: bad stub table: ",
+        "error: --stubs needs --linked"),
 }
 
 
-def run_checker(exe, ir_path, code_bytes, map_text=None, trap_text=None, base="0x1000", handler=None, calls=False):
+def run_checker(exe, ir_path, code_bytes, map_text=None, trap_text=None, base="0x1000", handler=None, calls=False, stubs=None):
     with tempfile.TemporaryDirectory() as td:
         bin_path = os.path.join(td, "code.bin")
         with open(bin_path, "wb") as f:
@@ -176,6 +177,11 @@ def run_checker(exe, ir_path, code_bytes, map_text=None, trap_text=None, base="0
             cmd.extend(["--trap-table", trap_path])
         if handler is not None:
             cmd.extend(["--linked", handler])
+        if stubs is not None:
+            stubs_path = os.path.join(td, "stubs.txt")
+            with open(stubs_path, "w") as f:
+                f.write(stubs)
+            cmd.extend(["--stubs", stubs_path])
         if calls:
             cmd.append("--calls")
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -526,6 +532,100 @@ def call_cases():
             ("bool_compared_before_the_call", {5: encode_cmp_reg(1, 0, 19), 7: encode_add_reg(1, 0, 0, 1)}, None, None),
         ]),
     ]
+
+
+MAC = "aarch64-macos"
+
+
+def on_mac(text):
+    return text.replace('stave.ir 4 "aarch64-linux"', f'stave.ir 4 "{MAC}"').replace("target aarch64-none", f"target {MAC}")
+
+
+def mac_cases():
+    ret = encode_ret(30)
+    push, link, pop = 0xA9BF7BFD, 0x910003FD, 0xA8C17BFD
+    mrs_x9 = 0xD53BD049
+
+    def move(rd, rm):
+        return encode_orr_reg(1, rd, 31, rm)
+
+    thread_ir = make_ir("fn @0 word(t0) -> t0 {\nb0(%0: t0):\n  %1 = intrinsic.thread_block t1\n  %2 = cast t2 %1\n  %3 = cast t3 %2\n"
+                        "  %4 = load t0 %3\n  ret %4\n}", "type t0 int u 64\ntype t1 int u size\ntype t2 ptr mut t0\ntype t3 ref mut t0")
+    thread_map = make_map("word", 16)
+    thread = [move(10, 0), move(9, 28), encode_ldr_uoff(3, 0, 9, 0), ret]
+    system = "/usr/lib/libSystem.B.dylib"
+    say_types = "type t0 int u 8\ntype t1 ptr const t0\ntype t2 int s 32"
+    puts_ir = make_ir("fn @0 say(t1) -> t2 {\nb0(%0: t1):\n  %1 = call t2 @1 %0\n  ret %1\n}\n"
+                      f'fn @1 puts(t1) -> t2 symbol "puts" library "{system}"\nfn @2 perror(t1) -> t2 symbol "perror" library "{system}"', say_types)
+    printf_ir = make_ir("fn @0 say(t1, t2) -> t2 {\nb0(%0: t1, %1: t2):\n  %2 = call t2 @1 %0 %1\n  ret %2\n}\n"
+                        f'fn @1 printf(t1) -> t2 symbol "printf" library "{system}" variadic', say_types)
+
+    def table(*names):
+        return "stave.stubs 1\n" + "".join(f"stub 0x{0x2000 + 12 * i:x} {n} {system}\n" for i, n in enumerate(names))
+
+    def say_map(size, reloc):
+        return make_map("say", size, entry_off=8, blocks=["block b0 0x8"], frameless=False) + reloc
+
+    def bl(at, to):
+        return encode_bl((to - 0x1000 - 4 * at) // 4)
+
+    puts_map = say_map(20, "reloc 0x8 a64_branch26 puts +0\n")
+    puts = [push, link, bl(2, 0x2000), pop, ret]
+    printf = [push, link, encode_sub_imm(1, 31, 31, 16), encode_str_uoff(3, 1, 31, 0), bl(4, 0x2000), encode_add_imm(1, 31, 31, 16), pop, ret]
+    printf_map = say_map(32, "reloc 0x10 a64_branch26 printf +0\n")
+    good = [
+        ("mac_thread_word", on_mac(thread_ir), thread, on_mac(thread_map)),
+        ("linux_thread_word_beside_x18", thread_ir, [move(18, 0), mrs_x9] + thread[2:], thread_map),
+        ("mac_word_behind_the_end", on_mac(thread_ir), thread + [0xDAC143EA], on_mac(make_map("word", 20))),
+    ]
+    bad = [
+        ("mac_x18_written", {0: move(18, 0)}, "names x18"),
+        ("mac_x18_written_by_a_load", {0: encode_ldr_uoff(3, 18, 0, 0)}, "names x18"),
+        ("mac_x18_read", {0: move(10, 18)}, "names x18"),
+        ("mac_x18_is_an_address", {0: encode_ldr_uoff(3, 10, 18, 0)}, "names x18"),
+        ("mac_svc", {0: 0xD4001001}, "is svc"),
+        ("mac_thread_from_tpidr_el0", {1: mrs_x9}, "names tpidr_el0"),
+        ("mac_tpidr_el0_written", {0: 0xD51BD040}, "names tpidr_el0"),
+        ("mac_x28_written", {0: move(28, 0)}, "writes x28"),
+        ("mac_thread_from_x27", {1: move(9, 27)}, "REFUSE"),
+        ("mac_one_word_changed", {2: encode_ldr_uoff(3, 0, 9, 1)}, "REFUSE"),
+    ]
+    faults = [(name, on_mac(thread_ir), patch(edits)(words(thread)), on_mac(thread_map), None, why) for name, edits, why in bad]
+    faults += [(name, on_mac(thread_ir), words(thread + [word]), on_mac(make_map("word", 20)), None, why) for name, word, why in (
+        ("mac_x18_by_xpaci_behind_the_end", 0xDAC143F2, "names x18"), ("mac_x28_by_xpaci_behind_the_end", 0xDAC143FC, "writes x28"))]
+    c_faults = [
+        ("mac_c_call", puts_ir, puts, puts_map, table("puts", "perror"), "calls the C functions puts"),
+        ("mac_stub_of_another_name", puts_ir, puts, puts_map, table("perror", "puts"), "leads to the stub of perror, the map says puts"),
+        ("mac_branch_to_another_stub", puts_ir, puts[:2] + [bl(2, 0x200C)] + puts[3:], puts_map, table("puts", "perror"),
+         "leads to the stub of perror, the map says puts"),
+        ("mac_branch_to_no_stub", puts_ir, puts[:2] + [bl(2, 0x2004)] + puts[3:], puts_map, table("puts", "perror"), "no stub is"),
+        ("mac_branch_that_the_map_does_not_name", puts_ir, puts, say_map(20, ""), table("puts", "perror"), "the map names no function"),
+        ("mac_c_call_into_the_text", puts_ir, puts[:2] + [bl(2, 0x1000)] + puts[3:], puts_map, table("puts"),
+         "leads into the text to 0x1000, the map says the C function puts"),
+        ("mac_jump_to_a_stub_that_the_map_does_not_name", puts_ir, puts[:4] + [encode_b((0x2000 - 0x1010) // 4)], puts_map, table("puts"),
+         "leads out of the text to 0x2000, the map names no function"),
+        ("mac_condition_leaves_the_text", puts_ir, puts[:3] + [encode_cbz(1, 0, (0x2000 - 0x100C) // 4), ret], puts_map, table("puts"),
+         "leads out of the text to 0x2000, the map names no function"),
+        ("mac_code_calls_another_c_function", puts_ir, puts[:2] + [bl(2, 0x200C)] + puts[3:], say_map(20, "reloc 0x8 a64_branch26 perror +0\n"),
+         table("puts", "perror"), "the code calls the C function perror, the IR calls puts"),
+        ("mac_c_call_only_in_the_ir", puts_ir, puts[:2] + [0xD503201F] + puts[3:], say_map(20, ""), table("puts"),
+         "the IR calls the C function puts, the code has no branch"),
+        ("mac_x18_beside_a_c_call", puts_ir, puts[:3] + [move(18, 0), ret], puts_map, table("puts"), "names x18"),
+        ("mac_c_call_dropped", puts_ir, puts[:2] + [0xD503201F] + puts[3:], puts_map, table("puts", "perror"), "no branch to puts"),
+        ("mac_stub_table_out_of_order", puts_ir, puts, puts_map, "stave.stubs 1\nstub 0x200c a b\nstub 0x2000 puts b\n", "bad stub table"),
+        ("mac_two_stubs_of_one_name", puts_ir, puts, puts_map, table("puts", "puts"), "two stubs of one name"),
+        ("mac_stub_of_another_library", puts_ir, puts, puts_map, table("puts").replace("libSystem.B", "libz.1"), "the IR says"),
+        ("mac_variadic_argument_on_the_stack", printf_ir, printf, printf_map, table("printf"), "calls the C functions printf"),
+        ("mac_variadic_argument_in_a_register", printf_ir, printf[:3] + [0xD503201F] + printf[4:], printf_map, table("printf"),
+         "calls the C functions printf"),
+    ]
+    faults += [(name, on_mac(ir), words(ws), on_mac(m), stubs, why) for name, ir, ws, m, stubs, why in c_faults]
+    faults.append(("mac_map_for_linux", on_mac(thread_ir), words(thread), thread_map, None, "map of another program"))
+    faults.append(("linux_map_for_mac", thread_ir, words(thread), on_mac(thread_map), None, "map of another program"))
+    for name, ir_text, code_bytes, call_map, _, _ in call_cases():
+        if name == "call_down":
+            faults.append(("mac_scratch_register_of_linux", on_mac(ir_text), code_bytes, on_mac(call_map), None, "names x18"))
+    return good, faults
 
 
 def main():
@@ -1150,7 +1250,8 @@ def main():
     refused = 0
     passed_clean = 0
     with_calls = call_cases()
-    bases = len(cases) + len(typed_cases) + len(with_calls) + 1
+    mac_good, mac_faults = mac_cases()
+    bases = len(cases) + len(typed_cases) + len(with_calls) + len(mac_good) + 1
     with tempfile.TemporaryDirectory() as td:
         for name, ir_text, code_bytes, map_text, trap_text, mutations in cases:
             ir_path = os.path.join(td, f"{name}.ir")
@@ -1221,6 +1322,34 @@ def main():
                     print(f"PLANTED {name}.{fault} REFUSED {mout}")
                 else:
                     print(f"PLANTED {name}.{fault} ACCEPTED {mout}")
+        ir_path = os.path.join(td, "mac.ir")
+        for name, ir_text, ws, mac_map in mac_good:
+            with open(ir_path, "w") as f:
+                f.write(ir_text)
+            ok, out = run_checker(exe, ir_path, words(ws), mac_map, handler="0x1ffc")
+            if ok:
+                passed_clean += 1
+            print(f"BASE {name} {'OK' if ok else 'SKIP'} {out}")
+        for name, ir_text, code_bytes, mac_map, stubs, why in mac_faults:
+            total += 1
+            with open(ir_path, "w") as f:
+                f.write(ir_text)
+            mok, mout = run_checker(exe, ir_path, code_bytes, mac_map, handler="0x1ffc", stubs=stubs)
+            if not mok and why in mout:
+                refused += 1
+                print(f"PLANTED {name} REFUSED {mout}")
+            else:
+                print(f"PLANTED {name} {'ACCEPTED' if mok else 'REFUSED FOR ANOTHER REASON'} {mout}")
+        total += 1
+        name, ir_text, code_bytes, mac_map, stubs, _ = next(f for f in mac_faults if f[0] == "mac_c_call")
+        with open(ir_path, "w") as f:
+            f.write(ir_text)
+        mok, mout = run_checker(exe, ir_path, code_bytes, mac_map, stubs=stubs)
+        if not mok and mout == "error: --stubs needs --linked":
+            refused += 1
+            print(f"PLANTED mac_stubs_without_linked REFUSED {mout}")
+        else:
+            print(f"PLANTED mac_stubs_without_linked {'ACCEPTED' if mok else 'REFUSED FOR ANOTHER REASON'} {mout}")
         ir_path = os.path.join(td, "linked.ir")
         with open(ir_path, "w") as f:
             f.write(trap_ir)

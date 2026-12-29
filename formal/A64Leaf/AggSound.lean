@@ -24,7 +24,7 @@ def AggEntry (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (args : List 
     DisjointMem L m0 ∧
     CodeLoaded c a0 ∧
     CodeMatchesText c m0 ∧
-    FrameMapped L a0 ∧
+    Homed M.tab.target L a0 ∧
     MemAgree m0 a0 ∧
     a0.pc = c.base ∧
     a0.sp = L.entrySp ∧
@@ -48,7 +48,7 @@ def SpotEntry (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (args : List
     DisjointMem L m0 ∧
     CodeLoaded c a0 ∧
     CodeMatchesText c m0 ∧
-    FrameMapped L a0 ∧
+    Homed M.tab.target L a0 ∧
     MemAgree m0 a0 ∧
     a0.pc = c.base ∧
     a0.sp = L.entrySp ∧
@@ -225,7 +225,7 @@ theorem word_entry {M M1 M' : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code} {
   have hwl : hd'.params.length = ws.length := by
     rw [← hS.params, List.length_map, p6, Leaf.Agg.params_len C p1 hw1]
   refine ⟨ss, ws, b1, hb1, hs1, hlen, hw1, hd', b2, hS.head, g2, hS.variadic, hS.altstack, hS.hasBody, hS.params, hS.slots,
-    hwl, hS.few, hS.scalar, hS.ret, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, fun k t v ht hv => ?_⟩
+    hwl, hS.few, hS.scalar, hS.ret, h4, h5, h6, h7, h8, h9, h10.of_tab (H.split.tab.trans hC.tab), h11, h12, h13, fun k t v ht hv => ?_⟩
   have hN : wordsOf M.tab.types hd.params = hd'.params.length := by rw [hpt]; exact (flat_len C hs2 hpl.1).symm
   rw [hN, hwl] at hw2 hw3
   have hkw : k < ws.length := (List.getElem?_eq_some_iff.mp hv).1

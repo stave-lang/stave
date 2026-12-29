@@ -294,7 +294,7 @@ theorem out_core (hCheck : checkOut cfg M c hint tenv f = .ok ()) (hfm : L.frame
         (roomMem m0 (readReg a0 8#5) (M.tab.types.lay O.ty).size) a0 := by
       have hr := mem_room h6 hold hS2
       refine ⟨hd', b3, hS.head, hb3, hS.variadic, hS.altstack, hS.hasBody, hS.params, hS.slots, ?_, (by rw [hfm, ← hfr]; exact hS.few), hS.scalar, hS.ret,
-        h4, hr.ok, h6, hr.disjoint, hr.code, hr.text, hr.frame, hr.agree, h12, h13, fun k t v ht hv => ?_⟩
+        h4, hr.ok, h6, hr.disjoint, hr.code, hr.text, h10.of_tab htab, hr.agree, h12, h13, fun k t v ht hv => ?_⟩
       · rw [hd3, ← hpt]
         simp only [List.length_append, List.length_map, List.length_range, List.nil_append, List.length_cons, List.length_nil,
           hfs, hwl]

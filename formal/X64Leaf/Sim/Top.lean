@@ -178,7 +178,7 @@ theorem block_go (G : Goals) {X : Ctx} (hX : LeafOk X) {cs : CutSpec} (hcs : cs 
     simp only at hfr
     rw [hfr]; rfl
   rw [hs] at hend
-  obtain ⟨io, hio, ρ, m', hv, h0, hc, hF, hout⟩ := ir_block hcut.layout hX.body hX.ops P.block hnw P.irRun
+  obtain ⟨io, hio, ρ, m', hv, h0, hc, hF, hout⟩ := ir_block hcut.layout (Cut.resolved hX.cuts).target hX.body hX.ops P.block hnw P.irRun
     (R0.ir ⟨X.f, cs.blk, 0, e, [], .none⟩ (by rw [hfr]; exact List.mem_cons_self)) hS.envLe R0.nonNeg hcut.mem R0.env.thread hend
   have hne : io.end_ ≠ .unreachable := by
     cases hout with
@@ -405,7 +405,7 @@ theorem machine_run_of (G : Goals) {cfg : CheckConfig} {W : Ir.World} {M : Ir.Mo
 
 theorem ir_forever_goal : IrForeverGoal := by
   intro X blk b nn e m env ρ0 outs hX hb hrun henv hle hnn hmem hthr hend
-  obtain ⟨io, hio, ρ, m', hv, h0, hc, hF, hout⟩ := ir_block (E := fun _ => False) (n := .inf) hX.layout hX.body
+  obtain ⟨io, hio, ρ, m', hv, h0, hc, hF, hout⟩ := ir_block (E := fun _ => False) (n := .inf) hX.layout (Cut.resolved hX.cuts).target hX.body
     hX.ops hb (fun _ h => h) hrun henv hle hnn hmem hthr hend
   cases hout with
   | ret _ _ _ _ he => exact he.elim
