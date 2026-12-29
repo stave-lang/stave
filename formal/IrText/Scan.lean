@@ -386,7 +386,7 @@ def odd (a b : Array Nat) : Nat :=
 
 def isTarget (t : String) : Bool :=
   t.startsWith "x86_64-linux" || t.startsWith "aarch64-linux" || t == "aarch64-none" || t == "wasm32" || t == "wasm32+simd128" ||
-  t == "gpu-sm86"
+  t == "gpu-sm86" || t == "aarch64-macos"
 
 def top : P Top := do
   lit "stave.ir 4 "

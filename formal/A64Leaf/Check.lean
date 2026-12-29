@@ -1,6 +1,7 @@
 import A64Leaf.Map
 import A64Leaf.Sym
 import A64Leaf.Descend
+import A64Leaf.Mac
 import Leaf.Arith
 import Leaf.ArithRefute
 
@@ -728,8 +729,8 @@ def resolveCuts (M : Ir.Module) (c : Code) (hint : FnHint) (tenv : TrapEnv) (f :
   let blocks ← match M.body? f with
     | some bs => .ok bs
     | none => .error (.missingBody f)
-  if !isLeafTarget M.tab.target then
-    .error (.badTarget M.tab.target)
+  if !Mac.fits M.tab.target c then
+    .error (.badTarget (Mac.reason M.tab.target c))
   if h.variadic then
     .error (.unsupportedAbi "variadic")
   if h.altstack then
@@ -1254,6 +1255,8 @@ def halfOf (T : Ir.Types) (i g : Ir.Inst) : Option (Bool × Ir.IntW × Bool × I
     | _, _ => none
   | _, _, _, _ => none
 
+def homeOf (M : Ir.Module) : Nat := if inX28 M.tab.target then 20028 else threadVar
+
 def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.Block)
     (nonNegVars : List Nat)
     (insts : List Ir.Inst) (pos : Nat) (env : List (Ir.Vid × Ir.Ty × SymExpr))
@@ -1680,9 +1683,9 @@ def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.B
       | some ty =>
         if T.key ty != .int false .size || (T.lay ty).size != 8 then .error (.unsupportedIrOp blk pos inst.op)
         else if M.tab.selfThread then
-          runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.load memId .x false .x (.var threadVar))) path writes
-            ({ memId := memId, addr := .var threadVar, mw := .x } :: reads) memId
-        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.var threadVar)) path writes reads memId
+          runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.load memId .x false .x (.var (homeOf M)))) path writes
+            ({ memId := memId, addr := .var (homeOf M), mw := .x } :: reads) memId
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.var (homeOf M))) path writes reads memId
       | none => .error (.unsupportedIrOp blk pos inst.op)
     | op => .error (.unsupportedIrOp blk pos op)
 

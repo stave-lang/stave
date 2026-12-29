@@ -246,11 +246,27 @@ test fn a_map_is_for_builds_of_programs_of_two_machines() {
     bad_cli(&["check", "--dump=map", "--dump-dir", "d"], "--dump=map is supported for `stave build` on AArch64 and x86-64 targets only");
     bad_cli(&["build", "--lib", "--dump=map", "--dump-dir", "d"], "--dump=map is not supported with --lib");
     bad_cli(&["build", "--target", "wasm32", "--dump=map", "--dump-dir", "d"], "--dump=map is supported for AArch64 and x86-64 targets only");
-    for t in ["x86_64-linux", "x86_64-linux-v2", "x86_64-linux-v3", "x86_64-linux-v4", "aarch64-linux", "aarch64-none"] {
+    for t in ["x86_64-linux", "x86_64-linux-v2", "x86_64-linux-v3", "x86_64-linux-v4", "aarch64-linux", "aarch64-none", "aarch64-macos"] {
         let args = test_kit.arg_vec(&["build", "--target", t, "--dump=map", "--dump-dir", "d"]);
         match build_cmd.parse_args(args.as_slice(), 1) {
             Result.Ok(c) => { debug.assert(c.wants(build_cmd.D_MAP), "the target has a map"); }
             Result.Err(m) => { debug.assert(false, m.as_str()); }
+        }
+    }
+}
+
+test fn a_windows_target_has_no_map() {
+    for target in ["x86_64-windows", "aarch64-windows"] {
+        let src = f"stave.ir 4 \"{target}\" debug checked\ntype t0 int s 32\nmain @0\nfn @0 main.main() -> t0 \{\nb0():\n  ret 0\n\}\n";
+        let ld = load.load(src.as_bytes());
+        debug.assert(ld.ok(), "the IR loads");
+        let mut opts = ir_build.GpuBuildOpts.default();
+        opts.want_map = true;
+        let mut err = vec.Vec::<u8>.new();
+        let mut em = ir_build.Emit.new();
+        match ir_build.emit_and_link_with(&ld.m, &lw_gpu.GpuData.empty(), Option.None, Option.None, opts, &mut err, &mut em) {
+            Result.Err(code) => { debug.assert(code == ir_build.EXIT_USAGE && test_kit.has(err.as_slice(), "--dump=map is not supported for the Windows targets"), target); }
+            Result.Ok(_) => { debug.assert(false, target); }
         }
     }
 }

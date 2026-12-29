@@ -31,6 +31,13 @@ def runtime : List String :=
     "runtime.os.chdir", "runtime.os.dup3", "runtime.os.execve", "runtime.os.exit_group", "runtime.os.openat", "runtime.os.read",
     "runtime.os.write", "runtime.panic.trap", "runtime.panic.trap_err", "runtime.panic.trap_msg", "runtime.thread.cpu_count"]
 
+def libSystemPath : String := "/usr/lib/libSystem.B.dylib"
+
+def libSystem : List String :=
+  ["__error", "_exit", "chdir", "dup2", "execve", "fcntl", "fstatat", "mmap", "munmap", "openat", "os_sync_wait_on_address",
+    "os_sync_wait_on_address_with_timeout", "os_sync_wake_by_address_all", "os_sync_wake_by_address_any", "os_unfair_lock_lock",
+    "os_unfair_lock_unlock", "poll", "pthread_sigmask", "read", "sched_yield", "sysconf", "write"]
+
 def sliceOk (c : Code) (h : FnHint) : Bool :=
   decide (h.textLo < h.textHi ∧ h.textHi ≤ c.size ∧ h.size = h.textHi - h.textLo ∧ h.vaddr = c.base + BitVec.ofNat 64 h.textLo)
 

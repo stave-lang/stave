@@ -2,9 +2,10 @@
 
 `stave build --target TARGET --dump=map --dump-dir DIR` writes `DIR/map.txt` in the canonical
 deterministic text format `stave.map 1`. It works in both debug and release builds across `aarch64-*`
-targets (including `aarch64-none`), except `aarch64-macos` and `aarch64-windows`: their addresses are the linker's, and
-`--dump=map` exits with code **2** there. It also works for `x86_64-*` targets, except `x86_64-windows`. The lines and tokens
-below are the same for both machines; "x86-64" at the end says what they mean there.
+targets (including `aarch64-none` and `aarch64-macos`) and `x86_64-*` targets, except `aarch64-windows` and `x86_64-windows`:
+there `--dump=map` exits with code **2** and `--dump=map is not supported for the Windows targets`. The lines and tokens
+below are the same for all of them; "x86-64" at the end says what they mean on that machine, "aarch64-macos" what
+an address is where `ld64.lld` links.
 
 On other targets (anything whose target name starts with neither `aarch64-` nor `x86_64-`), with
 `stave check`, or with `--lib`, `--dump=map` exits with code **2** and a usage error:
@@ -14,7 +15,7 @@ On other targets (anything whose target name starts with neither `aarch64-` nor 
 - `stave: --dump=map is not supported with --lib`
 
 When `--dump=map` is not requested, code generation records nothing and allocates nothing; emitted
-`.text` and full ELF bytes are byte-identical with and without `--dump=map`.
+`.text` and the bytes of the whole program (ELF or Mach-O) are identical with and without `--dump=map`.
 
 The map is an untrusted hint for external checkers (such as Lean translation validators). A wrong
 map may cause a checker to refuse a function; it must never cause a wrong machine-code sequence to
@@ -36,8 +37,8 @@ mode debug|release
 text_vaddr 0x<hex>
 ```
 
-`text_vaddr` is the virtual address of `.text` in the linked ELF (`0x0` when rendered directly
-from an unlinked image in unit tests).
+`text_vaddr` is the virtual address of `.text` in the linked ELF (`0x0` for `aarch64-macos`, and when
+rendered directly from an unlinked image in unit tests).
 
 ### Function records
 
@@ -232,3 +233,26 @@ register and a slot at the same time.
 - A stub is `mov edi, <kind>; mov esi, <site>`, `call runtime.panic.trap`, `ud2`, after a
   `vzeroupper` in a function that uses 32 byte registers. The kinds are numbered from 0 in the order of the list above.
 - `x86_pc32` stands at the 4 bytes of a displacement, `abs64` at 8 bytes of an address.
+
+## aarch64-macos
+
+The compiler writes one Mach-O object and `ld64.lld` links it. The map is that of the object: it does not know
+where the linker puts anything.
+
+- `text_vaddr` is `0x0`. `text [0x<lo>, 0x<hi>)` and `vaddr` (equal to `lo`) are offsets into `__TEXT,__text` of the object.
+- The object does not allow the linker to split its sections, and it is the only one in the program. So its `__text` stands
+  in the file in one piece: a function is at the address of `__TEXT,__text` in the file plus `lo`. The bytes of a
+  function differ from those of the object only where a `reloc` line stands.
+- The functions begin at `0x0`. Behind the last one stands code of the compiler that has no record: `__stave_main`,
+  `__stave_signal`, `__stave_thread_start`, `__stave_fmod`, and `main` (the C entry point), each only if the program has it.
+  Each piece begins at a multiple of 16, and `brk #0` fills the gap in front of it. The stubs for library functions are not in `__text`;
+  the linker makes them (`__TEXT,__stubs`).
+- `stub` does not occur: a debug build has no jump table here.
+- `<sym>` is the name without the `_` that Mach-O puts in front of a C symbol. In the symbol tables of the object and of the file
+  `main`, exported functions, and library functions have the `_`; every other name stands there as it is in the map.
+- `ld64.lld` leaves a symbol that is not exported and begins with `l` or `L` out of the symbol table of the file. Its code or
+  data is there all the same.
+- A library function occurs only as the `<sym>` of `a64_branch26`, with the addend `+0`: the call goes to the stub that the linker
+  makes. No code takes the address of a library function.
+- `a64_branch26 __stave_fmod +0` calls code without a record. Its address is in the symbol table of the file.
+- `x18` and `x28` occur in no `loc` and no `saved` line: `x18` belongs to the system, and `x28` holds the address of the thread block.

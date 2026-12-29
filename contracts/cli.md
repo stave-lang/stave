@@ -794,7 +794,7 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
   or `--dump-dir` without `--dump`, is a usage error (exit 2), and so is `--dump=opt`, `off`, or `late` without
   `--release`. `off` lists the fns whose phases the last run of the optimizer had switched off (opt-passes.md H5), one `@ID` per line
   in the order of the module, none when it ran once. `late` is the canonical text of the module the backend gets, behind the late step
-  (H6); where that step does not run it equals `opt`. `map` requires `stave build` on an AArch64 or x86-64 target without `--lib` (exit 2 otherwise;
+  (H6); where that step does not run it equals `opt`. `map` requires `stave build` on an AArch64 or x86-64 target other than Windows, without `--lib` (exit 2 otherwise;
   with `--lib`: `stave: --dump=map is not supported with --lib`) and writes
   `DIR/map.txt` in `stave.map 1` format ([a64-map.md](a64-map.md)). Formats and order: [stage-gates.md](stage-gates.md); `lir`, `ir`, and `opt` are the
   IR text at levels `lowered`, `checked`, and `opt` of [checked-ir.md](checked-ir.md). Missing/unrun

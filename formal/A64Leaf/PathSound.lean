@@ -33,7 +33,7 @@ theorem checkBlock_init_extract {cfg : CheckConfig} {M : Ir.Module} {f : Ir.FnId
     (hOk : checkBlock cfg M f c tenv fm cuts blocks afterFramePc b0HasSetup tbl cs = .ok ()) :
     ∃ (b : Ir.Block) (ss0 : SymState) (irOuts : List IrSymOutcome) (a64Outs : List A64Outcome),
       blocks[cs.blk]? = some b ∧
-      savedOk fm spVarId fpVarId cs = true ∧
+      (savedOk fm spVarId fpVarId cs = true ∧ homeKept M cs = true) ∧
       let accF := cs.bindings.foldl (cutInitStep M.tab.types)
         { irEnv := [], nonNegVars := [], canonInts := [], nextVar := 40000 }
       let initSpExpr : SymExpr := match fm with
@@ -71,7 +71,7 @@ theorem checkBlock_init_extract {cfg : CheckConfig} {M : Ir.Module} {f : Ir.FnId
   split at hOk
   · rename_i b hb
     dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hOk
-    cases hsv : savedOk fm 10000 10001 cs with
+    cases hsv : (savedOk fm 10000 10001 cs && homeKept M cs) with
     | false => simp only [hsv, Bool.not_false, ite_true] at hOk; cases hOk
     | true =>
     simp only [hsv, Bool.not_true, Bool.false_eq_true, ite_false] at hOk
@@ -167,7 +167,7 @@ theorem checkBlock_init_extract {cfg : CheckConfig} {M : Ir.Module} {f : Ir.FnId
             · split at hOk
               · cases hOk
               · rename_i u hfa; cases u
-                exact ⟨b, _, irOuts, a64Outs, hb, hsv,
+                exact ⟨b, _, irOuts, a64Outs, hb, (Bool.and_eq_true _ _).mp hsv,
                   ⟨(fun _ _ _ hf => nomatch hf), (fun _ => rfl)⟩, h, ha64,
                   forIn_pair_ok' a64Outs irOuts
                     (fun ao io => checkPair M FrameMode.frameless (entryReg cs.saved) tbl accF.canonInts cs.blk b0HasSetup ao io) _ hfa
@@ -181,7 +181,7 @@ theorem checkBlock_init_extract {cfg : CheckConfig} {M : Ir.Module} {f : Ir.FnId
             · split at hOk
               · cases hOk
               · rename_i u hfa; cases u
-                exact ⟨b, _, irOuts, a64Outs, hb, hsv,
+                exact ⟨b, _, irOuts, a64Outs, hb, (Bool.and_eq_true _ _).mp hsv,
                   ⟨(fun _ _ _ hf => nomatch hf), (fun _ => rfl)⟩, h, ha64,
                   forIn_pair_ok' a64Outs irOuts
                     (fun ao io => checkPair M FrameMode.frameless (entryReg cs.saved) tbl accF.canonInts cs.blk b0HasSetup ao io) _ hfa
@@ -199,7 +199,7 @@ theorem checkBlock_init_extract {cfg : CheckConfig} {M : Ir.Module} {f : Ir.FnId
             · split at hOk
               · cases hOk
               · rename_i u hfa; cases u
-                exact ⟨b, _, irOuts, a64Outs, hb, hsv,
+                exact ⟨b, _, irOuts, a64Outs, hb, (Bool.and_eq_true _ _).mp hsv,
                   ⟨fun _ _ h0t _ => by simp [h0t] at h0, fun _ => rfl⟩, h, ha64,
                   forIn_pair_ok' a64Outs irOuts
                     (fun ao io => checkPair M (FrameMode.leafFrame locals hls) (entryReg cs.saved) tbl accF.canonInts cs.blk b0HasSetup ao io) _ hfa
@@ -217,7 +217,7 @@ theorem checkBlock_init_extract {cfg : CheckConfig} {M : Ir.Module} {f : Ir.FnId
               · split at hOk
                 · cases hOk
                 · rename_i u hfa; cases u
-                  exact ⟨b, _, irOuts, a64Outs, hb, hsv,
+                  exact ⟨b, _, irOuts, a64Outs, hb, (Bool.and_eq_true _ _).mp hsv,
                     ⟨(fun _ _ _ _ => rfl), (fun hor => hor.elim (fun hne => absurd (eq_of_beq h0) hne) (fun hf => nomatch hf))⟩, h, ha64,
                     forIn_pair_ok' a64Outs irOuts
                       (fun ao io => checkPair M (FrameMode.leafFrame locals hls) (entryReg cs.saved) tbl accF.canonInts cs.blk b0HasSetup ao io) _ hfa
@@ -254,7 +254,7 @@ theorem checkBlock_init_extract {cfg : CheckConfig} {M : Ir.Module} {f : Ir.FnId
                 · simp only [hemp, ite_false] at hOk
                   cases hfa : forIn (m := Except Refusal) a64Outs PUnit.unit _ with
                   | error e4 => rw [hfa] at hOk; cases hOk
-                  | ok u => cases u; exact ⟨b, _, irOuts, a64Outs, hb, hsv,
+                  | ok u => cases u; exact ⟨b, _, irOuts, a64Outs, hb, (Bool.and_eq_true _ _).mp hsv,
                       ⟨fun _ _ _ _ => ⟨sPost, hp, rfl⟩, fun hor => hor.elim (fun hne => absurd (eq_of_beq h0) hne) (fun hf => nomatch hf)⟩, h, ha64,
                       forIn_pair_ok' a64Outs irOuts
                         (fun ao io => checkPair M (FrameMode.leafFrame locals hls) (entryReg cs.saved) tbl accF.canonInts cs.blk b0HasSetup ao io) _ hfa
@@ -347,7 +347,7 @@ theorem checkBlock_sound_from_ss0 {cfg : CheckConfig} {W : Ir.World} {M : Ir.Mod
     (hmOk : m.Ok) (hdisj : DisjointMem L m) (hcmt : CodeMatchesText c m)
     (hagree0 : MemAgree m { a0 with mem := ρ0.memAt 0 })
     (hEnds : IrEndsInitN W M n ⟨[⟨f, cs.blk, 0, irEnv, [], .none⟩], m⟩ endOut)
-    (hthr : ρ0.vars threadVar = L.thread) :
+    (hthr : Homes L ρ0.vars) (hhv : homeOf M = L.homeVar) (hmute : Mac.Mute L c) :
     ∃ k : Nat, 0 < k ∧ BlockStepRes W M f L c tenv cuts b0HasSetup tbl a0 n endOut k aStart := by
   have hmid_len : ss0.memId = (SymWriteIr ss0.writes).length := by rw [hss0_mid, hss0_wir]; rfl
   have hmemId_step : ∀ {fm : FrameMode} {s s' : SymState} {w : BitVec 32} {instr : A64.Instr} {st : SymA64Step},
@@ -397,7 +397,7 @@ theorem checkBlock_sound_from_ss0 {cfg : CheckConfig} {W : Ir.World} {M : Ir.Mod
       intro h
       exact ih (by dsimp only; exact hmemId_step hst rfl h)
   obtain ⟨io, hio_mem, hio_res⟩ :=
-    runIrPaths_ok (aTpl := a0) hLOk hbo hblocks_eq hb hnotWrong hir henv0 hle0 hnn0 hmOk hdisj hcmt hagree0 hEnds hthr
+    runIrPaths_ok (aTpl := a0) hLOk hbo hblocks_eq hb hnotWrong hir henv0 hle0 hnn0 hmOk hdisj hcmt hagree0 hEnds hthr hhv
   have hstep_replay : ∀ {io : IrSymOutcome} (ρ' : SymEnv),
       ρ'.vars = ρ0.vars → ρ'.initSp = ρ0.initSp → ρ'.memAt 0 = ρ0.memAt 0 →
       ∀ (ao : A64Outcome),
@@ -417,7 +417,7 @@ theorem checkBlock_sound_from_ss0 {cfg : CheckConfig} {W : Ir.World} {M : Ir.Mod
     have hrel0' := A64FrameRel_change_env hrel0 hvars hm0 hss0_mid
       hss0_ml0.2.2.1 hss0_ml0.2.2.2.1 (fun i => exprMemLe_var _) hss0_ml0.2.2.2.2.1 hss0_ml0.2.2.2.2.2
     obtain ⟨a', hst, hpc, hrel', _⟩ :=
-      replayA64Trace_sound hLOk (by rw [hvars]; exact hsp_var) (fun hne => by rw [hvars]; exact hfp_var hne)
+      replayA64Trace_sound hLOk hmute (by rw [hvars]; exact hsp_var) (fun hne => by rw [hvars]; exact hfp_var hne)
         hrel0' htr ha_cond hms hall hcd hrd hmatch hcov hmid_len
     rw [hss0_steps, Nat.sub_zero] at hst
     exact ⟨a', hst, hpc, hrel'⟩

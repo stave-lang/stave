@@ -1,7 +1,7 @@
 import Leaf.CloseSet
 import Leaf.CloseSteady
 import Leaf.CallCloseA64
-import Leaf.HeedsA64
+import Leaf.DoorsA64
 
 set_option autoImplicit false
 
@@ -87,11 +87,32 @@ def hasCall (M : Module) (f : FnId) : Bool :=
 def accept (I : Linked) (f : FnId) : Except A64Leaf.Refusal Item :=
   match I.hints f with
   | none => .error (.missingBody f)
-  | some hint =>
+  | some hint => A64Leaf.Mac.guarded I.M (I.body f) fun _ =>
     if !hasCall I.M f && fewOk I.M f then
       if leafOk I f hint then .ok ⟨.leaf, [], 0, hint.frameMode.totalSize, 0⟩
       else .error (.unsupportedAbi "not accepted with a contract")
     else viaCalls I f hint
+
+theorem accept_fits {I : Linked} {f : FnId} {i : Item} (h : accept I f = .ok i) :
+    based I f = true ∧ A64Leaf.Mac.fits I.M.tab.target (I.body f) = true := by
+  unfold accept at h
+  split at h
+  · cases h
+  obtain ⟨h1, h⟩ := A64Leaf.Mac.guarded_ok h
+  refine ⟨?_, h1⟩
+  split at h
+  · split at h
+    · rename_i h2
+      exact (Bool.and_eq_true_iff.mp h2).1
+    · cases h
+  · unfold viaCalls at h
+    split at h
+    · cases h
+    · exact (Leaf.CloseSet.unless_ok h).1
+
+theorem accept_tame {I : Linked} {f : FnId} {i : Item} (h : accept I f = .ok i) (hx : A64Leaf.inX28 I.M.tab.target = true)
+    {pc : BitVec 64} {w : BitVec 32} (hw : (I.body f).readU32 pc = some w) : A64Leaf.Mac.Tame w :=
+  A64Leaf.Mac.fits_tame (of_decide_eq_true (accept_fits h).1) (accept_fits h).2 hx hw
 
 def mapItem (I : Linked) (f : FnId) : Item :=
   match I.hints f with
@@ -124,7 +145,7 @@ section Push
 variable {P : Prog A64.Reg} {M : Module} {W : World} {g : FnId}
 
 theorem push_stops (hP : P.Ok) (hp : Pushes P g) {args : List Val} {m0 : Mem} {a : A64.State} (E : Enter P M g args m0 a)
-    (h : ¬ 0 < a.sp.toNat - P.lo) : ∃ x, A64.step a = .fault (.memUnmapped x) a := by
+    (h : ¬ 0 < a.sp.toNat - P.lo) : (∃ x, A64.step a = .fault (.memUnmapped x) a) ∧ P.code.inBounds a.pc 1 = true := by
   have hgg := hP.guard
   have hgl := hP.low
   have h1 := E.low
@@ -135,23 +156,32 @@ theorem push_stops (hP : P.Ok) (hp : Pushes P g) {args : List Val} {m0 : Mem} {a
   have h16 : (a.sp - 16#64).toNat = a.sp.toNat - 16 := Leaf.X.sub_toNat (k := 16) (by omega)
   have h7 : P.InGuard (a.sp - 16#64) := ⟨by omega, by omega⟩
   rw [A64Leaf.Descend.push_eq w h2, A64Leaf.Descend.checkMapped_none (E.mem.guard _ h7)] at h6
-  exact ⟨_, h6⟩
+  refine ⟨⟨_, h6⟩, ?_⟩
+  rw [E.pc]
+  have h8 := h5.inside
+  unfold A64Leaf.Code.inBounds at h8 ⊢
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h8 ⊢
+  exact ⟨⟨h8.1.1, by omega⟩, by omega⟩
 
 theorem pushed_loud {H : Type} {Q : Ask → List Val → A64.State → Prop} {K : H → A64.State → Option (Event × A64.State × H)}
-    (hk : Heeds Q K) (hP : P.Ok) (hp : Pushes P g) {Z : A64.State × H → Prop} (h : Meets (((contract P M).heard H Q K).steady Z) W M g) :
+    {D : Doors} (hk : HeedsAt D Q K) (hP : P.Ok) (hp : Pushes P g) {Z : A64.State × H → Prop} (h : Meets (((contract P M).heard H Q K).steady Z) W M g) :
     Meets (((contract P M).loud H Q K).steady Z) W M g := by
   refine h.steady_strict fun args m0 a0 tr b E G => ?_
   by_cases hr : 0 < (contract P M).room a0.1
   · exact .inr hr
-  obtain ⟨x, hx⟩ := push_stops hP hp E hr
+  have E : Enter P M g args m0 a0.1 := E
+  obtain ⟨⟨x, hx⟩, hin⟩ := push_stops hP hp E hr
   cases G with
   | here => exact .inl (.here _)
   | more h1 _ => exact absurd (hx.symm.trans h1.1) (fun h => nomatch h)
   | talk h1 _ =>
     exfalso
     cases hk.asks h1 with
-    | sys _ h2 => exact absurd (hx.symm.trans h2) (fun h => nomatch h)
-    | atomic _ _ _ _ _ _ _ _ _ h2 => exact absurd (hx.symm.trans h2) (fun h => nomatch h)
+    | kernel h2 =>
+      cases h2 with
+      | sys _ h2 => exact absurd (hx.symm.trans h2) (fun h => nomatch h)
+      | atomic _ _ _ _ _ _ _ _ _ h2 => exact absurd (hx.symm.trans h2) (fun h => nomatch h)
+    | door _ _ h2 => exact absurd (hin.symm.trans (h2.outside E.mem.code)) (by decide)
 
 end Push
 
@@ -233,6 +263,7 @@ theorem accept_each (S : Stack I lo hi guard) {f : FnId} {i : Item} (h : accept 
   split at h
   · cases h
   rename_i hint _
+  obtain ⟨_, h⟩ := A64Leaf.Mac.guarded_ok h
   split at h
   · rename_i hc
     obtain ⟨_, hf⟩ := Bool.and_eq_true_iff.mp hc
@@ -246,7 +277,7 @@ theorem accept_each (S : Stack I lo hi guard) {f : FnId} {i : Item} (h : accept 
 def usable (I : Linked) (g : FnId) : Bool := pushes I g || mute I.M g
 
 theorem usable_loud {H : Type} {Q : Ask → List Val → A64.State → Prop} {K : H → A64.State → Option (Event × A64.State × H)}
-    (hk : Heeds Q K) (S : Stack I lo hi guard) {g : FnId} (hg : usable I g = true)
+    {D : Doors} (hk : HeedsAt D Q K) (S : Stack I lo hi guard) {g : FnId} (hg : usable I g = true)
     {Z : A64.State × H → Prop} (h : Meets (((contract (prog I lo hi guard) I.M).heard H Q K).steady Z) W I.M g) :
     Meets (((contract (prog I lo hi guard) I.M).loud H Q K).steady Z) W I.M g :=
   (Bool.or_eq_true_iff.mp hg).elim (fun hp => pushed_loud hk (prog_ok S) hp h) h.steady_mute
@@ -255,6 +286,9 @@ def closed (I : Linked) (gs names : List FnId) : Closed := closeOf (gs.filter (u
 
 theorem closed_row {gs names : List FnId} {r : Row} (h : r ∈ (closed I gs names).rows) : accept I r.1 = .ok r.2 := rows_ok (close_rows h)
 
+theorem closed_tame {gs names : List FnId} {r : Row} (h : r ∈ (closed I gs names).rows) (hx : A64Leaf.inX28 I.M.tab.target = true)
+    {pc : BitVec 64} {w : BitVec 32} (hw : (I.body r.1).readU32 pc = some w) : A64Leaf.Mac.Tame w := accept_tame (closed_row h) hx hw
+
 theorem closed_calls {gs names : List FnId} {f : FnId} (hf : f ∈ (closed I gs names).rows.map Prod.fst) {g : FnId} (hg : g ∈ itemCalls I f) :
     g ∈ (closed I gs names).rows.map Prod.fst ∨ g ∈ (closed I gs names).asked := by
   obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hf
@@ -262,8 +296,8 @@ theorem closed_calls {gs names : List FnId} {f : FnId} (hf : f ∈ (closed I gs 
   rw [h1] at hg
   exact (close_closed hr hg).imp_left fun ⟨q, h2, h3⟩ => List.mem_map.mpr ⟨q, h2, h3⟩
 
-theorem set_sound {H : Type} {Q : Ask → List Val → A64.State → Prop} {K : H → A64.State → Option (Event × A64.State × H)}
-    (hk : Heeds Q K) (S : Stack I lo hi guard) {gs names : List FnId} {Z : A64.State × H → Prop}
+theorem set_sound_at {H : Type} {Q : Ask → List Val → A64.State → Prop} {K : H → A64.State → Option (Event × A64.State × H)}
+    {D : Doors} (hk : HeedsAt D Q K) (S : Stack I lo hi guard) {gs names : List FnId} {Z : A64.State × H → Prop}
     (runtime : ∀ g ∈ (closed I gs names).asked, Meets (((contract (prog I lo hi guard) I.M).heard H Q K).steady Z) W I.M g) :
     (∀ r ∈ (closed I gs names).rows, Meets (((contract (prog I lo hi guard) I.M).heard H Q K).steady Z) W I.M r.1) ∧
       ((contract (prog I lo hi guard) I.M).heard H Q K).Sole := by
@@ -277,6 +311,13 @@ theorem set_sound {H : Type} {Q : Ask → List Val → A64.State → Prop} {K : 
     refine (accept_each S (closed_row hr)).imp (loud_meets hq) fun h args m0 a0 hE => ?_
     obtain ⟨R, h1⟩ := h args m0 a0.1 hE
     exact loud_sim hq h1
+
+theorem set_sound {H : Type} {Q : Ask → List Val → A64.State → Prop} {K : H → A64.State → Option (Event × A64.State × H)}
+    (hk : Heeds Q K) (S : Stack I lo hi guard) {gs names : List FnId} {Z : A64.State × H → Prop}
+    (runtime : ∀ g ∈ (closed I gs names).asked, Meets (((contract (prog I lo hi guard) I.M).heard H Q K).steady Z) W I.M g) :
+    (∀ r ∈ (closed I gs names).rows, Meets (((contract (prog I lo hi guard) I.M).heard H Q K).steady Z) W I.M r.1) ∧
+      ((contract (prog I lo hi guard) I.M).heard H Q K).Sole :=
+  set_sound_at (hk.anywhere ⟨I.M.tab.types, fun _ => none⟩) S runtime
 
 theorem set_alone (S : Stack I lo hi guard) {gs names : List FnId} (ha : (closed I gs names).asked = []) :
     ∀ r ∈ (closed I gs names).rows, Meets (contract (prog I lo hi guard) I.M) W I.M r.1 := by

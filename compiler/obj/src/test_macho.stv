@@ -198,6 +198,31 @@ test fn macho_relocations_and_addends() {
     debug.assert(reloc.rd32(b, data_reloff + 8) == 8 && reloc.rd32(b, data_reloff + 12) == 0x0e00_0001, "unsigned body");
 }
 
+test fn the_layout_of_an_object_is_what_its_symbol_table_says() {
+    let mut img = base_img();
+    let far = img.declare(mem.str_bytes("far"));
+    let first = img.declare(mem.str_bytes("first"));
+    let second = img.declare(mem.str_bytes("second"));
+    let word = img.declare(mem.str_bytes("word"));
+    let code = [0x1fu8, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6];
+    debug.assert(img.define_func(first, &code) == image.DEF_OK, "first");
+    debug.assert(img.define_func(second, &code) == image.DEF_OK, "second");
+    let dbytes = [7u8, 0, 0, 0, 0, 0, 0, 0];
+    debug.assert(img.define_data(word, &dbytes, 8) == image.DEF_OK, "word");
+    let (out, lay) = macho.link_object_with_layout(&img).unwrap();
+    let b = out.as_slice();
+    debug.assert(b.eq(macho.link_object(&img).unwrap().as_slice()), "the layout changes no byte");
+    debug.assert(lay.text_addr == 0 && lay.text_addr == rd64(b, 104 + 32) && lay.text_off == reloc.rd32(b, 104 + 48) as u64, "the text section");
+    debug.assert(lay.stub_size == 0 && lay.sym_stub.len() == 0, "no jump table");
+    debug.assert(lay.sym_addr.len() == 4 && lay.sym_addr.as_slice()[far as usize] == 0, "an undefined symbol has no place");
+    let symoff = reloc.rd32(b, 104 + 2 * 80 + 24 + 8) as usize;
+    let ids = [first, second, word];
+    for k in 0..ids.len() {
+        debug.assert(lay.sym_addr.as_slice()[ids[k] as usize] == rd64(b, symoff + 16 * k + 8), "the value of the symbol");
+    }
+    debug.assert(lay.sym_addr.as_slice()[second as usize] == 16, "the second function starts at the next boundary");
+}
+
 test fn macho_long_names_alignment_and_determinism() {
     let mut img = base_img();
     let mut long_exp = vec.Vec::<u8>.new();

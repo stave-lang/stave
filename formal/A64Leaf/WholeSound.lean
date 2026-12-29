@@ -63,7 +63,7 @@ theorem resolveCuts_ok_spec {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : T
   | none => rw [hhd] at hres; cases hres
   | some hd =>
     rw [hhd, hbody] at hres; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hres
-    by_cases h1 : (!isLeafTarget M.tab.target) = true
+    by_cases h1 : (!Mac.fits M.tab.target c) = true
     · rw [ite_eq_left h1] at hres; cases hres
     rw [ite_eq_right h1] at hres
     by_cases h2 : hd.variadic = true
@@ -829,7 +829,7 @@ private theorem checkBlock_init_extract_nd {cfg : CheckConfig} {M : Ir.Module} {
     (hOk : checkBlock cfg M f c tenv fm cuts blocks afterFramePc b0HasSetup tbl cs = .ok ()) :
     ∃ (b : Ir.Block) (ss0 : SymState) (irOuts : List IrSymOutcome) (a64Outs : List A64Outcome),
       blocks[cs.blk]? = some b ∧
-      savedOk fm spVarId fpVarId cs = true ∧
+      (savedOk fm spVarId fpVarId cs = true ∧ homeKept M cs = true) ∧
       let accF := cs.bindings.foldl (cutInitStep M.tab.types)
         { irEnv := [], nonNegVars := [], canonInts := [], nextVar := 40000 }
       let ssInit : SymState := {
@@ -964,13 +964,54 @@ theorem entryId_lt (saved : List (Fin 31 × Nat)) {i : Nat} (h : i < 31) : entry
 
 theorem entryReg_nil : entryReg [] = baseReg := rfl
 
+theorem resolveCuts_fits {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv} {f : Ir.FnId} {r : FrameMode × List CutSpec}
+    (h : resolveCuts M c hint tenv f = .ok r) : Mac.fits M.tab.target c = true := by
+  unfold resolveCuts at h
+  dsimp (config := { zeta := true, zetaHave := true }) only at h
+  cases hhd : M.head? f with
+  | none => rw [hhd] at h; cases h
+  | some hd =>
+  cases hbody : M.body? f with
+  | none => rw [hhd, hbody] at h; cases h
+  | some bs =>
+  rw [hhd, hbody] at h
+  dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+  cases hf : Mac.fits M.tab.target c with
+  | true => rfl
+  | false =>
+    rw [hf, ite_eq_left (show (!false) = true from rfl)] at h
+    cases h
+
+theorem Homed.var {M : Ir.Module} {L : Layout} {a : A64.State} (h : Homed M.tab.target L a) : homeOf M = L.homeVar := by
+  unfold homeOf Layout.homeVar
+  rw [h.seat]
+  unfold seatOf
+  cases inX28 M.tab.target <;> rfl
+
+theorem Homed.at28 {t : String} {L : Layout} {a : A64.State} (h : Homed t L a) {x : BitVec 64} (hx : L.x28 = some x) :
+    inX28 t = true ∧ a.gprs ⟨28, by decide⟩ = x := by
+  have h1 := h.seat
+  rw [hx] at h1
+  unfold seatOf at h1
+  cases h2 : inX28 t with
+  | false => rw [h2] at h1; cases h1
+  | true =>
+    rw [h2] at h1
+    exact ⟨rfl, (Option.some.inj h1).symm⟩
+
+theorem homeKept_slot {M : Ir.Module} {cs : CutSpec} (h : homeKept M cs = true) (hx : inX28 M.tab.target = true) :
+    slotOf cs.saved 28 = none := by
+  unfold homeKept at h
+  rw [hx] at h
+  exact Option.isNone_iff_eq_none.mp h
+
 private theorem runPrologueSpills_no_stop {L : Layout} {c : Code} {tenv : TrapEnv}
     {spVarId fpVarId : Nat} {initRegs : Fin 31 → SymExpr} {entryPc exitLr : BitVec 64}
     {fuel : Nat} {ρ : SymEnv} {ss sPost : SymState} {a : A64.State}
-    (hOk : L.Ok c)
+    (hOk : L.Ok c) (hmute : Mac.Mute L c)
     (hsp_var : ρ.vars spVarId = L.entrySp)
     (hfp_var : L.frameMode ≠ .frameless → ρ.vars fpVarId = L.savedFpAddr)
-    (hthr : ρ.vars threadVar = L.thread)
+    (hthr : Homes L ρ.vars)
     (hrel : A64FrameRel L c spVarId fpVarId initRegs ρ ss a)
     (hmem0 : ss.memId = 0)
     (hw_empty : SymWriteIr ss.writes = [])
@@ -1158,7 +1199,7 @@ private theorem runPrologueSpills_no_stop {L : Layout} {c : Code} {tenv : TrapEn
                   (fun _ hx => nomatch hx) (fun _ hx => nomatch hx) (fun _ hr => nomatch hr)
                   rfl rfl ⟨[], by simpa [SymWriteIr] using hw1_e⟩
                   (fun r hr => by rw [hr1_e] at hr; cases hr)
-                  (by rw [hmem0, hw_empty]; rfl)
+                  (by rw [hmem0, hw_empty]; rfl) (hmute.at hdec)
                 obtain ⟨a1, hstep1, hrel1, _⟩ := hst1
                 have hst1_a : A64.step a = .next a1 := by
                   have hpc_al : a.pc.toNat % 4 = 0 := by
@@ -1243,6 +1284,7 @@ theorem cuts_blocks
                 rw [hbody]; rfl
               obtain ⟨hd, b0_e, hhd, hb0M, hvar, halt, hhasb, hb0p, hslots, hplen, hplen8,
                 hpscal, hrscal, hm0Ok, hLOk, hdisj0, hCL0, hCMT0, hFM0, hAg0, hpc0, hsp0, harg0⟩ := hEntry
+              have hmute : Mac.Mute L c := Mac.mute_of (by have h := hLOk.2.1; rw [hLOk.1] at h; exact h) (resolveCuts_fits hres) hFM0.seat
               have hb0_eq : b0_r = b0_e := by
                 have h1 := hblocks_eq 0
                 rw [hblocks0, hb0M] at h1
@@ -1256,7 +1298,7 @@ theorem cuts_blocks
               have hb0_sv : pick b0Cut → b0Cut.saved = [] := by
                 intro hpick0
                 obtain ⟨_, _, _, _, _, h, _⟩ := checkBlock_init_extract_nd (hcuts_check b0Cut hb0_mem hpick0)
-                exact savedOk_entry h hb0_blk
+                exact savedOk_entry h.1 hb0_blk
               have hmk_vars0 : ∀ (a : A64.State),
                   let initRegs : Fin 31 → SymExpr := match L.frameMode with
                     | .leafFrame _ _ => fun i =>
@@ -1376,7 +1418,7 @@ theorem cuts_blocks
                     checkPair M L.frameMode (entryReg cs.saved) tbl accF.canonInts cs.blk b0HasSetup ao io = .ok ()) →
                   (vars0 spVarId = L.entrySp) →
                   (vars0 fpVarId = L.savedFpAddr) →
-                  (vars0 threadVar = L.thread) →
+                  Homes L vars0 →
                   ((L.entrySp.toNat : Int) + L.frameMode.bodySpDelta = (aStart.sp.toNat : Int)) →
                   (∀ i : Fin 31, i.val ≥ 19 → vars0 (entryId cs.saved i.val) = a0.gprs i) →
                   (∀ i : Fin 31, i.val < 29 → vars0 (20000 + i.val) = aStart.gprs i) →
@@ -1419,7 +1461,7 @@ theorem cuts_blocks
                   checkBlock_sound_from_ss0 ⟨hd, hhd⟩ hsp0 hLOk hbo hblocks_eq hcuts_ok hb hnotWrong
                     hir ha64 hpairs hspF (fun _ => hfpF) hcsF hmid (start_path henvF hleF hknown.1) hsteps hwir
                     ⟨hml0.1, rfl, hml0.2.2.1, withHeld_memLe hml0.2.2.2.1, hml0.2.2.2.2⟩ (hrel0.held hknown.2)
-                    henvF hleF hnnF hciF hmOk hdisj hcmt hag hIrN ((hltF threadVar (by unfold threadVar; decide)).trans hthv)
+                    henvF hleF hnnF hciF hmOk hdisj hcmt hag hIrN (hthv.congr (hltF threadVar (by unfold threadVar; decide)) (hltF 20028 (by decide))) hFM0.var hmute
               have hloop : ∀ (endOut : Ir.End → Prop), (∀ w, ¬ endOut (.wrong w)) →
                   ∀ (n : RunLen) (cs : CutSpec) (irEnv : Ir.Env) (m : Ir.Mem) (a : A64.State),
                   cs ∈ cuts → pick cs →
@@ -1429,7 +1471,7 @@ theorem cuts_blocks
                   tbl.Holds cs.blk irEnv a →
                   ∃ k, 0 < k ∧ BlockStepRes W M f L c tenv cuts b0HasSetup tbl a0 n endOut k a := by
                   intro endOut hnotWrong n cs irEnv m a hcs hpk hno_b0 hcut hIrN hknown
-                  obtain ⟨b, ss0, irOuts, a64Outs, hb, hsvOk, hss0_eq, hir, ha64, hpairs⟩ :=
+                  obtain ⟨b, ss0, irOuts, a64Outs, hb, ⟨hsvOk, hhome⟩, hss0_eq, hir, ha64, hpairs⟩ :=
                     checkBlock_init_extract_nd (hcuts_check cs hcs hpk)
                   obtain ⟨h1, h2, h3, h4, h5, ha_pc, hsp_d, hsp_al, _, hmOk, hdisj, hCL, hCMT, hFM, hAg, hcsOk, hbinds⟩ := hcut
                   let initRegs : Fin 31 → SymExpr := blockInitRegs L.frameMode
@@ -1693,7 +1735,9 @@ theorem cuts_blocks
                       exact ⟨hfp_s.1.trans (congrArg some (hrcsF ⟨29, by decide⟩ (by decide)).symm),
                         hlr_s.trans (congrArg some (hrcsF ⟨30, by decide⟩ (by decide)).symm)⟩
                   exact hrun_ss0 endOut hnotWrong n cs irEnv m a ssInit b irOuts a64Outs baseVars _
-                    hcs hb rfl hir ha64 hpairs hspv hfpv (by simp [baseVars, spVarId, fpVarId, lrCurVarId, threadVar])
+                    hcs hb rfl hir ha64 hpairs hspv hfpv (Homes.of (by simp [baseVars, spVarId, fpVarId, lrCurVarId, threadVar]) fun x hx =>
+                      (hcur ⟨28, by decide⟩ (by decide)).trans ((hcs_a ⟨28, by decide⟩ (by decide) (by decide)
+                        (homeKept_slot hhome (hFM0.at28 hx).1)).trans (hFM0.at28 hx).2))
                     (by rw [← (hcuts_ok cs hcs).1]; exact hsp_d) hrcs
                     hcur rfl rfl rfl startWrites_ir hml0 hrelF hbinds hmOk hdisj hCMT hAg hIrN hknown
               refine ⟨?_, hloop⟩
@@ -1937,6 +1981,8 @@ theorem cuts_blocks
                     let idx := id - 20000
                     if idx < 19 then aPre.gprs ⟨idx, by omega⟩ else a0.gprs ⟨idx, by omega⟩
                   else if id = threadVar then L.thread else 0#64
+                have hhomeP : Homes L baseVarsP := Homes.of (by simp [baseVarsP, spVarId, fpVarId, lrCurVarId, threadVar])
+                  fun x hx => (hrcs ⟨28, by decide⟩ (by decide)).trans (hFM0.at28 hx).2
                 have hrel_init : ∀ varsF, (∀ id < 40000, varsF id = baseVarsP id) →
                     A64FrameRel L c spVarId fpVarId baseReg ⟨varsF, fun _ => aPre.mem, L.entrySp⟩ ssInit aPre := by
                   intro varsF hltF
@@ -2034,7 +2080,7 @@ theorem cuts_blocks
                   obtain ⟨k2, _, hres0⟩ := hrun_ss0 endOut hnotWrong n0 b0Cut (Ir.bind b0_e.params args ∅) m0 aPre
                     { ssInit with pc := b0Cut.pc } b0_e irOuts a64Outs baseVarsP _
                     hb0_mem (by rw [hb0_blk]; exact hblocks0) rfl (by rw [hb0_blk]; exact hir0) (by rw [hb0_blk]; exact ha640) (by rw [hb0_blk]; exact hpairs0)
-                    hspv hfpv (by simp [baseVarsP, spVarId, fpVarId, lrCurVarId, threadVar]) hspPreI
+                    hspv hfpv hhomeP hspPreI
                     (fun i hi => by rw [hid0]; exact hrcs i hi)
                     (fun i hi => by
                       by_cases h19 : i.val < 19
@@ -2079,8 +2125,8 @@ theorem cuts_blocks
                   have hcsF : ∀ i : Fin 31, i.val ≥ 19 → varsF (20000 + i.val) = a0.gprs i :=
                     fun i hi => (hltF _ (by have := i.isLt; dsimp only; omega)).trans (hrcs i hi)
                   obtain ⟨kSp, aPost, hstSp_stop, hrelPost, hpcPost, hmidPost, hwPost, _, _, _, _⟩ :=
-                    runPrologueSpills_no_stop hLOk hspF (fun _ => hfpF)
-                      ((hltF threadVar (by unfold threadVar; decide)).trans (by simp [baseVarsP, spVarId, fpVarId, lrCurVarId, threadVar])) (hrel_init varsF hltF) rfl rfl rfl (by simpa only [hfm_c] using hrunSp)
+                    runPrologueSpills_no_stop hLOk hmute hspF (fun _ => hfpF)
+                      (hhomeP.congr (hltF threadVar (by unfold threadVar; decide)) (hltF 20028 (by decide))) (hrel_init varsF hltF) rfl rfl rfl (by simpa only [hfm_c] using hrunSp)
                   rw [hss0_p] at ha640
                   have hrel_ss0 : A64FrameRel L c spVarId fpVarId baseReg ⟨varsF, fun _ => aPre.mem, L.entrySp⟩
                       { sPost with steps := 0, reads := [] } aPost := hrelPost
@@ -2100,7 +2146,7 @@ theorem cuts_blocks
                       ⟨hml_ss0.1, rfl, hml_ss0.2.2.1, withHeld_memLe hml_ss0.2.2.2.1, hml_ss0.2.2.2.2⟩
                       (by rw [he0]; exact hrel_ss0.held (by rw [hb0_blk]; exact (tbl.entry ∅ aPost).2)) henvF hleF hnnF hciF
                       hm0Ok hdisj0 hCMT0 hag_post (by rw [hb0_blk]; exact hIrN0)
-                      ((hltF threadVar (by unfold threadVar; decide)).trans (by simp [baseVarsP, spVarId, fpVarId, lrCurVarId, threadVar]))
+                      (hhomeP.congr (hltF threadVar (by unfold threadVar; decide)) (hltF 20028 (by decide))) hFM0.var hmute
                   exact ⟨kFrame + kSp + kB, by omega, hbres.prepend (A64StepsUntil.trans hstF hstSp_stop)⟩
 
 theorem checkClosedAt_blocks

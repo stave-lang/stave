@@ -156,7 +156,36 @@ structure Layout where
   entrySp : BitVec 64
   frameMode : FrameMode
   thread : BitVec 64 := 0#64
+  x28 : Option (BitVec 64) := none
   deriving DecidableEq, Repr
+
+def Layout.home (L : Layout) : BitVec 64 := L.x28.getD L.thread
+
+def Layout.homeVar (L : Layout) : Nat := if L.x28.isSome then 20028 else threadVar
+
+structure Homes (L : Layout) (v : Nat → BitVec 64) : Prop where
+  thread : v threadVar = L.thread
+  home : v L.homeVar = L.home
+
+theorem Layout.homeVar_or (L : Layout) : L.homeVar = threadVar ∨ L.homeVar = 20028 := by
+  unfold Layout.homeVar
+  split
+  · exact .inr rfl
+  · exact .inl rfl
+
+theorem Homes.congr {L : Layout} {v v' : Nat → BitVec 64} (h : Homes L v) (h1 : v' threadVar = v threadVar) (h2 : v' 20028 = v 20028) :
+    Homes L v' := by
+  refine ⟨h1.trans h.thread, Eq.trans ?_ h.home⟩
+  rcases L.homeVar_or with h3 | h3 <;> rw [h3]
+  · exact h1
+  · exact h2
+
+theorem Homes.of {L : Layout} {v : Nat → BitVec 64} (h : v threadVar = L.thread) (h1 : ∀ x, L.x28 = some x → v 20028 = x) : Homes L v := by
+  refine ⟨h, ?_⟩
+  unfold Layout.homeVar Layout.home
+  cases hx : L.x28 with
+  | none => exact h
+  | some x => exact h1 x hx
 
 def Layout.savedFpAddr (L : Layout) : BitVec 64 :=
   L.frameSpan.base + BitVec.ofNat 64 L.frameMode.locals
@@ -238,7 +267,7 @@ theorem layoutOk_above {L : Layout} {c : Code} {locals : Nat} {hls : Holes} (h :
   exact Holes.apart_above h2 (by rw [hfm]; exact hx)
 
 structure DisjointMem (L : Layout) (m : Ir.Mem) : Prop where
-  thread : m.thread = L.thread
+  thread : m.thread = L.home
   apart : ∀ r ∈ m.live,
     (regionSpan r).disjoint L.frameSpan = true ∧
     (regionSpan r).disjoint L.guardSpan = true ∧
@@ -263,7 +292,7 @@ def CodeMatchesText (c : Code) (m : Ir.Mem) : Prop :=
 structure FrameMapped (L : Layout) (a : A64.State) : Prop where
   mapped : ∀ i : Nat, i < L.frameSpan.size →
     ∃ b : BitVec 8, a.mem (L.frameSpan.base + BitVec.ofNat 64 i) = some b
-  block : a.sysregs .tpidr_el0 = L.thread
+  block : L.x28 = none → a.sysregs .tpidr_el0 = L.thread
 
 instance (L : Layout) (a : A64.State) : CoeFun (FrameMapped L a) fun _ => ∀ i : Nat, i < L.frameSpan.size →
     ∃ b : BitVec 8, a.mem (L.frameSpan.base + BitVec.ofNat 64 i) = some b := ⟨FrameMapped.mapped⟩
@@ -319,6 +348,23 @@ def calleeSavedRegs : List A64.Reg :=
 
 def readReg (a : A64.State) (r : A64.Reg) : BitVec 64 :=
   a.readGpr r .x
+
+def seatOf (target : String) (a : A64.State) : Option (BitVec 64) :=
+  if inX28 target then some (readReg a 28#5) else none
+
+structure Homed (t : String) (L : Layout) (a : A64.State) : Prop extends FrameMapped L a where
+  seat : L.x28 = seatOf t a
+
+instance (t : String) (L : Layout) (a : A64.State) : CoeOut (Homed t L a) (FrameMapped L a) := ⟨Homed.toFrameMapped⟩
+
+instance (t : String) (L : Layout) (a : A64.State) : CoeFun (Homed t L a) fun _ => ∀ i : Nat, i < L.frameSpan.size →
+    ∃ b : BitVec 8, a.mem (L.frameSpan.base + BitVec.ofNat 64 i) = some b := ⟨fun h => h.mapped⟩
+
+theorem Homed.plain {t : String} {L : Layout} {a : A64.State} (h : FrameMapped L a) (hx : L.x28 = none) (ht : inX28 t = false) :
+    Homed t L a := ⟨h, by rw [hx]; unfold seatOf; rw [ht]; rfl⟩
+
+theorem Homed.of_tab {M M' : Ir.Module} {L : Layout} {a : A64.State} (h : Homed M.tab.target L a) (ht : M'.tab = M.tab) :
+    Homed M'.tab.target L a := by rw [ht]; exact h
 
 def readSlot (a : A64.State) (addr : BitVec 64) (size : Nat) : Option (BitVec 64) :=
   match size with
@@ -518,7 +564,7 @@ def EntryRel (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code)
     DisjointMem L m0 ∧
     CodeLoaded c a0 ∧
     CodeMatchesText c m0 ∧
-    FrameMapped L a0 ∧
+    Homed M.tab.target L a0 ∧
     MemAgree m0 a0 ∧
     a0.pc = c.base ∧
     a0.sp = L.entrySp ∧
@@ -546,7 +592,7 @@ def EntryAt (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code)
     DisjointMem L m0 ∧
     CodeLoaded c a0 ∧
     CodeMatchesText c m0 ∧
-    FrameMapped L a0 ∧
+    Homed M.tab.target L a0 ∧
     MemAgree m0 a0 ∧
     a0.pc = c.base ∧
     a0.sp = L.entrySp ∧

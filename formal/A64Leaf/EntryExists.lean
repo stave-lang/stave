@@ -20,7 +20,7 @@ theorem resolveCuts_head {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : Trap
   | none => rw [hhd] at hres; cases hres
   | some hd =>
     rw [hhd, hbody] at hres; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hres
-    by_cases h1 : (!isLeafTarget M.tab.target) = true
+    by_cases h1 : (!Mac.fits M.tab.target c) = true
     · rw [ite_eq_left h1] at hres; cases hres
     rw [ite_eq_right h1] at hres
     by_cases h2 : hd.variadic = true
@@ -153,12 +153,13 @@ def noMem : Ir.Mem where
   live := []
   thread := 0#64
 
-def quietLayout (c : Code) (sp : BitVec 64) (fm : FrameMode) : Layout where
+def quietLayout (t : String) (c : Code) (sp : BitVec 64) (fm : FrameMode) : Layout where
   codeSpan := ⟨c.base, c.size, []⟩
   frameSpan := ⟨sp - BitVec.ofNat 64 fm.totalSize, fm.totalSize, fm.holes⟩
   guardSpan := ⟨0#64, 0, []⟩
   entrySp := sp
   frameMode := fm
+  x28 := if inX28 t then some 0#64 else none
 
 theorem checkClosed_entry_exists
     {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv} {f : Ir.FnId}
@@ -167,7 +168,7 @@ theorem checkClosed_entry_exists
     (hclean : hint.frame.holes = []) {lr sp : BitVec 64} (hlr : c.inBounds lr 1 = false) (hsp : sp.toNat % 16 = 0)
     (hroom : hint.frameMode.totalSize ≤ sp.toNat)
     (hapart : sp.toNat ≤ c.base.toNat ∨ c.base.toNat + c.size + hint.frameMode.totalSize ≤ sp.toNat) :
-    ∃ args : List Ir.Val, EntryRel M f (quietLayout c sp hint.frameMode) c args noMem (quiet c lr sp) := by
+    ∃ args : List Ir.Val, EntryRel M f (quietLayout M.tab.target c sp hint.frameMode) c args noMem (quiet c lr sp) := by
   obtain ⟨blocks, fm, cuts, hbody, hres⟩ : ∃ blocks fm cuts, M.body? f = some blocks ∧ resolveCuts M c hint tenv f = .ok (fm, cuts) := by
     unfold checkClosed checkClosedAt at hCheck
     dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hCheck
@@ -246,8 +247,10 @@ theorem checkClosed_entry_exists
           rfl
         rw [hn] at hh
         cases hh
-  · refine ⟨rfl, fun r hr => ?_⟩
-    cases hr
+  · refine ⟨?_, fun r hr => ?_⟩
+    · unfold Layout.home quietLayout
+      cases inX28 M.tab.target <;> rfl
+    · cases hr
   · intro i hi
     show some ((c.readU8 _).getD 0#8) = _
     have hn : (c.base + BitVec.ofNat 64 i).toNat = c.base.toNat + i := by
@@ -259,7 +262,10 @@ theorem checkClosed_entry_exists
     rfl
   · intro r hr
     cases hr
-  · exact ⟨fun i _ => ⟨_, rfl⟩, rfl⟩
+  · refine ⟨⟨fun i _ => ⟨_, rfl⟩, fun _ => rfl⟩, ?_⟩
+    show (if inX28 M.tab.target then some 0#64 else none) = seatOf M.tab.target _
+    unfold seatOf
+    cases inX28 M.tab.target <;> rfl
   · intro r hr
     cases hr
   · intro k t v ht hv
@@ -267,7 +273,7 @@ theorem checkClosed_entry_exists
     cases hv
     have hk : k < hd.params.length := (List.getElem?_eq_some_iff.mp ht).1
     rw [hnone] at h8
-    rw [show (quietLayout c sp hint.frameMode).argWord (quiet c lr sp) hd.params.length k = readReg (quiet c lr sp) (BitVec.ofNat 5 k) from
+    rw [show (quietLayout M.tab.target c sp hint.frameMode).argWord (quiet c lr sp) hd.params.length k = readReg (quiet c lr sp) (BitVec.ofNat 5 k) from
       argWord_plain hnone _ _ _, hreg k (by simp only [List.length_nil] at h8; omega)]
     exact zeroVal_rep (h9 t (List.mem_of_getElem? ht))
 
@@ -278,10 +284,10 @@ theorem checkLeaf_entry_exists
     {lr sp : BitVec 64} (hlr : c.inBounds lr 1 = false) (hsp : sp.toNat % 16 = 0)
     (hroom : hint.frameMode.totalSize ≤ sp.toNat)
     (hapart : sp.toNat ≤ c.base.toNat ∨ c.base.toNat + c.size + hint.frameMode.totalSize ≤ sp.toNat) :
-    ∃ args : List Ir.Val, EntryRel M f (quietLayout c sp hint.frameMode) c args noMem (quiet c lr sp) := by
+    ∃ args : List Ir.Val, EntryRel M f (quietLayout M.tab.target c sp hint.frameMode) c args noMem (quiet c lr sp) := by
   obtain ⟨M', hM, hck⟩ := accepted_closed hCheck
   obtain ⟨args, h⟩ := checkClosed_entry_exists hck hbase hfits (accepted_clean hCheck) hlr hsp hroom hapart
-  exact ⟨args, open_entry (close_same hM) h⟩
+  exact ⟨args, open_entry (close_same hM) (by rw [← (close_same hM).tab]; exact h)⟩
 
 theorem closed_deep {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv} {f : Ir.FnId}
     (h : checkClosed cfg M c hint tenv f = .ok ()) (hd : 4096 < hint.frameMode.locals) :

@@ -345,7 +345,9 @@ def knownAt (cfg : CheckConfig) (M' : Module) (c : Code) (hint : FnHint) (tenv :
 def checkCut (cfg : CheckConfig) (M M' : Module) (f : FnId) (c : Code) (tenv : TrapEnv) (who : FnId → Option Callee) (fm : FrameMode)
     (cuts : List CutSpec) (blocks bs cs : Array Block) (src : Array Piece) (after : BitVec 64) (setup : Bool) (tbl : Known)
     (first : Option CutSpec) (K : CutSpec) : Except Refusal Unit :=
-  if sited src K.blk then (siteCheck M f c who fm tbl cuts bs blocks cs src K).map fun _ => ()
+  if sited src K.blk then
+    if A64Leaf.homeKept M K then (siteCheck M f c who fm tbl cuts bs blocks cs src K).map fun _ => ()
+    else .error (.badPrologue K.pc "x28 has another value at the call")
   else if first.isSome && K.blk == 0 then .ok ()
   else checkBlock cfg M' f c tenv fm cuts blocks after setup tbl K
 

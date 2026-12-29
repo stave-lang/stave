@@ -24,7 +24,7 @@ def RefEntry (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (args : List 
     DisjointMem L m0 ∧
     CodeLoaded c a0 ∧
     CodeMatchesText c m0 ∧
-    FrameMapped L a0 ∧
+    Homed M.tab.target L a0 ∧
     MemAgree m0 a0 ∧
     a0.pc = c.base ∧
     a0.sp = L.entrySp ∧
@@ -197,7 +197,7 @@ theorem ref_word_run (hr : Leaf.Lower.ranksOf M.tab.types = some r) (hL : L.fram
   have hout : C.out = none := H.out
   have hE' : EntryRel M' f L c us (areasMem a0.mem m0 as) a0 := by
     refine ⟨hd', b2, G.head, hb2, G.variadic, G.altstack, G.hasBody, G.params, G.slots, by rw [hpt, k2], by rw [hL, ← hfr]; exact G.few, G.scalar, G.ret,
-      h4, hA.ok, h6, hA.disjoint, hA.code, hA.text, hA.frame, hA.agree, h12, h13, fun k t v a b => ?_⟩
+      h4, hA.ok, h6, hA.disjoint, hA.code, hA.text, h10.of_tab htab, hA.agree, h12, h13, fun k t v a b => ?_⟩
     rw [htab, argWord_plain hH]
     have hk8 : k < 8 := by
       have := (List.getElem?_eq_some_iff.mp b).1
@@ -420,7 +420,7 @@ theorem ref_core (hr : Leaf.Lower.ranksOf M.tab.types = some r) (hCheck : checkR
       (roomMem (areasMem a0.mem m0 as) (readReg a0 8#5) (M.tab.types.lay t).size) a0 := by
     have hr := mem_room h6 hA hS2
     refine ⟨hd', b5, G.head, hb3, G.variadic, G.altstack, G.hasBody, G.params, G.slots, ?_, by rw [hL, ← hfr]; exact G.few, G.scalar, G.ret,
-      h4, hr.ok, h6, hr.disjoint, hr.code, hr.text, hr.frame, hr.agree, h12, h13, fun k t v ht hv => ?_⟩
+      h4, hr.ok, h6, hr.disjoint, hr.code, hr.text, h10.of_tab htab, hr.agree, h12, h13, fun k t v ht hv => ?_⟩
     · rw [hpt]
       simp only [List.length_append, List.length_map, List.length_range, List.nil_append, List.length_cons, List.length_nil, hfs, k2]
     · rw [htab, argWord_plain hH]

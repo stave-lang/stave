@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
+import importlib.util
+import os
 import re
 import struct
 import subprocess
 import sys
+import tempfile
 
 
 TRAP_KINDS = {
@@ -40,7 +43,10 @@ RE_RELOC = re.compile(r"^reloc 0x([0-9a-f]+) (\S+) (\S+) ([+-]\d+)$")
 
 def parse_map(path):
     with open(path, "r", encoding="utf-8") as f:
-        lines = [ln.rstrip("\n") for ln in f]
+        return parse_lines([ln.rstrip("\n") for ln in f])
+
+
+def parse_lines(lines):
     if len(lines) < 4:
         raise ValueError("map too short")
     if lines[0] != "stave.map 1":
@@ -136,6 +142,36 @@ def read_text_section(elf_path):
     raise ValueError("no .text section")
 
 
+def load_macho():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "formal", "scripts", "a64leaf", "macho.py")
+    spec = importlib.util.spec_from_file_location("macho", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_program(map_path, path):
+    macho = load_macho()
+    with open(path, "rb") as f:
+        if not macho.is_macho(f.read(4)):
+            return parse_map(map_path), read_text_section(path), None
+    with open(map_path, "r", encoding="utf-8") as f:
+        fitted = macho.load(path, f.read())
+    for line in fitted.summary():
+        print(line)
+    return parse_lines(fitted.map.split("\n")), (fitted.base, fitted.code()), fitted
+
+
+def disassemble(path, objdump_bin, macho_text):
+    if macho_text is None or "LLVM" in subprocess.check_output([objdump_bin, "--version"], text=True):
+        return objdump_insns([objdump_bin, "-d", path])
+    base, code = macho_text
+    with tempfile.NamedTemporaryFile() as raw:
+        raw.write(code)
+        raw.flush()
+        return objdump_insns([objdump_bin, "-D", "-z", "-b", "binary", "-m", "aarch64", f"--adjust-vma=0x{base:x}", raw.name])
+
+
 def decode_branch_target(word, pc):
     if (word & 0x7C000000) == 0x14000000:
         imm = word & 0x03FFFFFF
@@ -155,8 +191,8 @@ def decode_branch_target(word, pc):
     return None
 
 
-def objdump_insns(elf_path, objdump_bin):
-    out = subprocess.check_output([objdump_bin, "-d", elf_path], text=True, stderr=subprocess.PIPE)
+def objdump_insns(command):
+    out = subprocess.check_output(command, text=True, stderr=subprocess.PIPE)
     insns = {}
     re_line = re.compile(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+(.+)$")
     for ln in out.splitlines():
@@ -183,11 +219,10 @@ def loc_sort_key(v, place, llo, lhi):
 
 
 def verify(map_path, elf_path, objdump_bin):
-    mode, text_vaddr, funcs = parse_map(map_path)
-    sec_addr, sec_bytes = read_text_section(elf_path)
+    (mode, text_vaddr, funcs), (sec_addr, sec_bytes), fitted = read_program(map_path, elf_path)
     if text_vaddr != sec_addr:
         raise AssertionError(f"text_vaddr mismatch: map {hex(text_vaddr)} vs ELF {hex(sec_addr)}")
-    insns = objdump_insns(elf_path, objdump_bin)
+    insns = disassemble(elf_path, objdump_bin, fitted and (sec_addr, sec_bytes))
 
     stats = {
         "funcs": len(funcs),

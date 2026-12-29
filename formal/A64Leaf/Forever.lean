@@ -444,7 +444,7 @@ theorem entry : EntryRel module 0 layout code [] Ir.Mem.empty initState := by
   · exact ⟨rfl, fun _ h => nomatch h⟩
   · intro _ _; rfl
   · intro _ h; nomatch h
-  · exact ⟨fun _ hi => by simp [layout] at hi, rfl⟩
+  · exact .plain ⟨fun _ hi => by simp [layout] at hi, fun _ => rfl⟩ rfl (by decide +kernel)
   · intro _ h; nomatch h
   · intro k t v ht _
     simp at ht

@@ -18,6 +18,7 @@ structure Args where
   mapPath : String := ""
   trapTablePath : Option String := none
   handler : Option (BitVec 64) := none
+  stubsPath : Option String := none
   recordsPath : Option String := none
   names : List String := []
   extra : List String := []
@@ -50,6 +51,7 @@ private def parseArgs : List String → Args → Except String Args
     match A64Leaf.parseDecNat s with
     | some n => parseArgs rest { a with maxSteps := n }
     | none => .error s!"bad --max-steps: {s}"
+  | "--stubs" :: p :: rest, a => parseArgs rest { a with stubsPath := some p }
   | tok :: _, _ => .error s!"unknown argument: {tok}"
 
 private def parseTrapTable (txt : String) : Except String Traps := do
@@ -186,7 +188,7 @@ def run (m : Machine) (argv : List String) : IO UInt32 := do
       IO.eprintln s!"error: {e}"
       return 2
   if args.irPath.isEmpty || args.codePath.isEmpty || args.mapPath.isEmpty || !args.hasBase then
-    IO.eprintln "usage: closeset x64|a64 --ir TEXT --code BIN --base HEX --map MAP [--linked HANDLER_HEX | --trap-table TBL] [--records TSV | --fn NAME ...] [--bare] [--also NAME ...] [--ask NAME ...] [--rows] [--max-steps N]"
+    IO.eprintln "usage: closeset x64|a64 --ir TEXT --code BIN --base HEX --map MAP [--linked HANDLER_HEX | --trap-table TBL] [--stubs FILE] [--records TSV | --fn NAME ...] [--bare] [--also NAME ...] [--ask NAME ...] [--rows] [--max-steps N]"
     return 2
   let M ← match Ir.Read.texts [← IO.FS.readBinFile args.irPath] with
     | .ok [m] => pure m
@@ -205,6 +207,32 @@ def run (m : Machine) (argv : List String) : IO UInt32 := do
   if !mf.target.startsWith m.target then
     IO.eprintln s!"error: the map is for {mf.target}"
     return 2
+  if A64Leaf.inX28 mf.target != A64Leaf.inX28 M.tab.target then
+    IO.eprintln s!"error: the map is for {mf.target}, the IR for {M.tab.target}"
+    return 2
+  let stubs ← match args.stubsPath with
+    | none => pure []
+    | some p => match A64Leaf.Mac.parseStubs (← IO.FS.readFile p) with
+      | .ok l => pure l
+      | .error e =>
+        IO.eprintln s!"error: bad stub table: {e}"
+        return 2
+  if let some e := A64Leaf.Mac.tableFault M ⟨args.base, bytes⟩ stubs then
+    IO.eprintln s!"error: bad stub table: {e}"
+    return 2
+  let doors := Leaf.A.doorsOf M stubs
+  let stubOf (f : FnId) : Option A64Leaf.Mac.Stub := (doors.door f).bind fun d => stubs.find? (·.addr == d.1)
+  let cGiven (s : A64Leaf.Mac.Stub) : Bool :=
+    args.extra.contains s.name || (!args.bare && s.library == libSystemPath && libSystem.contains s.name)
+  let answers (o : Ask) : Bool := m.answerable o || (match o with | .extern f => (stubOf f).isSome | .sys _ => false)
+  let text : A64Leaf.Code := ⟨args.base, bytes⟩
+  if A64Leaf.inX28 mf.target then
+    let syms : Std.HashSet String := .ofList (mf.fns.map (·.sym))
+    let outside : Std.HashSet String := .ofList (A64Leaf.Mac.cNames M)
+    for h in mf.fns do
+      if let some e := A64Leaf.Mac.codeFault M h.fnId text (slice text h) syms.contains outside.contains stubs h.relocs then
+        IO.eprintln s!"error: {h.sym}: {e}"
+        return 2
   if let some e := wrongName? M mf.fns then
     IO.eprintln s!"error: map of another program: {e}"
     return 2
@@ -255,16 +283,36 @@ def run (m : Machine) (argv : List String) : IO UInt32 := do
   for g in set.asked do
     let i := m.item I g
     IO.println s!"given {label hints g} size={i.size} own={i.own}"
+  let tameless (h : FnId) : Option String :=
+    if !A64Leaf.inX28 mf.target || (M.body? h).isNone then .none
+    else match hints[h]? with
+      | .none => some "which has no code in the map"
+      | some x => if (slice text x).size == 0 then some "whose range in the map does not fit the code" else match A64Leaf.Mac.faults (slice text x) with
+        | [] => .none
+        | (pc, s) :: more => some s!"where the instruction at {A64Leaf.Mac.shown pc} {s}{if more.isEmpty then "" else s!", and {more.length} more"}"
   let mut silent : List FnId := []
   for g in set.asked do
     let under := reach (goesTo M) (M.fns.size + 1) g
-    let found := under.flatMap fun h => ((asksOf M h).filter fun o => !m.answerable o).map fun o => (h, o)
-    unless found.isEmpty do
+    let found := under.flatMap fun h => ((asksOf M h).filter fun o => !answers o).map fun o => (h, o)
+    let unlisted := under.filterMap fun h => (stubOf h).bind fun s => if cGiven s then .none else some (h, s)
+    let wild := under.filterMap fun h => (tameless h).map fun s => (h, s)
+    unless found.isEmpty && unlisted.isEmpty && wild.isEmpty do
       silent := g :: silent
+      for (h, s) in wild do
+        IO.println s!"needs a premise: {label hints g} reaches {label hints h}, {s}"
+      for (h, s) in unlisted do
+        let fs := (under.filter fun f => (goesTo M f).contains h).map (label hints)
+        IO.println s!"needs a premise: {label hints g} reaches the C function {s.name} of {s.library}, which is not in the list, from {", ".intercalate (fs.take 6)}{if fs.length > 6 then ", .." else ""}"
       for o in (found.map (·.2)).eraseDups do
         let fs := (found.filter fun p => p.2 == o).map fun p => label hints p.1
         IO.println s!"needs a premise: {label hints g} reaches {askName o} in {fs.length} functions, where no kernel may answer: {", ".intercalate (fs.take 6)}{if fs.length > 6 then ", .." else ""}"
     if under.any (opaqueCall M) then IO.println s!"{label hints g} reaches a call whose target is not followed"
+  let outside := ((set.asked.flatMap fun g => (reach (goesTo M) (M.fns.size + 1) g).filter fun h => (M.body? h).isNone).eraseDups).filterMap fun h =>
+    (stubOf h).bind fun s => if cGiven s then some (s, ((M.head? h).map (·.params.length)).getD 0) else .none
+  if A64Leaf.inX28 mf.target then
+    IO.println s!"C functions under the given ones {outside.length}"
+    for (s, n) in outside do
+      IO.println s!"given C function {s.name} stub {A64Leaf.Mac.shown s.addr} named parameters {n} library {s.library}"
   let table : Std.HashMap FnId (List FnId) := .ofList (set.rows.map fun r => (r.1, r.2.calls))
   let over := (set.rows.map (·.1)).map fun f => (reach (fun g => (table[g]?).getD []) (all + 1) f).filter set.asked.contains
   for g in set.asked do
@@ -272,7 +320,9 @@ def run (m : Machine) (argv : List String) : IO UInt32 := do
   IO.println s!"above a function that needs such a premise {(over.filter fun gs => gs.any silent.contains).length}"
   for s in listed do
     match ids[s]? with
-    | .none => IO.println s!"listed {s}: not in the program"
+    | .none =>
+      if !stubs.any (·.name == s) then IO.println s!"listed {s}: not in the program"
+      else if !outside.any (·.1.name == s) then IO.println s!"listed {s}: a C function that no given function reaches"
     | some f =>
       if !m.usable I f then IO.println s!"listed {s}: may return and does not begin with its frame record, not used"
       else if set.rows.any (·.1 == f) then IO.println s!"listed {s}: proved, not given"

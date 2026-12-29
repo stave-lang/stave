@@ -203,7 +203,8 @@ theorem SlotFrame.call_out (hP : P.Ok) {a' : A64.State} {v : Option Val} (F : Sl
 
 theorem call_out (hP : P.Ok) (E : Enter P M f args m0 a0) (hlo : P.lo ≤ a0.sp.toNat)
     (F : SlotFrame P M f sv rs m0 a0 m a) (S : Site P f g sv a0 a) (hu : ∀ r ∈ rs, P.edge g a.sp.toNat ≤ r.base.toNat)
-    (hq : Places (P.abi g)) (O : OutAt P M f g sv rs a0 a r) (A : Takes M (P.abi g) g as a) :
+    (hq : Places (P.abi g)) (O : OutAt P M f g sv rs a0 a r) (A : Takes M (P.abi g) g as a)
+    (hv : A64Leaf.inX28 M.tab.target = true → 28#5 ∉ sv.map Prod.fst) :
     ∃ b, A64.step a = .next b ∧ Enter P M g as m b ∧ b.sp.toNat - P.lo < a0.sp.toNat - P.lo ∧
       a0.sp.toNat - P.lo ≤ b.sp.toNat - P.lo + P.size f ∧
       ∀ v m' b', Leave P M g m b v m' b' → OutBack P M f g sv rs m0 a0 a r v m' b' := by
@@ -248,7 +249,7 @@ theorem call_out (hP : P.Ok) (E : Enter P M f args m0 a0) (hlo : P.lo ≤ a0.sp.
   · obtain ⟨h, b0, h1, h2, h3, h4, h6, h7⟩ := A.head
     refine ⟨⟨h, b0, h1, h2, h3, h4, h6, args_congr h7 hsent⟩, A.typed, htgt, by rw [b1]; exact S.align, by rw [b1]; exact S.near,
       by rw [b1]; omega, by rw [b1]; exact Fb.mem_at hP hhi (by omega) hu, fun hq1 => by rw [b4]; exact S.back hq1,
-      ⟨fun r1 h1 => ?_, fun x hx => ?_⟩, Fb.shut.block E.block⟩
+      ⟨fun r1 h1 => ?_, fun x hx => ?_⟩, Fb.shut.block E.block hv⟩
     · rw [O.reg.1] at h1
       cases h1
       rw [hrr]
@@ -300,10 +301,10 @@ theorem turn_out {W : World} {calls : FnId → List FnId} {R : Ir.State → A64.
     (hlo : P.lo ≤ a0.sp.toNat) (hr : Ir.Runs W M s [] t) (hc : AtCall W.toFixed M t g as d [fr]) (hf : fr.fn = f)
     (hg : g ∈ calls f) (hm : Reach (contract P M) a1 a) (F : SlotFrame P M f sv rs m0 a0 t.mem a) (S : Site P f g sv a0 a)
     (hu : ∀ r ∈ rs, P.edge g a.sp.toNat ≤ r.base.toNat) (hq : Places (P.abi g)) (O : OutAt P M f g sv rs a0 a r)
-    (A : Takes M (P.abi g) g as a)
+    (A : Takes M (P.abi g) g as a) (hv : A64Leaf.inX28 M.tab.target = true → 28#5 ∉ sv.map Prod.fst)
     (hR : ∀ v m' b, OutBack P M f g sv rs m0 a0 a r v m' b → R ⟨[{ fr with env := Ir.give fr.env d v }], m'⟩ b) :
     Turn (contract P M) W M calls f args m0 a0 R s a1 := by
-  obtain ⟨b, h1, h2, h3, h4, h5⟩ := call_out hP E hlo F S hu hq O A
+  obtain ⟨b, h1, h2, h3, h4, h5⟩ := call_out hP E hlo F S hu hq O A hv
   exact .call t g as d fr b hr hc hf hg (Moves.of_goes hm h1) ⟨h2, h3, h4, fun _ _ _ v m' b' _ _ L => hR v m' b' (h5 v m' b' L)⟩
 
 end Out

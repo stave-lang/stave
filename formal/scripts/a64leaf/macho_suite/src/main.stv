@@ -1,0 +1,29 @@
+import leaf;
+import std.env;
+import std.io;
+import std.mem;
+import zlib;
+
+fn plus(a: u64, b: u64) -> u64 {
+    return a +% b;
+}
+
+rec fn down(n: u64) -> u64 {
+    if n == 0 { return 0; }
+    return plus(n, down(n - 1));
+}
+
+fn main() -> i32 {
+    let n = env.count();
+    let two: [fn(u64, u64) -> u64; 2] = [plus, leaf.mixed];
+    let one: [fn(u64) -> u64; 2] = [leaf.twice, down];
+    let at: [fn(usize) -> u64; 2] = [leaf.step, leaf.back];
+    let mut acc = at[n - 1](n) +% at[n](n);
+    for i in 0..two.len() {
+        acc = two[i](acc, one[i](acc & 7));
+    }
+    let word = mem.str_bytes("macho");
+    acc = acc +% zlib.check(acc, mem.slice_ptr(word), word.len() as% u32);
+    io.print(f"{acc}\n");
+    return 0;
+}

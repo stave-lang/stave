@@ -1,0 +1,8 @@
+unsafe("signatures of zlib.h") extern "C" {
+    fn crc32(c: u64, p: *const u8, n: u32) -> u64 without(alloc, io, lock, block, unsafe);
+    fn adler32(c: u64, p: *const u8, n: u32) -> u64 without(alloc, io, lock, block, unsafe);
+}
+
+pub fn check(c: u64, p: *const u8, n: u32) -> u64 without(alloc, io, lock, block) {
+    return crc32(c, p, n) +% adler32(c, p, n);
+}

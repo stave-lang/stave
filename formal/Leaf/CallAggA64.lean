@@ -49,7 +49,7 @@ theorem Enter.whole (hP : P.Ok) (E : Enter P M f args m0 a0) : Enter P M f args 
   refine ⟨E.head, E.typed, E.pc, E.align, E.low, E.high, ⟨whole_ok hm.ok hz, hm.code, fun r hr hk i hi hx => ?_, fun r hr i hi => ?_, hm.stack,
     hm.guard, fun r hr => hm.off r (hl ▸ hr), fun r hr => hm.bare r (hl ▸ hr)⟩, E.back,
     ⟨E.out.1, fun x hx => ⟨(E.out.2 x hx).1, (E.out.2 x hx).2.1, (E.out.2 x hx).2.2.1, fun r hr => (E.out.2 x hx).2.2.2 r (hl ▸ hr)⟩⟩,
-    Eq.trans E.block whole_thread.symm⟩
+    Eq.trans (show holder M.tab.target a0 = m0.thread from E.block) whole_thread.symm⟩
   · have hr0 : r ∈ m0.live := hl ▸ hr
     have h1 := hm.text r hr0 hk i hi hx
     try dsimp only at h1
@@ -111,19 +111,19 @@ abbrev fullOf (P : Prog A64.Reg) (fm : FrameMode) (a0 : A64.State) : A64.State :
   { a0 with mem := fill P a0.sp.toNat fm.totalSize a0.mem }
 
 def Far (P : Prog A64.Reg) (M : Module) (f : FnId) (fm : FrameMode) (m : Mem) (a0 : A64.State) (g : X64.MemFn) : Prop :=
-  ∀ (p : BitVec 64) (b : BitVec 8), (fullOf P fm a0).mem p = some b → (lay P f fm m a0).frameSpan.contains p 1 = false →
+  ∀ (p : BitVec 64) (b : BitVec 8), (fullOf P fm a0).mem p = some b → (lay M P f fm m a0).frameSpan.contains p 1 = false →
     (∀ r ∈ m.live, r.has p 1 = false) → ¬ InOut P M f a0 p → g p = some b
 
 structure Served (W : World) (P : Prog A64.Reg) (M : Module) (f : FnId) (fm : FrameMode) (args : List Val) (m : Mem) (a0 : A64.State) : Prop where
   ret : ∀ v m', IrEndsInit W M (initLeafIrState M f args m) (.ret v m') →
     ∃ k a', A64StepsToTerm (P.body f) P.tenv (readReg a0 A64.Reg.lr) k (fullOf P fm a0) (.ret a') ∧
       a'.pc = readReg a0 A64.Reg.lr ∧ a'.sp = a0.sp ∧ (∀ r ∈ calleeSavedNoLr, readReg a' r = readReg a0 r) ∧
-      MemHolds (lay P f fm m a0) (P.body f) m' a' ∧ Far P M f fm m a0 a'.mem ∧
+      MemHolds (lay M P f fm m a0) (P.body f) m' a' ∧ Far P M f fm m a0 a'.mem ∧
       (∀ x, InOut P M f a0 x → ∃ d : BitVec 8, a'.mem x = some d) ∧
       ∀ b : A64.State, b.gprs = a'.gprs → (∀ x, InOut P M f a0 x → b.mem x = a'.mem x) → Gives P M f a0 v b
   trap : ∀ k st m', IrEndsInit W M (initLeafIrState M f args m) (.trap k st m') →
     ∃ j t, A64StepsToTerm (P.body f) P.tenv (readReg a0 A64.Reg.lr) j (fullOf P fm a0) t ∧
-      TrapRel P.tenv (lay P f fm m a0) (P.body f) (fullOf P fm a0) k st m' t ∧ Far P M f fm m a0 t.state.mem
+      TrapRel P.tenv (lay M P f fm m a0) (P.body f) (fullOf P fm a0) k st m' t ∧ Far P M f fm m a0 t.state.mem
   forever : IrForeverInit W M (initLeafIrState M f args m) → RunsForever (P.body f) P.tenv (fullOf P fm a0) (fullOf P fm a0)
 
 theorem tame_start {M : Module} {f : FnId} {b : Ir.Block} {args : List Val} (hT : Leaf.Agg.tameFn M f = true) (hb : M.block? f 0 = some b)
@@ -303,10 +303,10 @@ theorem abi_regs {h : Ir.Head} (hh : M.head? f = some h) : ∀ q ∈ (abiOf M f)
 theorem agg_entry (hP : P.Ok) (hin : Inside (P.body f) P.code) (habi : P.abi f = abiOf M f) (hloop : P.loops f = false)
     (hfm : Even16 fm) (hal : (P.body f).base.toNat % 4 = 0) {args : List Val} {m : Mem} {a0 : A64.State} (E : Enter P M f args m a0)
     (ho : P.lo + fm.totalSize + 16 ≤ a0.sp.toNat + P.guard) :
-    A64Leaf.Agg.AggEntry M f (lay P f fm m a0) (P.body f) args m (fullOf P fm a0) := by
+    A64Leaf.Agg.AggEntry M f (lay M P f fm m a0) (P.body f) args m (fullOf P fm a0) := by
   obtain ⟨hd, b0, h1, h2, _, _, h3, h4⟩ := E.head
-  have O := opens hP hin hal hfm ho E.align E.high E.mem
-  refine ⟨hd, b0, h1, h2, h3, E.back hloop, E.mem.ok, O.layout, O.apart, O.code, O.text, ⟨O.mapped, E.block⟩, O.agree, E.pc, rfl, ?_⟩
+  have O := opens (M := M) hP hin hal hfm ho E.align E.high E.mem
+  refine ⟨hd, b0, h1, h2, h3, E.back hloop, E.mem.ok, O.layout, O.apart, O.code, O.text, ⟨⟨O.mapped, fun h => E.block.sys (lay_linux h)⟩, lay_seat E.block⟩, O.agree, E.pc, rfl, ?_⟩
   rw [← habi]
   refine args_congr h4 fun q hq p hp => ?_
   rw [habi] at hq
@@ -374,7 +374,7 @@ theorem out_served {cfg : CheckConfig} {hint : FnHint} (hP : P.Ok) (hin : Inside
     rfl
   have hos : hint.frameMode.totalSize ≤ a0.sp.toNat := by have := hP.low; omega
   have hed : P.edge f a0.sp.toNat = a0.sp.toNat + (P.abi f).stack := rfl
-  have hE : A64Leaf.Agg.OutEntry M f (lay P f hint.frameMode m a0) (P.body f) args m (fullOf P hint.frameMode a0) := by
+  have hE : A64Leaf.Agg.OutEntry M f (lay M P f hint.frameMode m a0) (P.body f) args m (fullOf P hint.frameMode a0) := by
     refine ⟨hE0, fun h t h1 h2 => ⟨?_, ?_, fun i hi => ?_⟩⟩
     · have := E.out.1 _ hout
       rw [hsize h t h1 h2] at this
@@ -392,7 +392,7 @@ theorem out_served {cfg : CheckConfig} {hint : FnHint} (hP : P.Ok) (hin : Inside
         unfold Below
         omega
       refine ⟨⟨d, (ite_eq_right h7).trans h3⟩, Bool.eq_false_iff.mpr fun h8 => h4 ?_, ?_, Bool.eq_false_iff.mpr fun h8 => ?_, h6⟩
-      · have h8 : (lay P f hint.frameMode m a0).frameSpan.solid.contains (readReg a0 8#5 + BitVec.ofNat 64 i) 1 = true := h8
+      · have h8 : (lay M P f hint.frameMode m a0).frameSpan.solid.contains (readReg a0 8#5 + BitVec.ofNat 64 i) 1 = true := h8
         have h8 := solid_has hos h8
         unfold Below
         omega
@@ -407,7 +407,7 @@ theorem out_served {cfg : CheckConfig} {hint : FnHint} (hP : P.Ok) (hin : Inside
         have h8 : (P.body f).inBounds (readReg a0 8#5 + BitVec.ofNat 64 i) 1 = true := h8
         rw [(in_iff hfit).mpr (by have := (in_iff (by omega)).mp h8; omega)] at h5
         cases h5
-  have hfar : ∀ {g : X64.MemFn}, A64Leaf.Agg.UntouchedOut M f (lay P f hint.frameMode m a0) m (fullOf P hint.frameMode a0) g →
+  have hfar : ∀ {g : X64.MemFn}, A64Leaf.Agg.UntouchedOut M f (lay M P f hint.frameMode m a0) m (fullOf P hint.frameMode a0) g →
       Far P M f hint.frameMode m a0 g := by
     intro g h p b h3 h4 h5 h6
     refine h p b h3 h4 h5 fun h' t h1 h2 i hi e => h6 ⟨_, hout, i, by rw [hsize h' t h1 h2]; exact hi, e⟩

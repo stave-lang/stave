@@ -467,6 +467,28 @@ fn push_nlist(img: &image.Image, p: &Plan, id: usize, syms: &mut vec.Vec<u8>, st
 }
 
 pub fn link_object(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let (out, _) = object_planned(img)?;
+    return Result.Ok(out);
+}
+
+pub fn link_object_with_layout(img: &image.Image) -> Result<(vec.Vec<u8>, elf.TextLayout), vec.Vec<u8>> {
+    let (out, p) = object_planned(img)?;
+    let n = img.len();
+    let mut sym_addr = vec.Vec::<u64>.with_capacity(n);
+    for i in 0..n {
+        let c = p.class.as_slice()[i];
+        sym_addr.push(if c == UNDEF_CLASS then 0u64 else p.addr[c as usize] + p.at.as_slice()[i]);
+    }
+    return Result.Ok((out, elf.TextLayout.{
+        text_addr: p.addr[TEXT as usize],
+        text_off: p.offset[TEXT as usize],
+        stub_size: 0,
+        sym_addr: sym_addr,
+        sym_stub: vec.Vec::<u64>.new(),
+    }));
+}
+
+fn object_planned(img: &image.Image) -> Result<(vec.Vec<u8>, Plan), vec.Vec<u8>> {
     let e = check_macho(img);
     if e.len() > 0 { return Result.Err(e); }
     let p = plan_macho(img)?;
@@ -619,5 +641,5 @@ pub fn link_object(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
     }
 
     elf.copy_at(out.as_mut_slice(), 0, hdr.as_slice());
-    return Result.Ok(out);
+    return Result.Ok((out, p));
 }

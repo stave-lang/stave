@@ -429,7 +429,8 @@ theorem follow_ok {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blocks : Array I
         inst.op ≠ .slot ∧
         (inst.op ≠ .total .mulWide → match inst.ty with | some t => isScalarTy M.tab.types t = true | none => True) ∧
         (∀ u ∈ inst.tys, match u with | some t => (M.tab.types.key t).opaque = false | none => True)))
-    (hblocks_eq : ∀ bi, blocks[bi]? = M.block? f bi) (hnw : ∀ w, ¬ endOut (.wrong w)) (hnn : NonNegVarsOk ρ0 nn) :
+    (hblocks_eq : ∀ bi, blocks[bi]? = M.block? f bi) (hnw : ∀ w, ¬ endOut (.wrong w)) (hnn : NonNegVarsOk ρ0 nn)
+    (hhv : homeOf M = L.homeVar) :
     ∀ (k : Nat) (io : IrSymOutcome), IrSymRunRes W M f L c aTpl ρ0 0 n endOut io →
       ∃ o ∈ follow M f blocks nn goals k io, IrSymRunRes W M f L c aTpl ρ0 0 n endOut o := by
   intro k
@@ -457,7 +458,7 @@ theorem follow_ok {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blocks : Array I
             rw [hio] at hi
             cases hi
             obtain ⟨n', hlt, hn'⟩ := hru
-            obtain ⟨o, ho, hres⟩ := runIrInsts_sound hLOk.codeOk hbo hblocks_eq hb hnw b.insts.toList 0 e' m' args ρ' io.cond
+            obtain ⟨o, ho, hres⟩ := runIrInsts_sound hLOk.codeOk hbo hblocks_eq hb hnw hhv b.insts.toList 0 e' m' args ρ' io.cond
               io.writes io.reads io.writes.length n' outs List.drop_zero hr (find_of_args ha) hle.args
               (fun id hid => by rw [hv]; exact hnn id hid) hc hle.cond hle.writes hle.reads hst hcd hrd hmO hd hcm hag hn'
             have hsat : unsat o.cond = false := by
@@ -494,7 +495,7 @@ theorem runIrPaths_ok {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid
     (hmOk : m.Ok) (hdisj : DisjointMem L m) (hcmt : CodeMatchesText c m)
     (hagree : MemAgree m { aTpl with mem := ρ.memAt 0 })
     (hEnds : IrEndsInitN W M n ⟨[⟨f, blk, 0, irEnv, [], .none⟩], m⟩ endOut)
-    (hthr : ρ.vars threadVar = L.thread) :
+    (hthr : Homes L ρ.vars) (hhv : homeOf M = L.homeVar) :
     ∃ io ∈ outs, IrSymRunRes W M f L c aTpl ρ 0 n endOut io := by
   unfold runIrPaths at hrun
   cases hr : runIrInsts M f blk blocks nn b.insts.toList 0 env .tt [] [] 0 with
@@ -503,13 +504,13 @@ theorem runIrPaths_ok {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid
     rw [hr] at hrun
     simp only [Except.ok.injEq] at hrun
     subst hrun
-    obtain ⟨io, hio, hres⟩ := runIrInsts_sound hLOk.codeOk hbo hblocks_eq hb hnw b.insts.toList 0 irEnv m env ρ .tt [] [] 0 n os
+    obtain ⟨io, hio, hres⟩ := runIrInsts_sound hLOk.codeOk hbo hblocks_eq hb hnw hhv b.insts.toList 0 irEnv m env ρ .tt [] [] 0 n os
       List.drop_zero hr henv hle hnn rfl ⟨.tt, trivial, fun _ => rfl⟩
       ⟨rfl, fun _ h => nomatch h⟩ (fun _ h => nomatch h)
       ⟨fun _ hk => by simp at hk, fun _ hk => by simp at hk, fun _ hk => by simp at hk, (fun _ h => nomatch h), hthr⟩
       (fun _ h => nomatch h) (fun _ h => nomatch h)
       hmOk hdisj hcmt hagree hEnds
-    obtain ⟨o, ho, h⟩ := follow_ok hLOk hbo hblocks_eq hnw hnn 16 io hres
+    obtain ⟨o, ho, h⟩ := follow_ok hLOk hbo hblocks_eq hnw hnn hhv 16 io hres
     exact ⟨o, List.mem_flatMap.mpr ⟨io, hio, ho⟩, h⟩
 
 end A64Leaf

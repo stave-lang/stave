@@ -141,7 +141,7 @@ structure Entry (I : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (args : Li
   apart : DisjointMem L m0
   code : CodeLoaded c a0
   text : CodeMatchesText c m0
-  frame : FrameMapped L a0
+  frame : Homed I.tab.target L a0
   mem : MemAgree m0 a0
   pc : a0.pc = c.base
   sp : a0.sp = L.entrySp
@@ -194,7 +194,7 @@ theorem Entry.rel {Z : Ir.Starts} {W : Ir.World} {I M : Ir.Module} {f : Ir.FnId}
   obtain ⟨hd', h1, h2, h3⟩ := h.args
   cases S.head.symm.trans (ref.head f args m0 hd' z h1)
   refine ⟨h1, hd, b0, S.head, ?_, S.variadic, S.altstack, S.hasBody, S.params, S.slots, h2, S.few, S.scalar, S.ret,
-    h.lr, h.memOk, h.layout, h.apart, h.code, h.text, h.frame, h.mem, h.pc, h.sp, ref.tab ▸ h3⟩
+    h.lr, h.memOk, h.layout, h.apart, h.code, h.text, ref.tab ▸ h.frame, h.mem, h.pc, h.sp, ref.tab ▸ h3⟩
   unfold Ir.Module.block?
   rw [S.body]
   exact S.first
@@ -462,7 +462,7 @@ theorem ready : Entry (mod .opt before) 0 layout (code 1) [.addr 0x6000#64] memo
     intro r hr ht
     cases List.mem_singleton.mp hr
     cases ht
-  frame := ⟨(fun _ h => nomatch h), rfl⟩
+  frame := .plain ⟨(fun _ h => nomatch h), fun _ => rfl⟩ rfl (by decide +kernel)
   mem := by
     have h : ∀ i < 8, state.mem (0x6000#64 + BitVec.ofNat 64 i) = some 7#8 := by decide +kernel
     intro r hr i hi

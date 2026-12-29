@@ -83,10 +83,19 @@ inductive IrEndOk (W : Ir.World) (M : Ir.Module) (f : Ir.FnId) (ρ : SymEnv) (n 
       io.end_ = .jump tgt args → ArgVals M.tab.types ρ args e → k < n →
       IrEndsInitN W M k (initState f tgt e m) E → IrEndOk W M f ρ n io m E
 
+theorem home_fs {M : Ir.Module} (h : isLeafTarget M.tab.target = true) : A64Leaf.homeOf M = A64Leaf.threadVar := by
+  unfold A64Leaf.homeOf
+  cases hx : A64Leaf.inX28 M.tab.target with
+  | false => rfl
+  | true =>
+    unfold A64Leaf.inX28 at hx
+    rw [eq_of_beq hx] at h
+    exact absurd h (by decide +kernel)
+
 theorem ir_block {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid} {blocks : Array Ir.Block}
     {L : Layout} {c : Code} {b : Ir.Block} {nn : List Nat} {E : Ir.End → Prop} {n : RunLen} {e : Ir.Env} {m : Ir.Mem}
     {env : List (Ir.Vid × Ir.Ty × SymExpr)} {ρ0 : SymEnv} {outs : List IrSymOutcome}
-    (hL : L.Ok c) (hbody : M.body? f = some blocks) (hops : checkLeafBodyOps M blocks = .ok ())
+    (hL : L.Ok c) (ht : isLeafTarget M.tab.target = true) (hbody : M.body? f = some blocks) (hops : checkLeafBodyOps M blocks = .ok ())
     (hb : blocks[blk]? = some b) (hnw : ∀ w, ¬ E (.wrong w))
     (hrun : runIrInsts M f blk blocks nn b.insts.toList 0 env .tt [] [] 0 = .ok outs)
     (henv : IrEnvFindRel M.tab.types ρ0 e env) (hle : IrEnvMemLe 0 env) (hnn : NonNegVarsOk ρ0 nn)
@@ -98,11 +107,11 @@ theorem ir_block {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid} {bl
     unfold Ir.Module.block?
     rw [hbody]; rfl
   obtain ⟨io, hio, hres⟩ := A64Leaf.runIrInsts_sound (L := armLayout L) (aTpl := A64.State.empty) ⟨hL.code, hL.codeFits⟩
-    (A64Leaf.checkLeafBodyOps_block_props hops) hblocks hb hnw b.insts.toList 0 e m env ρ0 .tt [] [] 0 n outs
+    (A64Leaf.checkLeafBodyOps_block_props hops) hblocks hb hnw (home_fs ht) b.insts.toList 0 e m env ρ0 .tt [] [] 0 n outs
     List.drop_zero hrun henv hle hnn rfl ⟨.tt, trivial, fun _ => rfl⟩
     ⟨rfl, fun _ h => nomatch h⟩ (fun _ h => nomatch h)
     ⟨fun _ hk => absurd hk (Nat.not_lt_zero _), fun _ hk => absurd hk (Nat.not_lt_zero _),
-      fun _ hk => absurd hk (Nat.not_lt_zero _), (fun _ h => nomatch h), hthr⟩
+      fun _ hk => absurd hk (Nat.not_lt_zero _), (fun _ h => nomatch h), .of hthr (fun _ h => nomatch h)⟩
     (fun _ h => nomatch h) (fun _ h => nomatch h) hmem.ok ⟨hmem.thread, hmem.disjoint⟩ hmem.text hmem.agree hend
   refine ⟨io, hio, ?_⟩
   cases hres with

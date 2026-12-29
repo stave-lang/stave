@@ -68,8 +68,6 @@ structure SymWrite where
   val : SymExpr
   deriving DecidableEq, Repr
 
-def threadVar : Nat := 10003
-
 structure SymRead where
   memId : Nat
   addr : SymExpr

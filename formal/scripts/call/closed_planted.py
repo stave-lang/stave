@@ -50,15 +50,95 @@ def low_for_high(machine, code):
     return None
 
 
+def mapped(path):
+    out = {}
+    with open(path) as f:
+        for i, line in enumerate(f.read().splitlines(keepends=True)):
+            if line.startswith("fn "):
+                _, _, name, _, lo, hi, *_ = line.split()
+                out[name] = here = {"lo": int(lo[3:-1], 16), "hi": int(hi[2:-1], 16), "calls": {}}
+            elif line.startswith("reloc "):
+                _, at, kind, to, _ = line.split()
+                if kind == "a64_branch26":
+                    here["calls"][int(at, 16)] = (to, i)
+    return out
+
+
+def macos_cases(inputs, run, want, copy):
+    given = "runtime.panic.trap"
+    wide = ["--rows"] + [w for name in ("std.vec.grow_buf", "std.vec.oom", "runtime.panic.user_site") for w in ("--fn", name)]
+    fns, base = mapped(inputs[inputs.index("--map") + 1]), int(inputs[inputs.index("--base") + 1], 16)
+    with open(inputs[inputs.index("--stubs") + 1]) as f:
+        stubs = {line.split()[2]: int(line.split()[1], 16) for line in f if line.startswith("stub ")}
+    under, todo = [given], [given]
+    while todo:
+        for to, _ in fns[todo.pop()]["calls"].values():
+            if to in fns and to not in under:
+                under.append(to)
+                todo.append(to)
+
+    code, text = run({}, wide)
+    want("macos_unchanged", code == 0 and row(text, "std.vec.grow_buf") == "closed-above" and "needs a premise" not in text and
+         "given C function write " in text and "above a function that needs such a premise 0\n" in text, text)
+
+    def planted(at, word):
+        path = copy("--code", "text_planted.bin")
+        with open(path, "r+b") as f:
+            f.seek(at)
+            f.write((word & 0xFFFFFFFF).to_bytes(4, "little"))
+        return path
+
+    def branch(at, to, link=1 << 31):
+        return link | 0x14000000 | (to - base - at) // 4 & 0x3FFFFFF
+
+    def free(name):
+        return next(at for at in range(4, fns[name]["hi"] - fns[name]["lo"], 4) if at not in fns[name]["calls"]) + fns[name]["lo"]
+
+    for name, place, word, why in (("given_writes_x18", given, 0xAA0003F2, "names x18"), ("callee_of_given_writes_x28", under[-1], 0xAA0003FC, "writes x28"),
+                                   ("given_has_svc", given, 0xD4001001, "is svc"), ("callee_of_given_reads_tpidr_el0", under[-1], 0xD53BD049, "names tpidr_el0"),
+                                   ("callee_of_given_xpaci_x18", under[-1], 0xDAC143F2, "names x18")):
+        code, text = run({"--code": planted(free(place), word)}, wide)
+        want(name, code == 0 and re.search(rf"^needs a premise: {re.escape(given)} reaches {re.escape(place)}, where the instruction at 0x[0-9a-f]+ {why}", text, re.M)
+             and re.search(r"^above a function that needs such a premise [1-9]", text, re.M), text)
+
+    caller = next(name for name in under if any(to == "write" for to, _ in fns[name]["calls"].values()))
+    off, line = next((off, line) for off, (to, line) in fns[caller]["calls"].items() if to == "write")
+    at = fns[caller]["lo"] + off
+    other = next(name for name in stubs if all(to != name for to, _ in fns[caller]["calls"].values()))
+    path = copy("--map", "map_planted.txt")
+    with open(path) as f:
+        lines = f.read().splitlines(keepends=True)
+    lines[line] = lines[line].replace(" write ", f" {other} ")
+    with open(path, "w") as f:
+        f.writelines(lines)
+    code, text = run({"--map": path, "--code": planted(at, branch(at, stubs[other]))}, wide)
+    want("given_calls_another_c_function", code == 2 and f"{caller}: the code calls the C function {other}, the IR calls" in text, text)
+
+    code, text = run({"--code": planted(at, branch(at, base))}, wide)
+    want("given_c_call_into_the_text", code == 2 and "leads into the text" in text and "the map says the C function write" in text, text)
+
+    for name, link in (("given_calls_a_stub_without_a_line", 1 << 31), ("given_jumps_to_a_stub_without_a_line", 0)):
+        code, text = run({"--code": planted(free(given), branch(free(given), stubs["write"], link))}, wide)
+        want(name, code == 2 and f"{given}: the branch at" in text and "the map names no function for it" in text, text)
+
+    code, text = run({}, wide)
+    unreached = next(name for name in stubs if f"given C function {name} " not in text)
+    code, text = run({}, wide + ["--also", unreached, "--also", "write"])
+    want("also_a_c_function", code == 0 and f"listed {unreached}: a C function that no given function reaches" in text and "listed write:" not in text, text)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("machine", choices=("x64", "a64"))
     ap.add_argument("closeset")
     ap.add_argument("stave")
     ap.add_argument("out")
+    ap.add_argument("--macos", action="store_true")
     args = ap.parse_args()
+    if args.macos and args.machine != "a64":
+        ap.error("--macos goes with a64")
     corpus = load(args.machine)
-    corpus.build(args.stave, os.path.join(HERE, "call_suite.stv"), args.out, False)
+    corpus.build(args.stave, os.path.join(HERE, "call_suite.stv"), args.out, False, *(["aarch64-macos"] if args.macos else []))
     inputs = corpus.prepare(args.out)
     even, odd, leaf = "main.call_even", "main.call_odd", "runtime.panic.trap"
     pair = ["--rows", "--fn", even, "--fn", odd]
@@ -79,6 +159,10 @@ def main():
         path = os.path.join(args.out, suffix)
         shutil.copy(inputs[inputs.index(option) + 1], path)
         return path
+
+    if args.macos:
+        macos_cases(inputs, run, want, copy)
+        sys.exit("closed_planted: " + ", ".join(failed) if failed else 0)
 
     code, text = run({}, pair)
     want("unchanged", code == 0 and row(text, even) == "closed" and row(text, odd) == "closed", text)

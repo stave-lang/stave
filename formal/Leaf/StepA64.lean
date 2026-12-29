@@ -426,7 +426,7 @@ theorem InFrame.open {w1 w2 : BitVec 32} (hP : P.Ok) (E : Enter P M f args m0 a0
   have hm := D2.mem.trans dm
   refine ⟨b2, .more D1.step (.more D2.step (.here _)), D2.pc, ?_, hs, ho⟩
   refine ⟨hfp, ?_, ?_, (fun _ h => nomatch h), fun r _ hr _ => ho r hr, ?_, fun r hr => .inl hr, fun r hr _ => hr, ?_, ?_,
-    congrFun (D2.sys.trans D1.sys) _, rfl⟩
+    SysSame.of (D2.sys.trans D1.sys), rfl⟩
   · rw [hm, load64_other (.inl (by omega)) (by omega) (by omega)]; exact load64_same _ _ _
   · rw [hm]; exact load64_same _ _ _
   · rw [D2.mem]; exact hm1
@@ -448,7 +448,7 @@ theorem InFrame.spill (hP : P.Ok) (F : InFrame P M f sv m0 a0 m a) (hhi : P.edge
   have ht : P.edge f a0.sp.toNat = a0.sp.toNat + (P.abi f).stack := rfl
   have h16 : (a0.sp - 16#64).toNat = a0.sp.toNat - 16 := low_sub (k := 16) (by omega)
   have h8 : (a0.sp - 8#64).toNat = a0.sp.toNat - 8 := low_sub (k := 8) (by omega)
-  refine ⟨(hr _ (by decide)).trans F.fp, ?_, ?_, ?_, ?_, ?_, F.live, F.slots, ?_, ?_, (congrFun hs _).trans F.sys, F.thread⟩
+  refine ⟨(hr _ (by decide)).trans F.fp, ?_, ?_, ?_, ?_, ?_, F.live, F.slots, ?_, ?_, (SysSame.of hs).trans F.sys, F.thread⟩
   · rw [hm, load64_other (.inr (by omega)) (by omega) (by omega)]; exact F.old
   · rw [hm, load64_other (.inr (by omega)) (by omega) (by omega)]; exact F.link
   · intro p hp
@@ -482,7 +482,7 @@ theorem reuse (F : InFrame P M f sv m0 a0 m a) (hm : b.mem = a.mem) (hb : A64.Re
     InFrame P M f sv m0 a0 m b :=
   ⟨(hr _ (by decide) hb).trans F.fp, hm ▸ F.old, hm ▸ F.link, fun p hp => hm ▸ F.saved p hp,
     fun r h1 h2 h3 => (hr r h1 h3).trans (F.regs r h1 h2 h3), hm ▸ F.mem, F.live, F.slots, hm ▸ F.maps, hm ▸ F.kept,
-    (congrFun hs _).trans F.sys, F.thread⟩
+    (SysSame.of hs).trans F.sys, F.thread⟩
 
 theorem InFrame.finish {q : A64.Reg} {k : Nat} {o : BitVec 9} {pc : BitVec 64} {w1 w2 w3 w4 : BitVec 32} (hal : a0.sp.toNat % 16 = 0)
     (h16 : 16 ≤ a0.sp.toNat) (hq : q ∈ calleeSavedNoLr) (hn : q ≠ A64.Reg.fp) (hs : q.toNat < 31)

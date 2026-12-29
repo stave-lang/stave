@@ -29,7 +29,7 @@ theorem agg_extra {M : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code} {args : 
     unfold Span.disjoint
     simp
   refine ⟨h, b0, h1, h2, h3, h4, extraMem_ok hok haway,
-    ⟨l1, l2, l3, l4, rfl, l6, hz _, hz _, l9, l10, l11⟩, ?_, hcode, ?_, ⟨hfr.mapped, hfr.block⟩, ?_, h13, h14, h15⟩
+    ⟨l1, l2, l3, l4, rfl, l6, hz _, hz _, l9, l10, l11⟩, ?_, hcode, ?_, ⟨⟨hfr.mapped, hfr.block⟩, hfr.seat⟩, ?_, h13, h14, h15⟩
   · refine ⟨hdis.thread, fun r hr => ?_⟩
     rcases List.mem_cons.mp hr with rfl | hr
     · refine ⟨?_, hz _, fun _ => ?_⟩

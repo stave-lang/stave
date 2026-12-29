@@ -244,7 +244,7 @@ def WordEntry (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (args : List
     DisjointMem L m0 ∧
     CodeLoaded c a0 ∧
     CodeMatchesText c m0 ∧
-    FrameMapped L a0 ∧
+    Homed M.tab.target L a0 ∧
     MemAgree m0 a0 ∧
     a0.pc = c.base ∧
     a0.sp = L.entrySp ∧
@@ -319,7 +319,7 @@ theorem word_run (hr : Leaf.Lower.ranksOf M.tab.types = some r) (hL : L.frameMod
   have hout : C.out = none := H.out
   have hE' : EntryRel M' f L c us m0 a0 := by
     refine ⟨hd', b2, G.head, hb2, G.variadic, G.altstack, G.hasBody, G.params, G.slots, by rw [hpt, k2], by rw [hL, ← hfr]; exact G.few, G.scalar, G.ret,
-      h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, fun k t v a b => ?_⟩
+      h4, h5, h6, h7, h8, h9, h10.of_tab htab, h11, h12, h13, fun k t v a b => ?_⟩
     rw [htab]
     have hku : k < us.length := (List.getElem?_eq_some_iff.mp b).1
     obtain ⟨x, hx⟩ : ∃ x, rs[k]? = some x := ⟨_, List.getElem?_eq_getElem (Nat.lt_of_lt_of_le hku k3)⟩
@@ -509,7 +509,7 @@ theorem out_core (hr : Leaf.Lower.ranksOf M.tab.types = some r) (hCheck : checkL
       (roomMem m0 (readReg a0 8#5) (M.tab.types.lay t).size) a0 := by
     have hr := mem_room h6 hold hS2
     refine ⟨hd', b5, G.head, hb3, G.variadic, G.altstack, G.hasBody, G.params, G.slots, ?_, by rw [hL, ← hfr]; exact G.few, G.scalar, G.ret,
-      h4, hr.ok, h6, hr.disjoint, hr.code, hr.text, hr.frame, hr.agree, h12, h13, fun k t v ht hv => ?_⟩
+      h4, hr.ok, h6, hr.disjoint, hr.code, hr.text, h10.of_tab htab, hr.agree, h12, h13, fun k t v ht hv => ?_⟩
     · rw [hpt]
       simp only [List.length_append, List.length_map, List.length_range, List.nil_append, List.length_cons, List.length_nil, hfs, k2]
     · rw [htab, argWord_plain hH]
