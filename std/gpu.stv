@@ -848,7 +848,7 @@ impl Stream {
             if cr != gpu_driver.CUDA_SUCCESS {
                 return driver_fail("cuCtxSetCurrent", cr);
             }
-            let r = unsafe("host slice is borrowed by the returned Launch until wait synchronizes the stream") gpu_driver.memcpy_htod_async(&mut dst.mem, src, inner.handle);
+            let r = unsafe("gpu: host slice is borrowed by the returned Launch until wait synchronizes the stream") gpu_driver.memcpy_htod_async(&mut dst.mem, src, inner.handle);
             if r != gpu_driver.CUDA_SUCCESS {
                 return driver_fail("cuMemcpyHtoDAsync_v2", r);
             }
@@ -864,7 +864,7 @@ impl Stream {
             if cr != gpu_driver.CUDA_SUCCESS {
                 return driver_fail("cuCtxSetCurrent", cr);
             }
-            let r = unsafe("host slice is borrowed by the returned Launch until wait synchronizes the stream") gpu_driver.memcpy_dtoh_async(dst, &src.mem, inner.handle);
+            let r = unsafe("gpu: host slice is borrowed by the returned Launch until wait synchronizes the stream") gpu_driver.memcpy_dtoh_async(dst, &src.mem, inner.handle);
             if r != gpu_driver.CUDA_SUCCESS {
                 return driver_fail("cuMemcpyDtoHAsync_v2", r);
             }
@@ -978,7 +978,7 @@ fn config_fail<T: view>(name: &[u8], limit: Limit, value: u64, max: u64) -> Resu
     return err_fail(Error.LaunchConfig.{ kernel_name: bytes_to_string(name), limit: limit, value: value, max: max });
 }
 
-pub unsafe("k_idx, grid dims, and params match KernelDesc")
+pub unsafe("gpu: k_idx, grid dims, and params match KernelDesc")
 fn rt_launch(
     s: &Stream,
     k_idx: usize,
@@ -1066,7 +1066,7 @@ fn rt_launch(
     let err_dptr = st.err_rec.dptr();
     let mut log_buf: [u8; 256] = [0u8; 256];
     let mut log_len: usize = 0;
-    let l_call = unsafe("params has n_user_params + 2 slots matching k_idx PTX entry") gpu_launch.launch_kernel_log(
+    let l_call = unsafe("gpu: params has n_user_params + 2 slots matching k_idx PTX entry") gpu_launch.launch_kernel_log(
         ctx,
         ctx_id,
         handle,

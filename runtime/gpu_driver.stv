@@ -508,7 +508,7 @@ pub fn acquire_primary_ctx(cu_dev: i32, ctx_out: &mut usize, ctx_id_out: &mut u6
 
 pub fn release_primary_ctx(cu_dev: i32, ctx_id: u64) -> i32 {
     let b = state.block();
-    unsafe("b is this thread's block") {
+    unsafe("thread: b is this thread's block") {
         if (*b).gpu_ctx_id == ctx_id {
             (*b).gpu_ctx_id = 0;
         }
@@ -549,7 +549,7 @@ pub fn ctx_is_live(ctx_id: u64) -> bool {
 // Makes `ctx` current on the calling CPU thread if it is not already cached on this thread's block.
 pub fn ensure_ctx(ctx: usize, ctx_id: u64) -> i32 {
     let b = state.block();
-    let cur = unsafe("b is this thread's block") (*b).gpu_ctx_id;
+    let cur = unsafe("thread: b is this thread's block") (*b).gpu_ctx_id;
     if cur == ctx_id && ctx_id != 0 {
         return CUDA_SUCCESS;
     }
@@ -559,7 +559,7 @@ pub fn ensure_ctx(ctx: usize, ctx_id: u64) -> i32 {
     }
     let res = (unsafe("f is cuCtxSetCurrent and ctx is a retained CUcontext") ccall1(f, ctx)) as% i32;
     if res == CUDA_SUCCESS {
-        unsafe("b is this thread's block") { (*b).gpu_ctx_id = ctx_id; }
+        unsafe("thread: b is this thread's block") { (*b).gpu_ctx_id = ctx_id; }
     }
     return res;
 }

@@ -89,7 +89,7 @@ static CACHE: lock.Locked<ModCache> = lock.Locked::<ModCache>.{
 };
 
 pub fn desc_info(k_idx: usize) -> Option<DescInfo> {
-    unsafe("GPU_TABLE_ADDR and its .stave.gpu rows are static and read-only after link") {
+    unsafe("tables: GPU_TABLE_ADDR and its .stave.gpu rows are static and read-only after link") {
         let base = GPU_TABLE_ADDR;
         if base == 0 {
             return Option.None;
@@ -112,7 +112,7 @@ pub fn desc_info(k_idx: usize) -> Option<DescInfo> {
 }
 
 pub fn site_info(k_idx: usize, site_id: u32) -> Option<SiteInfo> {
-    unsafe("GPU_TABLE_ADDR and its .stave.gpu rows are static and read-only after link") {
+    unsafe("tables: GPU_TABLE_ADDR and its .stave.gpu rows are static and read-only after link") {
         let base = GPU_TABLE_ADDR;
         if base == 0 {
             return Option.None;
@@ -231,7 +231,7 @@ pub fn resolve_func_log(
     let mut ptx_ptr: usize = 0;
     let mut entry_ptr: usize = 0;
     let mut shared: u32 = 0;
-    unsafe("GPU_TABLE_ADDR and its .stave.gpu rows are static and read-only after link") {
+    unsafe("tables: GPU_TABLE_ADDR and its .stave.gpu rows are static and read-only after link") {
         let base = GPU_TABLE_ADDR;
         if base == 0 {
             *out_code = gpu_driver.CUDA_ERROR_INVALID_VALUE;

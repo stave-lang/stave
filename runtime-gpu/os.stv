@@ -285,7 +285,7 @@ fn count(r: isize, n: usize) -> isize {
 pub fn read(fd: i32, to: &mut bytes.Room) -> isize {
     let (p, n) = (to.at(), to.left());
     let r = unsafe("read writes at most n bytes from p, which to lends exclusively") read_with_bounce(channel.OP_READ, fd, p, n, 0, false);
-    return unsafe("count ends the program unless r is an error or at most n, and then read wrote the first r bytes of to") to.took(count(r, n));
+    return unsafe("view: count ends the program unless r is an error or at most n, and then read wrote the first r bytes of to") to.took(count(r, n));
 }
 
 pub fn write(fd: i32, b: &[u8]) -> isize {
@@ -506,7 +506,7 @@ pub fn flock(fd: i32, op: i32) -> isize {
 pub fn getdents64(fd: i32, to: &mut bytes.Room) -> isize {
     let (p, n) = (to.at(), to.left());
     let r = unsafe("getdents64 writes at most n bytes from p, which to lends exclusively") read_with_bounce(channel.OP_GETDENTS, fd, p, n, 0, false);
-    return unsafe("count ends the program unless r is an error or at most n, and then getdents64 wrote the first r bytes of to") to.took(count(r, n));
+    return unsafe("view: count ends the program unless r is an error or at most n, and then getdents64 wrote the first r bytes of to") to.took(count(r, n));
 }
 
 pub fn unlinkat(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
