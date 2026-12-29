@@ -79,6 +79,7 @@ import A64Stave
 import A64Stave.Test.All
 import A64Safe
 import A64Safe.Test
+import CveLogic
 
 open Lean
 
@@ -90,7 +91,7 @@ def libraries : List Name :=
   [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
    `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf, `Leaf, `Wasm, `WasmLeaf, `IrDrop, `Ptx, `PtxLeaf, `PtxThreads,
    `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrMem, `IrScalar, `IrLoops, `IrLate, `IrCode, `IrGate, `SrcOps, `StaveOwn,
-   `StaveExtracted, `StaveSpecs, `StaveProofs]
+   `StaveExtracted, `StaveSpecs, `StaveProofs, `CveLogic]
 
 def requiredTheorems : List Name :=
   [`Ir.eval_fin_sound, `Ir.eval_ask_sound, `Ir.eval_outOfFuel_sound, `Ir.eval_noChoice_sound,
@@ -430,7 +431,26 @@ def requiredTheorems : List Name :=
    `StdCallProof.abs_diff_u64_callee,
    `StdCallProof.is_ascii_digit_callee,
    `IrFormProof.is_alpha_spec,
-   `IrFormProof.is_word_byte_gives]
+   `IrFormProof.is_word_byte_gives,
+   `CveLogic.silent_implies_logical,
+   `CveLogic.Lane1.cve_2022_0492_exhibits_logical_bug,
+   `CveLogic.Lane2.cve_2021_3156_exhibits_logical_bug,
+   `CveLogic.Lane3.cve_2026_137904_vuln_prog_safe,
+   `CveLogic.Lane4.cve_2021_44228_exhibits_logical_bug,
+   `CveLogic.Lane5.cve_2018_8611_exhibits_logical_bug,
+   `CveLogic.Lane6.cve_2025_38352_exhibits_logical_bug,
+   `CveLogic.IrProofs.cve_2022_0492_vuln_ir_violates_spec,
+   `CveLogic.IrProofs.cve_2022_0492_fixed_ir_satisfies_spec,
+   `CveLogic.IrProofs.cve_2021_3156_vuln_ir_violates_spec,
+   `CveLogic.IrProofs.cve_2021_3156_fixed_ir_satisfies_spec,
+   `CveLogic.IrProofs.cve_2026_53217_vuln_ir_violates_spec,
+   `CveLogic.IrProofs.cve_2026_53217_fixed_ir_satisfies_spec,
+   `CveLogic.IrProofs.cve_2021_44228_vuln_ir_violates_spec,
+   `CveLogic.IrProofs.cve_2021_44228_fixed_ir_satisfies_spec,
+   `CveLogic.IrProofs.cve_2018_8611_vuln_ir_violates_spec,
+   `CveLogic.IrProofs.cve_2018_8611_fixed_ir_satisfies_spec,
+   `CveLogic.IrProofs.cve_2025_38352_vuln_ir_violates_spec,
+   `CveLogic.IrProofs.cve_2025_38352_fixed_ir_satisfies_spec]
 
 run_cmd
   let env ← getEnv
