@@ -189,6 +189,7 @@ structure Cert where
   lines : Border.Lines := {}
   lost : List (Nat × Rng) := []
   astray : List Nat := []
+  loan : List (Nat × Nat × Option Rng) := []
   size : Nat := 0
   tried : Bool := false
 
@@ -198,13 +199,21 @@ def sitesOf (t : Task) (c : Cfg) : List Border.Site :=
 def gapsOf (t : Task) (a : Asm) (c : Cfg) : List Nat :=
   (Border.each c (All.quests (t.bs.map (fenced a)) { c with sk := [] }) (gaps c)).eraseDups
 
+def lends (bs : List SBlk) : List (Nat × Nat × Option Rng) :=
+  (bs.flatMap fun b => (bare b.moves).flatMap fun m => match m with
+    | .deal pc _ D _ as => (D.spans.filter fun p => ownAt as p.at_).map fun p => (pc, p.at_, (spotOf as p).map fun (a, k) => (a, a + k))
+    | _ => []).eraseDups
+
 def certWith (o : OFn) (t : Task) (edges : List Border.Edge) (f : Find.Found) : Cert :=
-  let sites := sitesOf t f.cfg
+  let ls := lends t.bs
+  let lent (p : Border.Site) : Bool := ls.any (·.1 == p.pc)
+  let sites := (sitesOf t f.cfg).filter fun p => p.fixed || !lent p
   let (l, own) := Border.linesIn o.u edges sites
   let all : Asm := { cross := l.cross, near := l.near }
   let open_ := (gapsOf t all f.cfg).filter fun n => !f.left.contains n
   let keep := l.cross.filter fun p => !open_.contains (code .cross p.1)
-  { bs := t.bs, cfg := f.cfg, pre := t.pre, left := f.left, term := f.cfg.term, asm := { cross := keep, near := l.near }, own := Border.ownText o.u edges sites l own, lines := l, astray := Border.strays o.u edges sites,
+  { bs := t.bs, cfg := f.cfg, pre := t.pre, left := f.left, term := f.cfg.term, asm := { cross := keep, near := l.near }, own := Border.ownText o.u edges sites l own, lines := l, astray := Border.strays o.u edges (sites.filter (!lent ·)),
+    loan := ls.filter fun (pc, k, r) => !r.any (Border.given o.u edges pc k),
     lost := l.cross.filter fun p => open_.contains (code .cross p.1), size := o.u.size }
 
 def luck (o : OFn) (t : Task) (edges : List Border.Edge) (f : Find.Found) : Option Cert :=
@@ -314,7 +323,11 @@ def tell (name : String) (l : OLifted) (args : List OutRow.Arg) (globs : List Na
   let astray := match made with
     | .ok c => c.astray
     | .error _ => []
-  let far := (odd ++ astray).eraseDups.map fun pc => s!"{name}\t{hexAt (4 * pc)}\tcrosses\tunknown\t\t{Border.oddText}"
+  let loan := match made with
+    | .ok c => c.loan
+    | .error _ => []
+  let far := ((odd ++ astray).eraseDups.map fun pc => s!"{name}\t{hexAt (4 * pc)}\tcrosses\tunknown\t\t{Border.oddText}") ++
+    loan.map fun (pc, k, r) => s!"{name}\t{hexAt (4 * pc)}\tcrosses\tunknown\t\t{Border.lentText k r}"
   match made with
   | .error e => ("", far ++ rows name (.error e))
   | .ok c =>

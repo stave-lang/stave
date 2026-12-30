@@ -195,6 +195,10 @@ def fillText (args : List Arg) (lits : List Nat) (c : Cx) (q : Mach) : R Mach :=
             q := writeAt q mw (p + BitVec.ofNat 64 (k * a.size)) (BitVec.ofNat 64 v.toNat)
   return q
 
+def deepest : Nat := 1048576
+
+def samples (size : Nat) : Nat := max 8 (min 300 (8388608 / (size + 1)))
+
 def tour (l : OLifted) (bs : Array SBlk) (args : List Arg) (lvls : List Nat) (tries steps : Nat) : R Tour := do
   let nb := bs.size
   let mut s : Seen := { heads := Array.replicate nb #[], met := Array.replicate nb 0 }
@@ -219,7 +223,7 @@ def tour (l : OLifted) (bs : Array SBlk) (args : List Arg) (lvls : List Nat) (tr
         let arr := as.toArray
         let met := s.met[h]!
         let l1 ← roomFor s.heads[h]! (c, arr) 1200 met
-        let l2 ← roomFor banks[h]! (c, arr, bank.on) 300 met
+        let l2 ← roomFor banks[h]! (c, arr, bank.on) (samples size) met
         s := { s with heads := s.heads.set! h l1, met := s.met.set! h (met + 1) }
         banks := banks.set! h l2
         let r ← goSum #[] false l.o.u.sig.ret bs[h]! as { q with tr := #[] } ps bank

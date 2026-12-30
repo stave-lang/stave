@@ -1,4 +1,5 @@
 import A64Safe.PassNest
+import A64Safe.ExclPass
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -152,7 +153,7 @@ theorem aim_lent {hp : HeapB} (hw : flatS w = true) (ha : D.apart = []) (hv : âˆ
 theorem aim_writes {r : BitVec 64} : (aim w b D).writes M z vs r = D.writes M z vs r := by
   unfold Deal.writes aim
   simp only [List.filterMap_append, List.filterMap_cons, List.filterMap_nil]
-  have h1 : (never (under w b)).write M z vs r = none := rfl
+  have h1 (r : BitVec 64) : (never (under w b)).write M z vs r = none := rfl
   rw [h1]
   exact List.append_nil _
 
@@ -338,7 +339,7 @@ theorem capped_base {name : String} {ws : List Width} {rd wr : Bool} {ls : List 
 theorem capped_less {c : Contract} {w : Tm} {b : Nat} {x : Ctx} (h : (capped c w b).GivenAt x) : w.val x < b := Nat.lt_of_not_le h.2.2
 
 theorem gets_none {img : Mem} {entry : BitVec 64} {d : Nat} {c : Contract} {w : Tm} {rw : Width} {keep : List Nat} {gs : List (BitVec 64)} :
-    Gets img entry d (capped c w 0) rw keep gs := fun _ _ _ _ _ _ _ _ _ _ h => absurd (capped_less h) (Nat.not_lt_zero _)
+    Gets img entry d (capped c w 0) rw keep gs := fun _ _ _ _ _ _ _ _ _ _ _ h => absurd (capped_less h) (Nat.not_lt_zero _)
 
 def Checks (o : OFn) (bs : List Blk) : Nat â†’ Prop
   | 0 => True

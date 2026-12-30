@@ -65,6 +65,7 @@ def fitP (vs : List Got) (p : Span) : Bool :=
 
 def fitB (vs : List Got) : Back → Bool
   | .is _ s | .upTo _ s | .signed _ s | .inside _ s | .into _ s | .fresh s => fitS vs s
+  | .between _ a b => fitS vs a && fitS vs b
   | _ => true
 
 def fitD (D : Deal) (vs : List Got) : Bool :=
@@ -185,6 +186,7 @@ def BackP (vs : List Got) (js : List (Nat × Nat)) (v : BitVec 64) (k : Prop) : 
     | .own _ _ => k
   | .is w s => (of64 w v).toNat = sizeN vs js s → k
   | .upTo w s => (of64 w v).toNat ≤ sizeN vs js s → k
+  | .between w a b => ¬ (of64 w v).toNat < sizeN vs js a → (of64 w v).toNat ≤ sizeN vs js b → k
   | .signed w s => SignedP w (of64 w v).toNat (sizeN vs js s) k
   | .inside i s => match argAt vs i with
     | .val (.x a) => (v = 0#64 ∨ (v - a).toNat < sizeN vs js s) → k

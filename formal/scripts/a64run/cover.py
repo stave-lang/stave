@@ -225,6 +225,111 @@ WANT = {'whole': 'proved', 'strict': 'proved', 'gap': 'unknown', 'bad': 'input',
 YES = {'whole', 'stops', 'strict', 'bad', 'signed', 'takes', 'text', 'root', 'quiet', 'tilt', 'spans_named', 'calls', 'lane', 'even', 'given', 'placed', 'read_by', 'shared', 'deep', 'flag_one'}
 
 
+BL, FRAME = '97ffffff', ['d10083ff', 'b90007e0', 'b94007e0', '910083ff', RET]
+AMOUNT = f'{verdict.LANES}: nothing says that each amount is below the width'
+WHOLE = lambda n, detail='every run ends': [row(n, 'whole', 'proved', 'settled', detail), row(n, 'outside', 'proved', 'outside', 'no access outside the buffers')]
+FREE = lambda n: row(n, 'none', 'proved', 'strict', 'every run ends, and nothing in these words can fail')
+CASES = {
+    'lanes_said': (['6ea04400', RET], [*WHOLE('lanes_said'), row('lanes_said', 'shift', 'unknown', '', AMOUNT, '+0x0')], 'no', ''),
+    'lanes_mute': (['6ea04400', RET], WHOLE('lanes_mute'), 'no', ''),
+    'lanes_all': (['5ee04400', RET], [ALL('lanes_all')], 'no', ''),
+    'lanes_not': (['6ea08400', RET], WHOLE('lanes_not'), 'yes', 'types:sigs'),
+    'word_shift': ([LSL, RET], [*WHOLE('word_shift'), row('word_shift', 'shift', 'unknown', '', 'no bound', '+0x0')], 'yes', 'types:sigs'),
+    'free': ([RET], [FREE('free')], 'yes', 'types:sigs'),
+    'free_open': ([RET], [FREE('free_open'), row('free_open', 'end', 'unknown', '', 'no measure')], 'no', ''),
+    'spill': (FRAME, [ALL('spill')], 'no', 'border:base types:sigs'),
+    'saves': (['a9bf7bfd', 'a8c17bfd', RET], [ALL('saves')], 'yes', 'types:sigs'),
+    'section': ([RET], [ALL('section', 'every run ends; g0 is a whole section of 16 bytes')], 'no', 'globals:section types:sigs'),
+    'sum': (['4e21d400', RET], [ALL('sum', 'every run ends; [assume isa:wide need:sum]')], 'yes', 'fpcr0 isa:wide need:sum types:sigs'),
+    'asks_sum': ([BL, RET], [ALL('asks_sum')], 'yes', 'fpcr0 isa:wide types:sigs'),
+    'floats': (['4e21d400', RET], [ALL('floats', 'every run ends; [assume isa:wide border:debug]')], 'yes', 'border:debug fpcr0 isa:wide types:sigs'),
+    'asks_floats': ([BL, RET], [ALL('asks_floats')], 'yes', 'border:debug fpcr0 isa:wide types:sigs'),
+    'soft': ([RET], [ALL('soft'), row('soft', 'weak', 'hint', '', 'the symbol is weak; [assume weak:memset]')], 'no', 'types:sigs weak:memset'),
+    'asks_soft': ([BL, RET], [ALL('asks_soft')], 'no', 'types:sigs weak:memset'),
+    'low': ([RET], [ALL('low', 'every run ends; [assume stack:5000000]')], 'yes', 'stack:5000000 types:sigs'),
+    'mid': ([BL, RET], [ALL('mid', 'every run ends; [assume stack:3000000 callee:low]')], 'yes', 'callee:low stack:8000000 types:sigs'),
+    'high': ([BL, RET], [ALL('high', 'every run ends; [assume stack:3000000 callee:mid]')], 'no', 'callee:low callee:mid stack:11000000 types:sigs'),
+    'deep_in': ([RET], [ALL('deep_in', 'every run ends; [assume stack:64]')], 'yes', 'stack:64 types:sigs'),
+    'held': ([BL, RET], [ALL('held', 'every run ends; [assume stack:96]')], 'yes', 'stack:96 types:sigs'),
+    'no_size': ([RET], [ALL('no_size', 'every run ends; [assume stack:?]')], 'no', 'stack:? types:sigs'),
+}
+SIG = "def old_{}.unit : Fn where\n  words := []\n  sig := ⟨[.w, .w], .w, {}, [2, 3], false⟩\n\n"
+
+
+def naming(same):
+    program = Program({n: (['u32'], w) for n, (w, *_) in CASES.items()})
+    at = 0
+    for n, d in list(program.names.items()):
+        program.names[n] = d = d._replace(value=at)
+        at += d.size
+    program.said = {objects.place(d): (d, ['u32'], 'u32') for d in program.names.values()}
+    program.words = {d.value: CASES[n][0] for n, d in program.names.items()}
+    last = {n: k for k, n in enumerate(program.names)}
+    for n, d in program.names.items():
+        if BL in CASES[n][0]:
+            to = list(program.names.values())[last[n] - 1]
+            program.words[d.value] = [f'{0x94000000 | (to.value - d.value) // 4 & 0x3ffffff:x}', RET]
+    rows = {n: [list(t) for t in l] for n, (_, l, *_) in CASES.items()}
+    out = {r[0]: (r[3], ' '.join(r[10].split(','))) for r in verdict.table(program, None, program.names, rows, lambda n: '', {})}
+    same('names and rows that stay open', {n: w for n, w in out.items() if w != CASES[n][2:]}, {})
+    one, got = program.names['free'], {}
+    for unsure, hands in ((False, False), (True, False), (False, True)):
+        program.debug = types.SimpleNamespace(frames={(one.section, one.value): types.SimpleNamespace(vars=[one])}, edges={(one.section, one.value): ([], unsure, hands)})
+        got[unsure, hands] = ['border:base' in verdict.table(program, None, {'free': one}, {'free': [list(t) for t in l]}, lambda n: '', {})[0][10].split(',') for l in ([FREE('free')], [ALL('free')], WHOLE('free'))]
+    del program.debug
+    same('a start that is not known, an address that is handed out', got, {(False, False): [False] * 3, (True, False): [True] * 3, (False, True): [True, True, False]})
+    same('a proof of the whole keeps the row of a vector shift', [t[2] for t in verdict.without(rows['lanes_said'] + rows['word_shift'], {'lanes_said', 'word_shift'})], ['whole', 'outside', 'shift', 'whole', 'outside'])
+    whole, above = verdict.graph(types.SimpleNamespace(objects={k: types.SimpleNamespace(elf=program, at={}) for k in program.objects}, key=program.key), program.names)
+    table = [t for l in rows.values() for t in l]
+    verdict.through(table, verdict.beneath(above))
+    same('a row names what the callees name', [verdict.names_of(rows[n][0][5]) for n in ('asks_soft', 'high', 'floats')], [['weak:memset'], ['stack:3000000', 'callee:mid', 'callee:low', 'stack:11000000'], ['isa:wide', 'border:debug']])
+    same('words with floating point numbers', [w for w in ('1e212800', '1f020420', '4e21d400', '0e401400', '4ee1b841', '4e30c800', '4f811000', '4f3ffc00', '6e40c400', '5e61d800', '4ea18400', '6ea04400', '4f3f0400', '4e31b800', '8b010000') if verdict.floats([w])],
+         ['1e212800', '1f020420', '4e21d400', '0e401400', '4ee1b841', '4e30c800', '4f811000', '4f3ffc00', '6e40c400', '5e61d800'])
+    with tempfile.TemporaryDirectory() as top:
+        a = types.SimpleNamespace(name='x', out=top, object=os.path.join(top, 'in.o'), more=[], sigs=None)
+        for f in ('in.o', 'x.cover.tsv', 'x.safety.tsv', 'y.cover.tsv'):
+            open(os.path.join(top, f), 'w').close()
+        chain.clean(a, os.path.join(top, 'x'))
+        same('an old table of covered functions is deleted', sorted(os.listdir(top)), ['in.o', 'y.cover.tsv'])
+        os.makedirs(os.path.join(top, 'x.outside'))
+        with open(os.path.join(top, 'x.safety.lean'), 'w') as f:
+            f.write(SIG.format('f', 48) + SIG.format('g', 0) + SIG.format('h', 16))
+        with open(os.path.join(top, 'x.outside', 'old_h.lean'), 'w') as f:
+            f.write(SIG.format('h', 32))
+        l = [ALL(n)[:6] for n in ('f', 'g', 'h', 'lost')] + [ALL('f', 'every run ends; [assume stack:96]')[:6], row('f', 'need', 'proved', 'need')[:6], row('f', 'end', 'unknown')[:6]]
+        chain.rooms(a, l)
+        same('the frame is named', [verdict.names_of(t[5]) for t in l], [['stack:48'], [], ['stack:32'], ['stack:?'], ['stack:96'], [], []])
+    text = 'theorem old_low.settled : True := trivial\n\ntheorem old_f.own : True := trivial\n'
+    same('the theorem of a callee counts too', [bool(own.unbacked(text, 'old_f', {'old_f.own', *more}, set())) for more in ((), ('old_low.settled',))], [True, False])
+
+
+def tails(same):
+    d, near = objects.Def('/x.o', 'f', 1, 0, 8, 1), [objects.Def('/x.o', 'k', 1, 8 + 4 * k, 4, 1) for k in range(4)]
+    said = dict(zip(near, (['u32', 'u32'], ['u32', 'u32', 'u64'], ['u32', '...'], ['f64', {'ptr': 'u32', 'len': 0}])))
+    code = b''.join(w.to_bytes(4, 'little') for w in (0x0b010000, 0x14000001))
+    elf = types.SimpleNamespace(data=lambda s, v, n: code, jumps={})
+    program = types.SimpleNamespace(objects={'/x.o': types.SimpleNamespace(elf=elf)}, said={objects.place(c): (c, l, 'u32') for c, l in said.items()})
+    line = 'reads x2, x3, x4 on a path where nothing has written it since the entry'
+    old, got = outside.slots, []
+    try:
+        for c in [*near, objects.Def('', 'foreign', 0, 0, 0, 0)]:
+            outside.slots = lambda program, d: (['b010000', '%tail:0'], [c])
+            got.append([t[5] for t in own.aired(program, {'f': d}, [row('f', 'unset', 'unknown', '', line)[:6]])])
+    finally:
+        outside.slots = old
+    same('a vector instruction reads no other register, a move into a lane reads one', [int.from_bytes(own.without_vectors(w.to_bytes(4, 'little')), 'little') for w in (0x4ea18400, 0x5ee18400, 0x4e040c20, 0x4e0c1c60, 0x1e260000, 0x4c407820, 0x0b010000)],
+         [0xd503201f, 0xd503201f, 0xf100003f, 0xf100007f, 0x1e260000, 0x4c407820, 0x0b010000])
+    same('registers that a tail call of an own function reads', got, [[], [line.replace('x2, x3, x4', 'x2')], [line], [], [line]])
+
+
+def replaced(same):
+    d = objects.Def('/x.so', 'user', 1, 0, 4, 1)
+    elf = types.SimpleNamespace(kind=3, relocs={}, syms=[], data=lambda s, v, n: 0x94000010.to_bytes(4, 'little'), plt_info={64: ('own', 64, 16)})
+    o = types.SimpleNamespace(elf=elf, bind=[])
+    got = [objects.weakly(types.SimpleNamespace(objects={'/x.so': o}, named={'own': {0: objects.Def('/x.so', 'own', 1, 128, 4, bind)}}), d) for bind in (0, 1, 2)]
+    same('a call through the table of a shared library may reach another function', got, [set(), {'own'}, {'own'}])
+
+
 def main():
     wrong = 0
 
@@ -309,6 +414,9 @@ def main():
         finally:
             extra.outside.request = old
         passes(top, same)
+    naming(same)
+    tails(same)
+    replaced(same)
     same('alignment is a promise that the search does not need', (outside.argument({'ptr': 'u8', 'len': 1, 'align': 4}), shapes.tokens([{'ptr': 'u8', 'len': 1, 'align': 4, 'null': True}, 'u32']) is None), ('p1@1', False))
     print(f'cover: {wrong} wrong')
     raise SystemExit(1 if wrong else 0)

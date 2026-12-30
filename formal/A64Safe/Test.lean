@@ -30,6 +30,7 @@ import A64Safe.OneTest
 import A64Safe.EdgeTest
 import A64Safe.FixedTest
 import A64Safe.LendTest
+import A64Safe.PlaceTest
 import A64Safe.VarTest
 import A64Safe.OutArithTest
 

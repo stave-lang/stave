@@ -73,6 +73,7 @@ def judge(name, a, text, names, *more):
         else:
             only['call'] = (who, near)
     seen = {e['kind'] for x in text or [] for e in x['errors']}
+    wrong_result, out = [e for e in out if e[2] == 'result'], [e for e in out if e[2] != 'result']
     if not out and 'unwritten' in only and 'uninitialized' in seen:
         at = only['unwritten']
         i = next(i for i in range(truth.NIN) if any(e['kind'] == 'uninitialized' for e in text[i]['errors']))
@@ -85,6 +86,7 @@ def judge(name, a, text, names, *more):
                 for at, obj, mask, near, nearobj, dir_, size in a['sites']:
                     if obj < CALL and obj not in (5, 6, 7, 8, 100) and mask >> i & 1 and at[2].endswith(f':{e["line"]}') and dir_ & e.get('dir', 3) and not truth.direct(at[3]) and names.get(obj) != e['name'] and not out:
                         out.append((1, i, 'crosses', at, f'{"write" if dir_ & 2 else "read"} in {names.get(obj, "no variable")}, the C text leaves {e["name"] or "its array"} on this line', 'run+line'))
+    out += wrong_result
     out.sort(key=lambda x: (x[0], x[1]))
     return out, only, good, bounds
 

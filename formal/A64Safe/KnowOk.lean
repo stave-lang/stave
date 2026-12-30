@@ -316,6 +316,13 @@ theorem lentOk_by {B : Bufs} (hc : Covers B M) (hk : Knows M z vs js D) (h1 : Re
   cases hb : D.back with
   | any => rfl
   | same i => rfl
+  | between w s s' =>
+    rw [hb] at h4 mem
+    have h4 : (fitS vs s && fitS vs s') = true := h4.1
+    rw [Bool.and_eq_true] at h4
+    show (s.ok M z vs && s'.ok M z vs) = true
+    rw [Bool.and_eq_true]
+    exact ⟨(sizeN_ok hk.str (fun r hr => mem r (List.mem_append_left _ hr)) h4.1).1, (sizeN_ok hk.str (fun r hr => mem r (List.mem_append_right _ hr)) h4.2).1⟩
   | is w s | upTo w s | signed w s | inside i s | into i s | fresh s =>
     rw [hb] at h4 mem
     exact (sizeN_ok hk.str mem h4.1).1
@@ -367,6 +374,13 @@ theorem back_use (hk : Knows M z vs js D) {v : BitVec 64} {k : Prop} (h : BackP 
     dsimp only at h hs
     rw [(sizeN_ok hk.str mem h4.1).2] at hs
     exact h (Nat.le_of_ble_eq_true hs)
+  | between w s s' =>
+    rw [hb] at h hs h4 mem
+    have h4 : (fitS vs s && fitS vs s') = true := h4.1
+    rw [Bool.and_eq_true] at h4
+    dsimp only at h hs
+    rw [(sizeN_ok hk.str (fun r hr => mem r (List.mem_append_left _ hr)) h4.1).2, (sizeN_ok hk.str (fun r hr => mem r (List.mem_append_right _ hr)) h4.2).2, Bool.and_eq_true] at hs
+    exact h (Nat.not_lt.2 (Nat.le_of_ble_eq_true hs.1)) (Nat.le_of_ble_eq_true hs.2)
   | signed w s =>
     rw [hb] at h hs h4 mem
     dsimp only at h hs

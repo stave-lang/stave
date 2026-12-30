@@ -2,7 +2,7 @@ import argparse, collections, glob, json, os, re, struct, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import objects
+import given, objects
 
 LIFT = objects.lifter()
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -10,6 +10,7 @@ KINDS = ('align', 'float_int', 'const_write', 'dangling', 'heap_unwritten', 'fal
 SIZE = {'bool': 1, 'u8': 1, 'i8': 1, 'u16': 2, 'i16': 2, 'u32': 4, 'i32': 4, 'f32': 4, 'u64': 8, 'i64': 8, 'f64': 8}
 AXIOMS = {'propext', 'Classical.choice', 'Quot.sound'}
 CALL26, JUMP26, ABS64 = 283, 282, 257
+COMMON = 0xfff2
 PAGES = {275: 'page', 276: 'page', 277: 'addlo', 274: 'adr', 273: 'lit', 278: 'memlo', 284: 'memlo', 285: 'memlo', 286: 'memlo', 299: 'ldrq'}
 GOT_PAGE, GOT_LO12 = 311, 312
 NAMED = 'strlen strcmp strncmp memcmp strchr printf puts memcpy memmove memset strcpy strncpy snprintf sprintf fprintf strcat free malloc calloc realloc'.split()
@@ -42,11 +43,12 @@ def result(t):
 
 class Data:
     def __init__(self, obj):
-        self.o, self.keys, self.out, self.uses = obj, {}, {}, {}
+        self.o, self.keys, self.out, self.uses, self.texts, self.far = obj, {}, {}, {}, {}, {}
 
     def block(self, section, at):
-        lo, hi, _ = self.o.elf.slice_bounds(section, at)
-        return lo, hi
+        s = self.o.elf.sec[section]
+        start = s[3] if self.o.elf.kind != 1 else 0
+        return self.o.elf.slice_bounds(section, at)[:2] if start <= at <= start + s[5] else (at, at)
 
     def fixed(self, section):
         s = self.o.elf.sec[section]
@@ -59,7 +61,9 @@ class Data:
         if not 0 < section < 0xff00:
             k = self.keys.setdefault((name, add), 2 * len(self.keys))
             self.uses[k] = []
-            self.out[k] = f'&{k}:w:1:1:0:-'
+            self.out[k] = f'&{k}:{"w" if section == COMMON else "r"}:1:1:0:-'
+            if section != COMMON:
+                self.far[k] = name
             return k
         return self.place(section, value + add)
 
@@ -99,18 +103,20 @@ class Data:
                     self.uses[k].append(q)
                     a, _ = self.block(to, value + add)
                     body[off - lo:off - lo + 8] = struct.pack('<Q', at_sym(q) + value + add - a)
-            body = '-' if body is None else body.hex()
+            body = '-' if body is None or not body or body[-1] or not self.fixed(section) else body.hex()
+        if body != '-':
+            self.texts[k] = 'table:fixed:' + LIFT.clean_name(elf.section(section))
         self.out[k] = head + body
         return k
 
-    def lines(self, keys):
+    def below(self, keys):
         todo, seen = list(keys), set()
         while todo:
             k = todo.pop()
             if k not in seen:
                 seen.add(k)
                 todo += self.uses[k]
-        return [self.out[k] for k in sorted(seen)]
+        return sorted(seen)
 
 
 def code(obj, data, d):
@@ -159,25 +165,29 @@ def code(obj, data, d):
         k = data.key(sym, add)
         used.add(k)
         out.append(LIFT.slot_for_use({'kind': use, 'w': w, 'mkind': info[0]}, k, True))
-    return out, calls, data.lines(used)
+    return out, calls, data.below(used)
+
+
+def said_of(externs, stated):
+    return {**externs, **{n: c.words for n, c in stated.names.items()}}
 
 
 def request(obj, data, d, name, sig, known, externs):
     args, ret = [argument(t) for t in sig[0]], result(sig[1])
     if None in args or ret is None:
         return None
-    words, calls, syms = code(obj, data, d)
+    words, calls, used = code(obj, data, d)
     own = {x.name for x in obj.defs}
 
     def flags(c):
-        said = externs.get(c, '')
+        said = '' if c in own else externs.get(c, '')
         f = 'g' if 'never returns' in said or c in NEVER else 'b' if c not in own and (said or c in NAMED) else ''
         if c not in own and (said.startswith('reads') or 'touches nothing' in said):
             f += 'c'
         if (known.get(c) or (0, 0))[1] == 'p':
             f += 'p'
         return f'{c}:{f}'
-    return ' '.join(['ub', name, ret, str(len(args)), *args, str(len(calls)), *map(flags, calls), *words, *syms])
+    return ' '.join(['ub', name, ret, str(len(args)), *args, str(len(calls)), *map(flags, calls), *words, *(data.out[k] for k in used)]), [{t[k] for k in used if k in t} for t in (data.texts, data.far)]
 
 
 def check(path, limit):
@@ -233,18 +243,57 @@ def rest_on(rows, own):
             return rows
 
 
+def lent(rows, own, stated):
+    fit = {n for n, c in stated.names.items() if n not in own and {'tidy', 'gone'} & set(c.form.split(';'))}
+
+    def tag(m):
+        return '[assume ' + ' '.join(given.MARK + n[7:] if n.startswith('callee:') and n[7:] in fit else n for n in m[1].split()) + ']'
+    out = []
+    for r in rows:
+        text = re.sub(r'\[assume ([^\]]*)\]', tag, r[5]) if r[3] == 'proved' and r[2] != 'stack' else r[5]
+        out.append([*r[:5], text + stated.tell(re.findall(given.MARK + r'[^\s\]]+', text)) if text != r[5] else text])
+    return out
+
+
+def signed(path, sigs):
+    program = objects.Program([path], objects.Types(None))
+    program.types.rows = {n: [(None, tuple(args), ret)] for n, (args, ret) in sigs.items()}
+    out = {}
+    for d in program.objects[os.path.realpath(path)].defs:
+        if d.name in sigs:
+            args, ret = sigs[d.name]
+            why = program.changed(d, args)
+            try:
+                out[d.name] = (program.cut(d, args, why) if why else args), ret
+            except objects.Refused:
+                pass
+    return program.objects[os.path.realpath(path)], out
+
+
 def lines_of(path, sigs, externs):
-    obj = objects.Object(path)
+    obj, sigs = signed(path, sigs)
     base = os.path.basename(path)
     data = Data(obj)
     known = {n: ([argument(t) for t in s[0]], result(s[1])) for n, s in sigs.items()}
-    out = {}
+    out, notes = {}, {}
     for d in obj.defs:
         if d.name in sigs:
             l = request(obj, data, d, d.name, sigs[d.name], known, externs)
             if l:
-                out[d.name] = l
-    return base, out, {d.name for d in obj.defs}
+                out[d.name], notes[d.name] = l
+    return base, out, {d.name for d in obj.defs}, notes
+
+
+def noted(rows, notes):
+    out = []
+    for r in rows:
+        texts, far = notes.get(r[0], ((), ()))
+        if r[2:4] == ['format', 'proved'] and texts:
+            r = [*r[:5], f'{r[5]}; the text is read from a section that nobody writes [assume {" ".join(sorted(texts))}]']
+        if r[2:4] == ['const_write', 'unknown'] and far:
+            r = [*r[:5], f'{r[5]}; this object does not say whether {", ".join(sorted(far))} of another object may be written']
+        out.append(r)
+    return out
 
 
 def main():
@@ -257,6 +306,7 @@ def main():
     p.add_argument('--no-lean', action='store_true')
     p.add_argument('--jobs', type=int, default=2)
     p.add_argument('--limit', type=int, default=120)
+    p.add_argument('--given', nargs='+', action='extend', default=[], metavar='FILE')
     a = p.parse_args()
     with open(os.path.join(a.corpus, 'functions.json')) as f:
         funcs = json.load(f)
@@ -264,6 +314,9 @@ def main():
     ext = os.path.join(a.corpus, 'externs.json')
     externs = json.load(open(ext)) if os.path.exists(ext) else {}
     externs = {k: v if isinstance(v, str) else json.dumps(v) for k, v in (externs.items() if isinstance(externs, dict) else [])}
+    stated = given.Given()
+    stated.read(a.given)
+    externs = said_of(externs, stated)
     sigs = collections.defaultdict(dict)
     for f in funcs:
         sigs[os.path.basename(f['object'])][f['name']] = f['args'], f['ret']
@@ -276,9 +329,11 @@ def main():
     os.makedirs(a.out, exist_ok=True)
 
     def one(n):
-        base, l, own = lines_of(found[n], sigs.get(n) or sigs.get(n[:-2]) or {}, externs)
+        said = sigs.get(n) or sigs.get(n[:-2]) or {}
+        base, l, own, notes = lines_of(found[n], said, externs)
         if a.lines:
             return ['\n'.join(l.values())]
+        lost = [[n[:-2], f, '', k, 'unknown', '', 'the signature has a type that is not read, or the compiler may have changed the arguments'] for f in sorted(own & set(said) - set(l)) for k in KINDS]
         work = os.path.join(a.out, n[:-2])
         os.makedirs(work, exist_ok=True)
         for old in glob.glob(os.path.join(glob.escape(work), '*.ub.lean')):
@@ -286,11 +341,11 @@ def main():
         try:
             r = subprocess.run([a.tool, work], input='\n'.join(l.values()) + '\n', capture_output=True, text=True, timeout=a.limit)
         except subprocess.TimeoutExpired:
-            return [[n[:-2], f, '', k, 'unknown', '', f'no answer in {a.limit} s'] for f in l for k in KINDS]
+            return lost + [[n[:-2], f, '', k, 'unknown', '', f'no answer in {a.limit} s'] for f in l for k in KINDS]
         if r.returncode:
-            return [[n[:-2], f, '', k, 'unknown', '', f'a64ub stopped with exit {r.returncode}: {r.stderr.strip()[-200:]}'] for f in l for k in KINDS]
+            return lost + [[n[:-2], f, '', k, 'unknown', '', f'a64ub stopped with exit {r.returncode}: {r.stderr.strip()[-200:]}'] for f in l for k in KINDS]
         rows = [x.split('\t') for x in r.stdout.splitlines() if x.count('\t') == 5]
-        return [[n[:-2], *r] for r in rest_on(rows if a.no_lean else settle(work, rows, 1, a.limit), own)]
+        return lost + [[n[:-2], *r] for r in noted(lent(rest_on(rows if a.no_lean else settle(work, rows, 1, a.limit), own), own, stated), notes)]
     with ThreadPoolExecutor(a.jobs) as pool:
         rows = [r for l in pool.map(one, found) for r in l]
     if a.lines:

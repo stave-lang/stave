@@ -120,6 +120,8 @@ def start(program, d, line):
             if objects.KIND[t] == 'w':
                 rows[i][1] = 2 ** 32 - 1
             continue
+        if isinstance(t, str):
+            continue
         size = size_of(t)
         low = 0 if t.get('null') else 1
         rows[i] = [low, TOP - max(size, 1) * (t.get('count') or 1)]
@@ -148,25 +150,32 @@ def start(program, d, line):
 HEAP = {'malloc', 'calloc', 'realloc', 'aligned_alloc', 'reallocarray'}
 
 
-def fields(args):
-    out = {}
-    for t in args:
-        if not isinstance(t, dict) or 'ptr' not in t:
-            continue
-        for at in t.get('link', ()):
-            out[at] = max(out.get(at, 1), t.get('align') or size_of(t) or 1)
-        for f in t.get('fields', ()):
-            if isinstance(f, dict) and 'at' in f and 'ptr' in f:
-                out[f['at']] = max(out.get(f['at'], 1), f.get('align') or size_of(f) or 1)
-    return out
+def parted(line):
+    words = line.split(' ')
+    n = int(words[3])
+    count = int(words[4 + n])
+    return words[5 + n:5 + n + count], [w for w in words[5 + n + count:] if w[0] not in '$#^&=*~?' and not (w[0] == '@' and ':' in w)]
+
+
+def brks(line):
+    code = [int(w, 16) if re.fullmatch(r'[0-9a-f]+', w) else 0 for w in parted(line)[1]]
+    return [(f'+0x{4 * pc:x}', f'brk:{w >> 5 & 0xffff}') for pc, w in enumerate(code) if w & 0xffe0001f == 0xd4200000]
+
+
+def asked(program, d):
+    line = outside.request(program, d)
+    if not line:
+        return line
+    words = line.split(' ')
+    if all(re.fullmatch(r'[wxdf]|[tp]\d\S*', w) for w in words[4:4 + int(words[3])]) and not any(w[0] == '~' for w in words[4:]):
+        return line
+    _, args, ret = program.said[objects.place(d)]
+    return outside.spoken(program, d, [outside.argument(t if isinstance(t, str) else 'u64') for t in args], outside.result(ret), *outside.slots(program, d)) or line
 
 
 def wants(program, d, line):
-    args, words = program.said[objects.place(d)][1], line.split(' ')
-    n = int(words[3])
-    count = int(words[4 + n])
-    names, code = words[5 + n:5 + n + count], [w for w in words[5 + n + count:] if w[0] not in '$#^&=*' and not (w[0] == '@' and ':' in w)]
-    known, out, used, reach = fields(args), [], set(), []
+    names, code = parted(line)
+    out, used, reach = [], set(), []
     for pc, w in enumerate(code):
         if w.startswith('@'):
             name = names[int(w[1:])].lstrip('!')
@@ -182,15 +191,6 @@ def wants(program, d, line):
             v = int(w, 16)
             if v >> 27 & 1 and not v >> 25 & 1 and v >> 28 != 1 and v >> 5 & 31 != 31:
                 reach.append(pc)
-            if v >> 22 & 0b1011111111 == 0b1010100101 or v >> 25 == 0b1010100 and v >> 22 & 1:
-                at = (v >> 15 & 63) - (v >> 15 & 64)
-                for off, key in ((at * 8, pc + 2 ** 32), (at * 8 + 8, pc)):
-                    if v >> 5 & 31 != 31 and off in known:
-                        out.append((key, 0, TOP, known[off].bit_length() - 1))
-                        used.add('fields')
-            if v >> 22 == 0b1111100101 and v >> 5 & 31 != 31 and (v >> 10 & 4095) * 8 in known:
-                out.append((pc, 0, TOP, known[(v >> 10 & 4095) * 8].bit_length() - 1))
-                used.add('fields')
     return ''.join(f' w:{pc}:{lo}:{hi}:{g}' for pc, lo, hi, g in out) + ''.join(f' a:{pc}:1:{TOP}' for pc in reach), used | ({'addresses'} if reach else set())
 
 
@@ -206,6 +206,8 @@ def study(a, work, name, line):
     if r.returncode:
         return [['', 'trap', 'unknown', '', f'a64checked stopped with exit {r.returncode}', []]]
     rows = [l.split('\t')[1:] for l in r.stdout.splitlines() if '\t' in l]
+    if not rows:
+        return [[at, brk, 'unknown', '', 'a64checked does not read the signature', []] for at, brk in brks(line.splitlines()[-1]) or [('', 'trap')]]
     good, why = (set(), 'not checked by Lean') if a.no_lean else lean(a, os.path.join(folder, safety.old_name(name) + '.lean'))
     for t in rows:
         t.append(verdict.names_of(t[4]))
@@ -249,7 +251,7 @@ def requests(a, path):
     out, jobs = [], []
     for n, d in wanted.items():
         try:
-            line = d and outside.request(program, d)
+            line = d and asked(program, d)
         except objects.Refused as e:
             line, refused[n] = None, str(e)
         if line:

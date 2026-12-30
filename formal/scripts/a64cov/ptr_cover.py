@@ -6,7 +6,7 @@ sys.path.insert(0, HERE)
 import cover
 
 ABOUT = '''cover.py for the corpus part ptr, same arguments (--truth is needed: the folder of ptr_truth.py). One result is added, because a function is judged with its callers:
-"proved, error of the caller": a clone without a signature that goes wrong only when one caller gives it wrong arguments; in no numerator, listed by name.
+"proved, error of the caller": a clone without a signature that goes wrong only when one caller gives it wrong arguments; in no numerator, listed by name. A clone that holds the planted mistake itself does not get this result.
 A function that is proved and whose run goes wrong inside a function that it calls is proved safe although it is not: its row had to rest on that callee.
 The table by place of the mistake follows at the end of table.txt.'''
 plain = cover.judge
@@ -15,7 +15,7 @@ plain = cover.judge
 def judge(x, m, t):
     said = plain(x, m, t)
     who = (t or {}).get('owner') or ''
-    if said == 'proved absent' and who.startswith('caller:'):
+    if said == 'proved absent' and who.startswith('caller:') and m.get('touch') != 'own':
         return 'proved, error of the caller'
     return said
 

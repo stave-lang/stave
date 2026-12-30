@@ -63,7 +63,7 @@ def step (env : Array Src) : Move → Array Src
   | .load _ l a => env.push (srcL env l a)
   | .store .. | .live .. => env
   | .ask .. => (env.push .num).push .num
-  | .deal _ _ D _ _ => (env.push (match D.back with | .any | .is .. | .upTo .. | .signed .. => .num | _ => .odd)).push .num
+  | .deal _ _ D _ _ => (env.push (match D.back with | .any | .is .. | .upTo .. | .between .. | .signed .. => .num | _ => .odd)).push .num
   | .fop .. => env.push .num
   | .free => env.push .num
 

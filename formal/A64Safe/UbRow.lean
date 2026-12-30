@@ -230,9 +230,41 @@ def callNames (r : Req) : List String :=
 
 def bareOwn (a : AV) : Bool := a.root == .sp
 
-def livePlan (r : Req) (c : Cfg) (seen : Array (Nat × St)) (gone : Option Nat) : Except String (List Nat) := Id.run do
+def reach (a : AV) (len : Int := 0) : Option (Root × Int × Int) :=
+  let o := (a.root, a.lo, a.hi + len)
+  match a.root with
+  | .num => if 0 ≤ a.lo ∧ a.hi < 4294967296 then some o else none
+  | _ => if -big ≤ a.lo ∧ a.hi ≤ big then some o else none
+
+def stray (r : Req) (c : Cfg) (o : Root × Int × Int) : Bool :=
+  let (t, lo, hi) := o
+  let still := lo == 0 && hi == 0
+  match t with
+  | .sp => lo < -(c.D : Int) || hi > 0
+  | .num => false
+  | .dat n => match n % 4 with
+    | 0 => match r.syms.find? (·.k == n / 4) with
+      | some y => lo + y.off < 0 || hi + y.off > y.size
+      | none => !still
+    | 2 => !still
+    | _ => true
+
+def strays (r : Req) (c : Cfg) (os : List (Root × Int × Int)) (name : String := "in_bounds") : List String :=
+  (if os.any (stray r c) then [name] else []) ++ if os.any fun (t, lo, hi) => t == .num && lo != hi then ["stack:high"] else []
+
+def pointed (c : Cfg) (t : Root) : Bool := match t with
+  | .num => false
+  | .sp => true
+  | .dat n => n % 4 == 0 || n % 4 == 2 && c.ptrs.contains (n / 4)
+
+def origins (os : List (Root × Int × Int)) : String := list (fun (t, lo, hi) => s!"({root t}, {int lo}, {int hi})") os
+
+def livePlan (r : Req) (c : Cfg) (seen : Array (Nat × St)) (gone : Option Nat) : Except String (List Nat × List (Root × Int × Int) × List String) := Id.run do
   let ptr := r.ret == "p"
+  let far (a : AV) : Option (Root × Int × Int) := if a.root == .sp then none else reach a
   let mut L : List Nat := []
+  let mut os : List (Root × Int × Int) := []
+  let mut vs : List (Root × Int × Int) := []
   let mut mixed := match gone with | some i => s!"+0x{String.ofList (Nat.toDigits 16 (4 * i))}" | none => ""
   let mut kept := false
   let mut wide := false
@@ -241,18 +273,21 @@ def livePlan (r : Req) (c : Cfg) (seen : Array (Nat × St)) (gone : Option Nat) 
     let l := accs c.al A sl
     let at_i := s!"+0x{String.ofList (Nat.toDigits 16 (4 * i))}"
     for y in l do
-      if !(pushS sl || (ownA y.a && ownA A.sp && decide (A.sp.hi ≤ y.a.lo)) || farA [] i y.a) then
-        if y.a.root == .sp then return .error s!"{at_i}: the access may lie below the stack pointer" else L := i :: L
+      if !(pushS sl || (ownA y.a && ownA A.sp && decide (A.sp.hi ≤ y.a.lo))) then
+        if let some o := far y.a then os := hull (o :: os)
+        else if y.a.root == .sp then return .error s!"{at_i}: the access may lie below the stack pointer" else L := i :: L
       if let .word w := sl then
         if (decode w).isNone && y.st && y.a.root != .sp then wide := true
     for q in keepS sl do
       let v := valA A q.toNat
-      let own := l.all fun y => ownA y.a
+      let own := l.all (inA c.D)
       if own && v.root == .sp && q.toNat != 29 then kept := true
-      if !own && !farA [] i v then
-        if v.root == .sp then return .error s!"{at_i}: the address of a local variable is stored outside the frame" else L := i :: L
-    if ptr && retS sl && !farA [] i (at_ A.x 0) then
-      if (at_ A.x 0).root == .sp then return .error s!"{at_i}: the function returns the address of its own local variable" else L := i :: L
+      if !own then
+        if let some o := far v then vs := hull (o :: vs)
+        else if v.root == .sp then return .error s!"{at_i}: the address of a local variable is stored outside the frame" else L := i :: L
+    if ptr && retS sl then
+      if let some o := far (at_ A.x 0) then vs := hull (o :: vs)
+      else if (at_ A.x 0).root == .sp then return .error s!"{at_i}: the function returns the address of its own local variable" else L := i :: L
     if let .word w := sl then
       if let some j := decode w then
         for q in Find.readsOf j do
@@ -264,7 +299,7 @@ def livePlan (r : Req) (c : Cfg) (seen : Array (Nat × St)) (gone : Option Nat) 
   if !L.isEmpty && mixed != "" then return .error s!"{mixed}: the address of a local variable is mixed with another value"
   if !L.isEmpty && kept then return .error "the frame holds the address of a local variable, and a value of unknown origin is used as an address or leaves the function"
   if kept && wide then return .error "the frame holds the address of a local variable, and a wide register is stored outside the frame"
-  return .ok L
+  return .ok (L, hull (vs ++ os), strays r c os ++ strays r c vs "made_in_bounds")
 
 def maskArgs (r : Req) : Nat :=
   let g := (r.args.filter fun a => match a with | .d | .s => false | _ => true).length
@@ -376,6 +411,26 @@ partial def handed (r : Req) (c : Cfg) (mk : List (Nat × Maker)) : Bool :=
       | none => false
       | some l => run (l.map (fun p => (p.1, p.2, nextAH c mk i A p a)) ++ t) fuel
   run [(0, entrySt c, ([], none))] 20000
+
+partial def readsOf (c : Cfg) (mk : List (Nat × Maker)) : List (Root × Int × Int) :=
+  let here (i : Nat) (A : St) (a : HA) (os : List (Root × Int × Int)) : List (Root × Int × Int) :=
+    if a.1.all Blk.full then os else match c.code[i]? with
+    | none => os
+    | some sl => (accs c.al A sl).foldl (fun os y => if y.st || !pointed c y.a.root || c.news.any (fun q => y.a.root == symR q.2) then os else match reach y.a y.len with
+      | some o => hull (o :: os)
+      | none => os) os
+  let rec run (work : List (Nat × St × HA)) (os : List (Root × Int × Int)) (fuel : Nat) : List (Root × Int × Int) :=
+    match work, fuel with
+    | [], _ | _, 0 => os
+    | (i, A, a) :: t, fuel + 1 => match c.next i A with
+      | none => os
+      | some l => run (l.map (fun p => (p.1, p.2, nextAH c mk i A p a)) ++ t) (here i A a os) fuel
+  run [(0, entrySt c, ([], none))] [] 20000
+
+def textsOf (c : Cfg) (seen : Array (Nat × St)) (l : List Print) : List (Root × Int × Int) :=
+  seen.foldl (fun os (i, A) => (l.filter (·.i == i)).foldl (fun os p => p.texts.foldl (fun os q =>
+    let a := at_ A.x q
+    if pointed c a.root then match reach a with | some o => hull (o :: os) | none => os else os) os) os) []
 
 def wordArgs (r : Req) : List Nat := r.args.zipIdx.filterMap fun (a, k) => match a with | .w => gpOf r k | _ => none
 
@@ -522,7 +577,7 @@ def proofPart (r0 : Req) (group : List Req) (sp : Option (Nat × List (Nat × Na
     match storePlan r rd.c seen (lost rd.c fixes (isConst r)) with
     | .ok (os, as) =>
       K := { K with store := some os }
-      let ot := list (fun (t, lo, hi) => s!"({root t}, {int lo}, {int hi})") os
+      let ot := origins os
       ths := ths ++ s!"theorem {n}.const_write {hyp} : ∀ x, x ∈ touches t → x.st = true → ∃ o, o ∈ ({ot} : List (Root × Int × Int)) ∧ Within W.R o x := {use "stored" " (fun _ _ k => kind_store k rfl)"}\n" ++ ax "const_write" ++ "\n"
       rows := rows ++ [rowT r "" "const_write" "proved" s!"{n}.const_write" s!"no write starts from the address of a constant{assume (as ++ common)}"]
     | .error e => rows := rows ++ [rowT r "" "const_write" "unknown" "" e]
@@ -544,11 +599,11 @@ def proofPart (r0 : Req) (group : List Req) (sp : Option (Nat × List (Nat × Na
         rows := rows ++ [rowT r "" "float_int" "proved" s!"{n}.float_int" s!"the result of a conversion that does not fit is thrown away before anything depends on it{assume common}"]
       else rows := rows ++ [rowT r (hexN (4 * i)) "float_int" "unknown" "" "the range of the converted number is not known"]
     match livePlan r rd.c seen (lost rd.c fixes (· == .sp)) with
-    | .ok L =>
+    | .ok (L, os, as) =>
       let ptr := r.ret == "p"
-      K := { K with live := some (L, ptr) }
-      ths := ths ++ s!"theorem {n}.dangling {hyp} : Alive W {L} {ptr} t := {use "alive" " (fun _ _ k => kind_live k rfl)"}\n" ++ ax "dangling" ++ "\n"
-      rows := rows ++ [rowT r "" "dangling" "proved" s!"{n}.dangling" s!"no access below the stack pointer, and no address of a local variable leaves the function by a result or a store{assume ((if L.isEmpty then [] else ["loaded_alive"]) ++ common)}"]
+      K := { K with live := some (rd.c.D, L, os, ptr) }
+      ths := ths ++ s!"theorem {n}.dangling {hyp} : Alive W {rd.c.D} {L} {origins os} {ptr} t := {use "alive" " (fun _ _ k => kind_live k rfl)"}\n" ++ ax "dangling" ++ "\n"
+      rows := rows ++ [rowT r "" "dangling" "proved" s!"{n}.dangling" s!"no access below the stack pointer, and no address of a local variable leaves the function by a result or a store{assume ((if L.isEmpty then [] else ["loaded_alive"]) ++ as ++ common)}"]
     | .error e => rows := rows ++ [rowT r "" "dangling" "unknown" "" e]
     let mut more := nest ++ fits
     if sp.isNone && !flat && (r.callees.any fun c => printers.any (·.1 == c.name)) then
@@ -560,10 +615,11 @@ def proofPart (r0 : Req) (group : List Req) (sp : Option (Nat × List (Nat × Na
         let inv := rd.fix.inv.map fun (h, A) => (h, A, ((ms.find? (·.1 == h)).map (·.2)).getD 0)
         let l := ps.map fun (i, fx, k, o, tx) => printOf i fx k o tx
         let fuel := 2 * r.code.length + 50
-        if checkG rd.c m0 inv (printChk l) (nextS rd.c.code) leM fuel then
+        let os := textsOf rd.c seen l
+        if checkG rd.c m0 inv (printChk l os) (nextS rd.c.code) leM fuel then
           let lt := list (fun (i, fx, k, o, tx) => s!"printOf {i} {fx} {k} {int o} {quoted tx}") ps
-          more := more ++ s!"def {n}.prints : List Print := {lt}\n\ndef {n}.sets : List (Nat × Ub.St × Nat) :=\n  {list (fun (h, A, m) => s!"({h}, {stT A}, {m})") inv}\n\ntheorem {n}.printWalk : checkG {n}.cfg {m0} {n}.sets (printChk {n}.prints) (nextS {n}.cfg.code) leM {fuel} = true := by kernel_rfl\n\ntheorem {n}.format \{W : World} (h : Starts {n}.cfg W) \{t : State} \{m : Nat} (hg : GoesG {n}.cfg W {m0} nextM t m) : Printed W {n}.prints t m := printed {n}.printWalk h hg\n" ++ ax "format" ++ "\n"
-          rows := rows ++ [rowT r "" "format" "proved" s!"{n}.format" s!"every register that a format string reads was set, and every text is an address{assume ("contract:printf" :: common)}"]
+          more := more ++ s!"def {n}.prints : List Print := {lt}\n\ndef {n}.texts : List (Root × Int × Int) := {origins os}\n\ndef {n}.sets : List (Nat × Ub.St × Nat) :=\n  {list (fun (h, A, m) => s!"({h}, {stT A}, {m})") inv}\n\ntheorem {n}.printWalk : checkG {n}.cfg {m0} {n}.sets (printChk {n}.prints {n}.texts) (nextS {n}.cfg.code) leM {fuel} = true := by kernel_rfl\n\ntheorem {n}.format \{W : World} (h : Starts {n}.cfg W) \{t : State} \{m : Nat} (hg : GoesG {n}.cfg W {m0} nextM t m) : Printed W {n}.prints {n}.texts t m := printed {n}.printWalk h hg\n" ++ ax "format" ++ "\n"
+          rows := rows ++ [rowT r "" "format" "proved" s!"{n}.format" s!"every register that a format string reads was set, and every text is an address{assume ("contract:printf" :: strays r rd.c os "made_in_bounds" ++ common)}"]
         else rows := rows ++ [rowT r "" "format" "unknown" "" "a register that the format string reads may not be set, or a text argument is no known address"]
     let mk0 := makersOf r
     let mut slow := ""
@@ -573,12 +629,13 @@ def proofPart (r0 : Req) (group : List Req) (sp : Option (Nat × List (Nat × Na
       let cps := copiesOf r
       let mk := mk0 ++ cps
       let mt := list (fun (i, m) => s!"({i}, {match m with | .fresh => ".fresh" | .zero => ".zero" | .grow => ".grow" | .copy => ".copy"})") mk
-      let claim := s!"theorem {n}.heap_unwritten \{W : World} (h : Starts {n}.cfg W) \{t : State} \{g : Hp} (hg : GoesG {n}.cfg W Hp.all (nextH W.base {n}.makers) t g) :\n    ∀ x, x ∈ touches t → x.st = false → Apart W {n}.cfg x.a ∨ ∀ j, j < x.len → g.wr (x.a + BitVec.ofNat 64 j) = true :="
-      let row := rowT r "" "heap_unwritten" "proved" s!"{n}.heap_unwritten" s!"every byte that is read from a new block was written before{assume ("contract:malloc" :: (if cps.isEmpty then [] else ["contract:memcpy"]) ++ common)}"
+      let claim (os : List (Root × Int × Int)) : String := s!"theorem {n}.heap_unwritten \{W : World} (h : Starts {n}.cfg W) \{t : State} \{g : Hp} (hg : GoesG {n}.cfg W Hp.all (nextH W.base {n}.makers) t g) :\n    ∀ x, x ∈ touches t → x.st = false → Apart W {n}.cfg {origins os} x ∨ ∀ j, j < x.len → g.wr (x.a + BitVec.ofNat 64 j) = true :="
+      let row (os : List (Root × Int × Int)) : String := rowT r "" "heap_unwritten" "proved" s!"{n}.heap_unwritten" s!"every byte that is read from a new block was written before{assume ("contract:malloc" :: (if cps.isEmpty then [] else ["contract:memcpy"]) ++ strays r rd.c os ++ common)}"
+      let os := readsOf rd.c mk
       let whole := mk0.length == calls.length
-      if whole && checkG rd.c (([], none) : HA) [] (heapChk rd.c mk) (nextAH rd.c mk) (fun a b => a == b) fuel && handed r rd.c mk then
-        more := more ++ s!"def {n}.makers : List (Nat × Maker) := {mt}\n\ntheorem {n}.heapWalk : checkG {n}.cfg (([], none) : HA) [] (heapChk {n}.cfg {n}.makers) (nextAH {n}.cfg {n}.makers) (fun a b => a == b) {fuel} = true := by kernel_rfl\n\n{claim}\n  heap_read {n}.heapWalk heap_chk (by kernel_rfl) h hg\n{ax "heap_unwritten"}\n"
-        rows := rows ++ [row]
+      if whole && checkG rd.c (([], none) : HA) [] (heapChk rd.c mk os) (nextAH rd.c mk) (fun a b => a == b) fuel && handed r rd.c mk then
+        more := more ++ s!"def {n}.makers : List (Nat × Maker) := {mt}\n\ntheorem {n}.heapWalk : checkG {n}.cfg (([], none) : HA) [] (heapChk {n}.cfg {n}.makers {origins os}) (nextAH {n}.cfg {n}.makers) (fun a b => a == b) {fuel} = true := by kernel_rfl\n\n{claim os}\n  heap_read {n}.heapWalk heap_chk (by kernel_rfl) h hg\n{ax "heap_unwritten"}\n"
+        rows := rows ++ [row os]
       else
         let ks := ((Find.consts r.code).filterMap fun k => if 0 < k ∧ k < 256 then some k.toNat else none).eraseDups.toArray.qsort (· < ·)
         let mut done := false
@@ -587,18 +644,19 @@ def proofPart (r0 : Req) (group : List Req) (sp : Option (Nat × List (Nat × Na
             for k in ks do
               if !done then
                 let ps := (List.range (k + 1)).map (fun j => (j, j)) ++ [(k + 1, 4294967295)]
-                if ps.reverse.all fun p => heapOne rd.c reg mk fuel p && handed r (bounded rd.c reg p.1 p.2) mk then
+                let os := hull (ps.flatMap fun p => readsOf (bounded rd.c reg p.1 p.2) mk)
+                if ps.reverse.all fun p => heapOne rd.c reg mk os fuel p && handed r (bounded rd.c reg p.1 p.2) mk then
                   done := true
                   let parts := ps.map fun q => [q]
                   let pt (l : List (Nat × Nat)) : String := list (fun (a, b) => s!"({a}, {b})") l
-                  let one := s!"allOf (heapOne {n}.cfg {reg} {n}.makers {fuel})"
+                  let one := s!"allOf (heapOne {n}.cfg {reg} {n}.makers {origins os} {fuel})"
                   let steps := String.join (parts.zipIdx.map fun (l, j) => s!"theorem {n}.heap{j} : {one} {pt l} = true := by kernel_rfl\n")
                   let all := (parts.zipIdx.reverse.foldl (fun (a : Option String) (_, j) => some (match a with | none => s!"{n}.heap{j}" | some t => s!"all_two {n}.heap{j} ({t})")) none).getD ""
                   let pl := (parts.reverse.foldl (fun (a : Option String) l => some (match a with | none => pt l | some t => s!"{pt l} ++ ({t})")) none).getD "[]"
-                  slow := s!"def {n}.cfg : Cfg :=\n  {cfg rd.c}\n\ndef {n}.makers : List (Nat × Maker) := {mt}\n\n{steps}\ntheorem {n}.heapWalk : {one} ({pl}) = true := {all}\n\n{claim}\n  heap_split (by kernel_rfl) {n}.heapWalk (by kernel_rfl) h hg\n{ax "heap_unwritten"}\n"
-                  rows := rows ++ [row]
+                  slow := s!"def {n}.cfg : Cfg :=\n  {cfg rd.c}\n\ndef {n}.makers : List (Nat × Maker) := {mt}\n\n{steps}\ntheorem {n}.heapWalk : {one} ({pl}) = true := {all}\n\n{claim os}\n  heap_split (by kernel_rfl) {n}.heapWalk (by kernel_rfl) h hg\n{ax "heap_unwritten"}\n"
+                  rows := rows ++ [row os]
         if !done then rows := rows ++ [rowT r "" "heap_unwritten" "unknown" "" "a byte that is read from a new block may not be written"]
-    let kt := s!"\{ stack := {K.stack}, align := {K.align}, store := {opt (list fun (t, lo, hi) => s!"({root t}, {int lo}, {int hi})") K.store}, conv := {K.conv}, live := {opt (fun (L, p) => s!"({L}, {p})") K.live} }"
+    let kt := s!"\{ stack := {K.stack}, align := {K.align}, store := {opt origins K.store}, conv := {K.conv}, live := {opt (fun (D, L, os, p) => s!"({D}, {L}, {origins os}, {p})") K.live} }"
     let fuel := if flat then 4100 else 2 * r.code.length + 50
     let invT (nm : String) (l : List (Nat × St)) : String := s!"def {nm} : List (Nat × Ub.St) :=\n  {list (fun (h, A) => s!"({h}, {stT A})") l}\n\n"
     let kinds := s!"def {n}.kinds : Kinds := {kt}\n\n"

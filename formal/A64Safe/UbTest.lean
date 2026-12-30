@@ -47,9 +47,49 @@ example : sees (plain [nop, ret]) { conv := true } = true := by kernel_rfl
 
 def leaks : Cfg := plain [0xd10083ff#32, 0x910003e0#32, 0x910083ff#32, ret] 32
 
-example : sees leaks { live := some ([], false) } = true := by kernel_rfl
-example : sees leaks { live := some ([], true) } = false := by kernel_rfl
-example : sees (plain [0x385f83e2#32, ret] 32) { live := some ([], false) } = false := by kernel_rfl
+example : sees leaks { live := some (32, [], [], false) } = true := by kernel_rfl
+example : sees leaks { live := some (32, [], [], true) } = false := by kernel_rfl
+example : sees (plain [0x385f83e2#32, ret] 32) { live := some (32, [], [], false) } = false := by kernel_rfl
+example : sees leaks { live := some (32, [], [(.sp, -32, 0), (.num, 0, 4294967295), (.dat 2, 0, 0)], true) } = false := by kernel_rfl
+
+def gives (l : List (BitVec 32)) : Cfg := { plain l with ptrs := [0] }
+
+example : sees (gives [ret]) { live := some (0, [], [(.dat 2, 0, 0)], true) } = true := by kernel_rfl
+example : sees (gives [ret]) { live := some (0, [], [], true) } = false := by kernel_rfl
+example : sees (gives [0x91001000#32, ret]) { live := some (0, [], [(.dat 2, 0, 0)], true) } = false := by kernel_rfl
+
+def lets (to : BitVec 32) (keep : BitVec 32 := 0x910003e1#32) : Cfg := { plain [0xd10083ff#32, keep, to, 0x910083ff#32, ret] 32 with ptrs := [0] }
+
+example : sees (lets 0xf90007e1#32) { live := some (32, [], [], false) } = true := by kernel_rfl
+example : sees (lets 0xf90007e1#32) { live := some (16, [], [], false) } = false := by kernel_rfl
+example : sees (lets 0xf9000001#32) { live := some (32, [], [(.sp, -32, 0), (.dat 2, 0, 0)], false) } = false := by kernel_rfl
+example : sees (lets 0xf9000001#32 0xaa0003e1#32) { live := some (32, [], [(.sp, -32, 0), (.dat 2, 0, 0)], false) } = true := by kernel_rfl
+
+theorem far_off {W : World} {t : State} (h1 : W.R (.dat 2) = 4096) (h2 : W.R .sp = 8192) : ¬ NotOwn W [] [(.dat 2, 0, 0)] t (spAt W.R (-16)) := by
+  rintro (⟨_, h, _⟩ | ⟨o, h, _, k, h3, h4, h5⟩)
+  · cases h
+  · obtain rfl := List.mem_singleton.mp h
+    have e : k = 0 := by have h3 : (0 : Int) ≤ k := h3; have h4 : k ≤ (0 : Int) := h4; omega
+    subst e
+    unfold spAt at h5
+    rw [h1, h2] at h5
+    exact absurd h5 (by decide)
+
+theorem not_apart {W : World} {c : Cfg} (h1 : W.R (.dat 2) = 4096) : ¬ Apart W c [(.dat 2, 0, 4)] ⟨8192#64, 4, 4, false⟩ := by
+  rintro ⟨o, h, _, _, k, h3, h4, h5⟩
+  obtain rfl := List.mem_singleton.mp h
+  have e : k = 0 := by have h3 : (0 : Int) ≤ k := h3; have h4 : k + 4 ≤ (4 : Int) := h4; omega
+  subst e
+  rw [h1] at h5
+  exact absurd h5 (by decide)
+
+theorem five {W : World} (h1 : W.R (.dat 2) = 4096) : ¬ Pointer W.R [(.dat 2, 0, 0)] 5#64 := by
+  rintro ⟨o, h, _, k, h3, h4, h5⟩
+  obtain rfl := List.mem_singleton.mp h
+  have e : k = 0 := by have h3 : (0 : Int) ≤ k := h3; have h4 : k ≤ (0 : Int) := h4; omega
+  subst e
+  rw [h1] at h5
+  exact absurd h5 (by decide)
 
 def down (guard step : BitVec 32) : Cfg :=
   { code := ws [0xd10043ff#32, 0xf90003fe#32, 0x7101001f#32, guard, 0x34000060#32, step] ++ [.call 0] ++ ws [nop, nop, 0xf94003fe#32, 0x910043ff#32, ret], D := 16 }
@@ -87,7 +127,7 @@ def block : Cfg := { code := ws [0xd2800080#32] ++ [.call 0] ++ ws [0xb4000040#3
 
 def filled (m : Maker) (l : List (BitVec 32)) : Bool :=
   let c := { block with code := ws [0xd2800080#32] ++ [.call 0] ++ ws l }
-  checkG c (([], none) : HA) [] (heapChk c [(1, m)]) (nextAH c [(1, m)]) (fun a b => a == b) 50
+  checkG c (([], none) : HA) [] (heapChk c [(1, m)] []) (nextAH c [(1, m)]) (fun a b => a == b) 50
 
 example : filled .fresh [0xb4000040#32, 0xb9400000#32, ret] = false := by kernel_rfl
 example : filled .zero [0xb4000040#32, 0xb9400000#32, ret] = true := by kernel_rfl
@@ -95,14 +135,33 @@ example : filled .fresh [0xb4000040#32, 0xb900001f#32, ret] = true := by kernel_
 
 def copied (m : Maker) (size : BitVec 32) : Bool :=
   let c := { block with code := ws [0xd2800080#32] ++ [.call 0] ++ ws [0xb40000a0#32, size, nop] ++ [.call 1] ++ ws [nop, ret] }
-  checkG c (([], none) : HA) [] (fun i A a => heapChk c [(1, .fresh), (5, m)] i A a && (i != 6 || a.1.all Blk.full)) (nextAH c [(1, .fresh), (5, m)]) (fun a b => a == b) 50
+  checkG c (([], none) : HA) [] (fun i A a => heapChk c [(1, .fresh), (5, m)] [] i A a && (i != 6 || a.1.all Blk.full)) (nextAH c [(1, .fresh), (5, m)]) (fun a b => a == b) 50
 
 example : copied .copy 0xd2800082#32 = true := by kernel_rfl
 example : copied .copy 0xd2800062#32 = false := by kernel_rfl
 example : copied .copy nop = false := by kernel_rfl
 
-example : allOf (heapOne frame 1 [] 50) [(0, 0), (1, 4294967295)] = true := by kernel_rfl
-example : allOf (heapOne block 1 [(1, .fresh)] 50) [(0, 0)] = false := by kernel_rfl
+example : allOf (heapOne frame 1 [] [] 50) [(0, 0), (1, 4294967295)] = true := by kernel_rfl
+example : allOf (heapOne block 1 [(1, .fresh)] [] 50) [(0, 0)] = false := by kernel_rfl
+
+def rests (os : List (Root × Int × Int)) : List String := Row.strays default (plain [ret] 32) os
+
+#guard rests [(.dat 2, 0, 0), (.sp, -32, 0), (.num, 5, 5)] == []
+#guard rests [(.dat 2, 0, 4)] == ["in_bounds"]
+#guard rests [(.sp, -40, 0)] == ["in_bounds"]
+#guard rests [(.dat 4, 0, 4)] == ["in_bounds"]
+#guard rests [(.num, 0, 5)] == ["stack:high"]
+#guard Row.pointed { plain [ret] with ptrs := [0] } (.dat 2) && !Row.pointed { plain [ret] with ptrs := [0] } (.dat 6)
+
+def beside (load : BitVec 32) (os : List (Root × Int × Int)) : Bool :=
+  let c : Cfg := { block with code := ws [0xaa0003f3#32, 0xd2800080#32] ++ [.call 0] ++ ws [load, ret], news := [(2, 100001)], ptrs := [0] }
+  checkG c (([], none) : HA) [] (heapChk c [(2, .fresh)] os) (nextAH c [(2, .fresh)]) (fun a b => a == b) 50
+
+example : beside 0xb9400260#32 [(.dat 2, 0, 4)] = true := by kernel_rfl
+example : beside 0xb9400260#32 [] = false := by kernel_rfl
+example : beside 0xb9400260#32 [(.dat 2, 0, 3)] = false := by kernel_rfl
+example : beside 0xb9400660#32 [(.dat 2, 0, 4)] = false := by kernel_rfl
+example : beside 0xb9400000#32 [(.dat 2, 0, 4), (.dat 400004, 0, 4)] = false := by kernel_rfl
 
 def fits (l : List (BitVec 32)) : Bool :=
   let c := plain l
@@ -134,9 +193,9 @@ example : fitsF .f64 32 false (ordF .f64 0xbff0000000000000#64) 0 = false := by 
 example : fitsF .f32 64 false 0 (ordF .f32 0x5f7fffff#64) = true := by kernel_rfl
 example : fitsF .f32 64 false 0 (ordF .f32 0x5f800000#64) = false := by kernel_rfl
 
-def says (text : String) (l : List Slot) : Bool :=
+def says (text : String) (l : List Slot) (os : List (Root × Int × Int) := [(.dat 4, 0, 0)]) : Bool :=
   let c : Cfg := { code := [.page 0#5 0, .addLo 0#5 0#5 0] ++ l ++ [.call 1, .word ret], D := 0 }
-  checkG c 0 [] (printChk [printOf (l.length + 2) 0 0 0 text]) (nextS c.code) leM 50
+  checkG c 0 [] (printChk [printOf (l.length + 2) 0 0 0 text] os) (nextS c.code) leM 50
 
 example : says "%d" [.word 0x52800021#32] = true := by kernel_rfl
 example : says "%d" [.word nop] = false := by kernel_rfl
@@ -144,6 +203,8 @@ example : says "%d %d" [.word 0x52800021#32] = false := by kernel_rfl
 example : says "%d %lu" [.word 0x52800021#32, .word 0xd2800042#32] = true := by kernel_rfl
 example : says "%s" [.page 1#5 1, .addLo 1#5 1#5 1] = true := by kernel_rfl
 example : says "%s" [.page 1#5 1] = false := by kernel_rfl
+example : says "%s" [.page 1#5 1, .addLo 1#5 1#5 1] [] = false := by kernel_rfl
+example : says "%s" [.word 0x528000a1#32] [(.num, 5, 5)] = false := by kernel_rfl
 
 def minus (compare jump sub : BitVec 32) : Bool :=
   fits [compare, jump, sub, 0xd2de2000#32, 0xf2e816c0#32, 0x9e67001f#32, 0x1e7f2010#32, 0x54000045#32, 0x1e790000#32, ret]
@@ -214,6 +275,9 @@ end A64Safe.Ub.Test
 #print axioms A64Safe.Ub.printed
 #print axioms A64Safe.Ub.heap_read
 #print axioms A64Safe.Ub.heap_split
+#print axioms A64Safe.Ub.Test.far_off
+#print axioms A64Safe.Ub.Test.not_apart
+#print axioms A64Safe.Ub.Test.five
 #print axioms A64Safe.Ub.nest_stack
 #print axioms A64Safe.Ub.split_ok
 #print axioms A64Safe.Ub.class_ok

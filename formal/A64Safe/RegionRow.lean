@@ -394,7 +394,7 @@ def regions (line : String) : List String × String :=
         match ks.find? fun (_, _, k) => !(k.term && k.left.isEmpty) with
         | some (_, _, k) => (more ++ open_ "outside" "the accesses stay inside, the rest is open" :: All.rows f (.ok k), "")
         | none =>
-          if ks.any fun (_, _, k) => !k.asm.cross.isEmpty || !k.asm.near.isEmpty || !k.lost.isEmpty then (more ++ [open_ "outside" "an index into an own array, beside a buffer with an end pointer"], "") else
+          if ks.any fun (_, _, k) => !k.asm.cross.isEmpty || !k.asm.near.isEmpty || !k.lost.isEmpty || !k.astray.isEmpty || !k.loan.isEmpty then (more ++ [open_ "outside" "an index into an own array, beside a buffer with an end pointer"], "") else
           let ptrs := ", ".intercalate (x.w.regs.map fun g => s!"a{g.j}")
           (more ++ [s!"{f}\t\toutside\topen\t{f}.regions\tno access outside the buffers{once}; assumes of {ptrs}: mapped for the whole length, not past the end of the address space, apart from the function's frame and code{endText x}{cpuNote x.l}",
             s!"{f}\t\twhole\topen\t{f}.settled\tevery run ends, no division by 0, no smallest number divided by -1, every shift amount below its width, accesses to the own frame area stay inside and read only what was written, under the assumptions of the row outside{once}"],

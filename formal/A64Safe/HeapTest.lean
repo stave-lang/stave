@@ -112,6 +112,15 @@ theorem wrong_div (a b : BitVec 32) (k : Prop) (h : b = 0#32) : ¬ trapB .udiv a
 #guard !HeapRow.isMine "fn f x 1 t1 1 !malloc d65f03c0"
 #guard HeapRow.isMine "fn f x 2 B:4:0:1:0 w 0 d65f03c0"
 
+def parts (ks : List HeapRow.Kind) (shapes : List Shape := []) : Bool := HeapRow.apartOf { args := ks.map ((.x, ·)), shapes := shapes }
+
+#guard parts [.obj 0 false, .buf { c := 8 } false] [⟨16, [], [⟨0, false, ⟨8, [], []⟩⟩], true, false⟩]
+#guard parts [.buf { c := 8 } false, .buf { c := 8 } false]
+#guard parts [.obj 0 false] [⟨16, [], [⟨0, false, ⟨8, [], []⟩⟩], true, false⟩]
+#guard parts [.obj 0 false] [one]
+#guard !parts [.buf { c := 8 } false, .word]
+#guard !parts [.obj 0 false] [⟨16, [], [], true, false⟩]
+
 #print axioms wrong_link
 #print axioms wrong_twice
 #print axioms wrong_new

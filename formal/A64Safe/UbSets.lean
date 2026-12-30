@@ -184,36 +184,23 @@ structure Print where
   texts : List Nat
   deriving Repr, Inhabited, DecidableEq
 
-def Pointer (R : Roots) (v : BitVec 64) : Prop := (∃ d : Int, -big ≤ d ∧ d ≤ big ∧ v = spAt R d) ∨ ∃ (k : Nat) (d : Int), -big ≤ d ∧ d ≤ big ∧ v = BitVec.ofInt 64 (R (.dat k) + d)
+def Pointer (R : Roots) (os : List (Root × Int × Int)) (v : BitVec 64) : Prop := ∃ o, o ∈ os ∧ o.1 ≠ .num ∧ From R o v
 
-def Printed (W : World) (l : List Print) (t : State) (m : Nat) : Prop :=
-  ∀ p, p ∈ l → t.pc = pcOf W.base p.i → gpr t p.fx = BitVec.ofInt 64 ((W.data p.k).toNat + p.o) ∧ (∀ r, p.need.testBit r = true → m.testBit r = true) ∧ ∀ r, r ∈ p.texts → Pointer W.R (gpr t r)
+def Printed (W : World) (l : List Print) (os : List (Root × Int × Int)) (t : State) (m : Nat) : Prop :=
+  ∀ p, p ∈ l → t.pc = pcOf W.base p.i → gpr t p.fx = BitVec.ofInt 64 ((W.data p.k).toNat + p.o) ∧ (∀ r, p.need.testBit r = true → m.testBit r = true) ∧ ∀ r, r ∈ p.texts → Pointer W.R os (gpr t r)
 
-def pointA (a : AV) : Bool := (match a.root with | .num => false | .dat k => k % 4 != 1 | .sp => true) && decide (-big ≤ a.lo ∧ a.hi ≤ big)
+def pointA (os : List (Root × Int × Int)) (a : AV) : Bool := os.any fun o => decide (o.1 = a.root ∧ o.1 ≠ .num ∧ o.2.1 ≤ a.lo ∧ a.hi ≤ o.2.2)
 
-def printChk (l : List Print) (i : Nat) (A : St) (m : Nat) : Bool :=
-  l.all fun p => (p.i != i && decide (p.i < 4294967296)) || (at_ A.x p.fx == ⟨symR p.k, p.o, p.o, (at_ A.x p.fx).m, (at_ A.x p.fx).r⟩ && decide (p.fx < 31) && leM m p.need && p.texts.all fun r => decide (r < 31) && pointA (at_ A.x r))
+def printChk (l : List Print) (os : List (Root × Int × Int)) (i : Nat) (A : St) (m : Nat) : Bool :=
+  l.all fun p => (p.i != i && decide (p.i < 4294967296)) || (at_ A.x p.fx == ⟨symR p.k, p.o, p.o, (at_ A.x p.fx).m, (at_ A.x p.fx).r⟩ && decide (p.fx < 31) && leM m p.need && p.texts.all fun r => decide (r < 31) && pointA os (at_ A.x r))
 
-theorem pointA_ok {R : Roots} {a : AV} {v : BitVec 64} (h : pointA a = true) (ha : a.Has R v) : Pointer R v := by
-  unfold pointA at h
-  rw [Bool.and_eq_true] at h
-  have h2 := of_decide_eq_true h.2
-  cases hr : a.root with
-  | num => rw [hr] at h; cases h.1
-  | sp =>
-    obtain ⟨d, h3, h4, h5⟩ := own_at ha hr
-    exact Or.inl ⟨d, by omega, by omega, h5⟩
-  | dat k =>
-    obtain ⟨o, h3, h4, _, h5⟩ := ha
-    rw [hr] at h5
-    refine Or.inr ⟨k, o, by omega, by omega, ?_⟩
-    apply BitVec.eq_of_toNat_eq
-    rw [BitVec.toNat_ofInt]
-    have := v.isLt
-    omega
+theorem pointA_ok {R : Roots} {os : List (Root × Int × Int)} {a : AV} {v : BitVec 64} (h : pointA os a = true) (ha : a.Has R v) : Pointer R os v := by
+  obtain ⟨o, h1, h2⟩ := List.any_eq_true.mp h
+  obtain ⟨e, n, l, u⟩ := of_decide_eq_true h2
+  exact ⟨o, h1, n, from_ok ha e l u⟩
 
-theorem printed {c : Cfg} {m0 : Nat} {inv : List (Nat × St × Nat)} {fuel : Nat} {l : List Print} (hc : checkG c m0 inv (printChk l) (nextS c.code) leM fuel = true)
-    {W : World} (h : Starts c W) {t : State} {m : Nat} (hg : GoesG c W m0 nextM t m) : Printed W l t m := by
+theorem printed {c : Cfg} {m0 : Nat} {inv : List (Nat × St × Nat)} {fuel : Nat} {l : List Print} {os : List (Root × Int × Int)} (hc : checkG c m0 inv (printChk l os) (nextS c.code) leM fuel = true)
+    {W : World} (h : Starts c W) {t : State} {m : Nat} (hg : GoesG c W m0 nextM t m) : Printed W l os t m := by
   have hlen : c.code.length < 4294967296 := by
     unfold checkG at hc
     rw [Bool.and_eq_true, Bool.and_eq_true] at hc

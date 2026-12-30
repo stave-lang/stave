@@ -77,6 +77,7 @@ import Leaf.CloseSetDuo
 import Wasm
 import WasmLeaf
 import A64Run
+import A64Run.KnowMeet
 import A64Stave
 import A64Stave.Test.All
 import A64Safe
@@ -390,6 +391,7 @@ def requiredTheorems : List Name :=
    `A64Run.lift_ok_ro,
    `A64Run.run_ok_ro,
    `A64Run.check_of,
+   `A64Run.ocheck_ok,
    `A64Run.meets_ok,
    `A64Run.meets_ok_ro,
    `A64Safe.fine_const_g,
@@ -425,6 +427,7 @@ def requiredTheorems : List Name :=
    `A64Safe.ends_within_of,
    `A64Safe.shows_of,
    `A64Run.calls_out,
+   `A64Run.can_met,
    `A64Run.calls_plain,
    `A64Run.calls_out_g,
    `A64Run.calls_plain_g,
@@ -501,6 +504,7 @@ def requiredTheorems : List Name :=
    `A64Safe.All.whole_ask,
    `A64Safe.All.whole_plain_g,
    `A64Safe.All.whole_ask_g,
+   `A64Safe.All.meets_of,
    `A64Safe.SafeOr.back,
    `A64Safe.All.settles_or,
    `A64Safe.All.whole_ask_or,
@@ -537,6 +541,10 @@ def requiredTheorems : List Name :=
    `A64Safe.Pass.gets_next,
    `A64Safe.Pass.safe_next,
    `A64Safe.Pass.quiet_of,
+   `A64Safe.Pass.keeps_all,
+   `A64Safe.Pass.lends_to,
+   `A64Safe.Pass.checkG_of,
+   `A64Safe.Pass.gets_none,
    `A64Safe.Heap.outside_once_h,
    `A64Safe.Heap.outside_ask_once_h,
    `A64Safe.Heap.whole_once_h,
@@ -572,6 +580,9 @@ def requiredTheorems : List Name :=
    `A64Safe.Excl.settles,
    `A64Safe.Excl.settles_or,
    `A64Safe.Excl.whole_ask_g,
+   `A64Safe.Excl.whole_ask,
+   `A64Safe.Excl.fine_ask_g,
+   `A64Safe.Excl.gets_tried,
    `A64Safe.Excl.fine_live_g,
    `A64Run.calls_late_t,
    `A64Run.gotLo_step,
@@ -580,6 +591,8 @@ def requiredTheorems : List Name :=
    `A64Safe.Var.free_inside,
    `A64Safe.Var.free_whole,
    `A64Safe.Var.own_only,
+   `A64Safe.Var.late_word,
+   `A64Safe.Var.high_half,
    `A64Safe.Lent.ok_of,
    `A64Safe.nat_band,
    `A64Safe.maskR_on,
@@ -588,6 +601,7 @@ def requiredTheorems : List Name :=
    `A64Safe.Give.nest_told,
    `A64Safe.Give.told_gives,
    `A64Safe.Fill.fills,
+   `A64Safe.Fill.all_obey,
    `A64Safe.Fill.obeys_sure,
    `A64Safe.Fill.Vouched.mono,
    `A64Safe.Fill.Vouched.writes,
@@ -612,6 +626,7 @@ def requiredTheorems : List Name :=
    `A64Safe.Ub.heap_read,
    `A64Safe.Ub.heap_split,
    `A64Safe.Ub.nest_stack,
+   `A64Safe.Ub.nestAll_of,
    `A64Safe.Ub.split_ok,
    `A64Safe.Ub.class_ok,
    `A64Safe.Mach.next_ok,

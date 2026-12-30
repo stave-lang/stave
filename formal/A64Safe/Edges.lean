@@ -11,13 +11,18 @@ structure Edge where
   size : Nat
   use : Option Nat := none
   read : Nat := 0
+  arg : Option Nat := none
   deriving Repr, BEq
 
 def edgesOf (raw : List String) : List Edge :=
   (raw.filter isEdge).filterMap fun s =>
     if s == "&*" then some { below := 0, size := 0 } else
     let t := (s.drop 1).toString
-    match ((if t.startsWith "=" then (t.drop 1).toString else t).splitOn ":").map (·.toNat?) with
+    if t.startsWith "@" then match ((t.drop 1).toString.splitOn ":").map (·.toNat?) with
+      | [some pc, some k, some a, some n] => some { below := a, size := n, use := some pc, arg := some k }
+      | [some pc, some k, some a, some n, some r] => some { below := a, size := n, use := some pc, read := r, arg := some k }
+      | _ => none
+    else match ((if t.startsWith "=" then (t.drop 1).toString else t).splitOn ":").map (·.toNat?) with
     | [some a, some n] => some { below := a, size := n }
     | [some pc, some a, some n] => some { below := a, size := n, use := some pc }
     | [some pc, some a, some n, some r] => some { below := a, size := n, use := some pc, read := r }
@@ -32,7 +37,7 @@ def oddsOf (raw : List String) : List Nat :=
     | ["-", pc] => pc.toNat?
     | _ => none
 
-def oddText : String := "an access to the own frame beside an own array, and neither the debug information nor the source line shows which variable it starts from: a spilled value, or a constant index past the array"
+def oddText : String := "an access to the own frame in a function with an array or with a variable whose address is taken, and neither the debug information nor the source line shows which variable it starts from: a spilled value, or a place past the variable"
 
 def startsIn (r : Rng) (all : List Site) (pc : Nat) : Bool := (all.filter (·.pc == pc)).all fun p => r.1 ≤ p.base && p.base < r.2
 
@@ -55,11 +60,20 @@ def spot (u : Fn) (e : Edge) : Option Rng :=
 
 def homes (u : Fn) (es : List Edge) : List Rng := ((places es).filterMap (spot u)).eraseDups
 
-def used (es : List Edge) (pc : Nat) : Option Edge := es.find? (·.use == some pc)
+def used (es : List Edge) (pc : Nat) : Option Edge := es.find? fun e => e.use == some pc && e.arg.isNone
 
 def held (u : Fn) (es : List Edge) (p : Site) : Bool := match used es p.pc with
   | some e => decide (e.below ≤ u.sig.depth ∧ u.sig.depth - e.below ≤ u.lo + p.lo ∧ u.lo + p.hi ≤ u.sig.depth - e.below + e.size)
   | none => false
+
+def lies (u : Fn) (e : Edge) (r : Rng) : Bool := decide (r.1 < r.2 ∧ e.below ≤ u.sig.depth ∧ u.sig.depth - e.below ≤ u.lo + r.1 ∧ u.lo + r.2 ≤ u.sig.depth - e.below + e.size)
+
+def given (u : Fn) (es : List Edge) (pc k : Nat) (r : Rng) : Bool :=
+  let l := es.filter fun e => e.use == some pc && e.arg == some k
+  !l.isEmpty && l.all (lies u · r)
+
+def lentText (k : Nat) (r : Option Rng) : String :=
+  s!"a callee gets the address of a place in the own frame as argument {k}, and nothing shows that {match r with | some r => s!"bytes {r.1} to {r.2 - 1} of the frame area, which its contract asks for," | none => "the bytes that its contract asks for, whose place or number is not fixed,"} lie in the variable that the address starts from"
 
 def strays (u : Fn) (es : List Edge) (all : List Site) : List Nat :=
   if armed es then ((all.filter fun p => p.fixed && !held u es p).map (·.pc)).eraseDups else []

@@ -66,6 +66,7 @@ def program():
 class Asked:
     def __init__(self, d, args, calls=()):
         self.said, self.calls = {objects.place(d): (d, args, 'u32')}, list(calls)
+        self.objects = {d.path: SimpleNamespace(elf=SimpleNamespace(jumps={}))}
 
     def linked(self, name):
         raise objects.Refused(name)

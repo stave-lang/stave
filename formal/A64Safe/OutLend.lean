@@ -1212,7 +1212,7 @@ theorem lend_own (h : lendOf n as D = some ps) (h0 : ∀ r ∈ symsOf n as D.spa
     · funext x
       rw [patches_at]
       unfold Deal.own
-      have wr_of {p : Span} (hp : p ∈ D.spans) {sz : Nat} {o : BitVec 64} {k f : Nat} (hw : p.write M z (as.map (Given.ev ρ)) a.r = some (.own sz o, k, f)) :
+      have wr_of {p : Span} (hp : p ∈ D.spans) {sz : Nat} {o : BitVec 64} {k f : Nat} (hw : p.write M z (as.map (Given.ev ρ)) (D.back.whole a.r) = some (.own sz o, k, f)) :
           ∃ q ∈ ps, q.wr = true ∧ evx q.e ρ = o ∧ q.len = k ∧ (q.rd = false → f ≥ q.len) := by
         unfold Span.write at hw
         split at hw
@@ -1234,7 +1234,7 @@ theorem lend_own (h : lendOf n as D = some ps) (h0 : ∀ r ∈ symsOf n as D.spa
           · dsimp only at hw
             rw [h5] at hw
             cases hw
-            exact ⟨q, h4 q List.mem_cons_self, by rw [h10]; exact hc.1, h6, h7, fun hr => (h11 hr).2 a.r⟩
+            exact ⟨q, h4 q List.mem_cons_self, by rw [h10]; exact hc.1, h6, h7, fun hr => (h11 hr).2 _⟩
         · cases hw
       cases hf : (D.writes M z (as.map (Given.ev ρ)) a.r).find? (ownHit x) with
       | some t =>
@@ -1277,8 +1277,8 @@ theorem lend_own (h : lendOf n as D = some ps) (h0 : ∀ r ∈ symsOf n as D.spa
         rcases pieceOf_own (ρ := ρ) (M := M) (z := z) h4 with ⟨_, h5⟩ | ⟨q', o, h5, hf', h6, h7, h8, h9, h10, h11, h12⟩
         · cases h5
         · cases h5
-          have h13 : p.write M z (as.map (Given.ev ρ)) a.r = some (.own q.z (o + p.from_ M z (as.map (Given.ev ρ))), p.len M z (as.map (Given.ev ρ)),
-              match p.fill with | some f => f.ev M z (as.map (Given.ev ρ)) a.r | none => p.len M z (as.map (Given.ev ρ))) := by
+          have h13 : p.write M z (as.map (Given.ev ρ)) (D.back.whole a.r) = some (.own q.z (o + p.from_ M z (as.map (Given.ev ρ))), p.len M z (as.map (Given.ev ρ)),
+              match p.fill with | some f => f.ev M z (as.map (Given.ev ρ)) (D.back.whole a.r) | none => p.len M z (as.map (Given.ev ρ))) := by
             unfold Span.write
             rw [← h11, h3.1, h9, h6]
             rfl

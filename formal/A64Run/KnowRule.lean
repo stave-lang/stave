@@ -329,6 +329,11 @@ theorem need_in {D : Deal} (hw : Within n M z m b) (hv : ∀ i, GotAt n b (argAt
     | same i => rfl
     | is w s => rw [hb] at h1; exact (size_in hw hv 0 s h1).1
     | upTo w s => rw [hb] at h1; exact (size_in hw hv 0 s h1).1
+    | between w s s' =>
+      rw [hb] at h1
+      dsimp only at h1 ⊢
+      rw [Bool.and_eq_true] at h1 ⊢
+      exact ⟨(size_in hw hv 0 s h1.1).1, (size_in hw hv 0 s' h1.2).1⟩
     | signed w s => rw [hb] at h1; exact (size_in hw hv 0 s h1).1
     | inside i s => rw [hb] at h1; exact (size_in hw hv 0 s h1).1
     | into i s => rw [hb] at h1; exact (size_in hw hv 0 s h1).1
@@ -516,6 +521,11 @@ theorem back_ok_ev {D : Deal} (hw : Within n M z m b) (hv : ∀ i, GotAt n b (ar
     rw [hb] at h1 hs
     dsimp only at hs ⊢
     rwa [(size_in hw hv 0 s h1).2] at hs
+  | between w s s' =>
+    rw [hb] at h1 hs
+    dsimp only at h1 hs ⊢
+    rw [Bool.and_eq_true] at h1
+    rwa [(size_in hw hv 0 s h1.1).2, (size_in hw hv 0 s' h1.2).2] at hs
   | signed w s =>
     rw [hb] at h1 hs
     dsimp only at hs ⊢
@@ -571,12 +581,11 @@ theorem given_in {D : Deal} (hw : Within n M z m b) (hv : ∀ i, GotAt n b (argA
     rw [(size_in hw hv 0 s h1).2]
   | _ => rfl
 
-theorem write_in {D : Deal} (hw : Within n M z m b) (hv : ∀ i, GotAt n b (argAt vs i) (argAt vs' i)) (h : D.needOk M z vs = true)
-    {r r' x : BitVec 64} (hx : (D.writes m noMem vs' r').any (lentHit x) = true) :
-    (D.writes M z vs r).any (lentHit x) = true ∨ ∃ o, x = b + o ∧ (D.writes M z vs r).any (ownHit o) = true := by
+theorem wrote_in {D : Deal} (hw : Within n M z m b) (hv : ∀ i, GotAt n b (argAt vs i) (argAt vs' i)) (h : D.needOk M z vs = true)
+    {r r' x : BitVec 64} (hx : (D.spans.filterMap fun p => p.write m noMem vs' r').any (lentHit x) = true) :
+    (D.spans.filterMap fun p => p.write M z vs r).any (lentHit x) = true ∨ ∃ o, x = b + o ∧ (D.spans.filterMap fun p => p.write M z vs r).any (ownHit o) = true := by
   unfold Deal.needOk at h
   simp only [Bool.and_eq_true, List.all_eq_true] at h
-  unfold Deal.writes at hx ⊢
   simp only [List.any_eq_true, List.mem_filterMap] at hx
   obtain ⟨w, ⟨p, hp, h1⟩, h2⟩ := hx
   obtain ⟨g1, g2, g3, g4⟩ := span_in hw hv (h.2 p hp).1
@@ -609,6 +618,12 @@ theorem write_in {D : Deal} (hw : Within n M z m b) (hv : ∀ i, GotAt n b (argA
       rwa [show x - (b + o + p.from_ M z vs) = x - b - (o + p.from_ M z vs) by
         simp only [BitVec.sub_eq_add_neg, BitVec.neg_add, BitVec.add_assoc]] at h2
   · cases h1
+
+theorem write_in {D : Deal} (hw : Within n M z m b) (hv : ∀ i, GotAt n b (argAt vs i) (argAt vs' i)) (h : D.needOk M z vs = true)
+    {r r' x : BitVec 64} (hx : (D.writes m noMem vs' r').any (lentHit x) = true) :
+    (D.writes M z vs r).any (lentHit x) = true ∨ ∃ o, x = b + o ∧ (D.writes M z vs r).any (ownHit o) = true := by
+  unfold Deal.writes at hx ⊢
+  exact wrote_in hw hv h hx
 
 theorem lentHit_in {D : Deal} (h : D.needOk M z vs = true) {r x : BitVec 64} (hx : (D.writes M z vs r).any (lentHit x) = true) :
     (M x).isSome = true := by

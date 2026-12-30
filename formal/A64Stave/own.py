@@ -1,12 +1,15 @@
 import os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
-import extra, objects, outside, safety, verdict
+import extra, objects, outside, reads, safety, verdict
 
 TOOL = 'a64pass'
 BOTH = {'outside', 'whole'}
 SURE = re.compile(r'(?m)^def (old_\w+)\.sure(\d+) :')
 WRITES = re.compile(r'wr := true(?!, fill := some \(\.lit 0\))|A64Run\.Known\.')
+CALLEE = re.compile(r'(?m)^theorem (old_\w+\.settled)\b')
+UNSET = re.compile(r'reads ((?:[xv]\d+, )*[xv]\d+) on a path')
+CMP, NOP = 0xf100001f, 0xd503201f.to_bytes(4, 'little')
 BACKED = re.compile(r'A64Safe\.Fill\.Backed img \[([^\]]*)\] callee (old_\w+)\.fn\.u := by\n')
 
 
@@ -55,6 +58,8 @@ def groups(calls, names):
 
 
 def unbacked(text, old, good, names):
+    if bare := [t for t in CALLEE.findall(text) if t not in good]:
+        return f'{bare[0]} was not accepted, so nothing proves the own function that is called'
     lost = [f'{f}.{t}{k}' for f, k in SURE.findall(text) for t in ('fills', 'vouched') if f'{f}.{t}{k}' not in good]
     if lost:
         return f'{lost[0]} was not accepted, so nothing proves that the callee writes the bytes that the caller counts as written'
@@ -64,6 +69,61 @@ def unbacked(text, old, good, names):
     told = [n.strip().strip('"') for n in said[0].split(',') if n.strip()]
     free = [n for n in told if n.startswith('old_') or f'contract:{n}' not in names]
     return f'{old}.own takes from {free[0]} that it writes bytes, and the row does not name that contract' if free else ''
+
+
+def handed(args):
+    out, x, v = [], 0, 0
+    for t in args:
+        real = t in ('f32', 'f64') if isinstance(t, str) else False
+        if not (isinstance(t, str) and t in outside.SIZE or isinstance(t, dict) and ('ptr' in t or 'fn' in t)):
+            return None
+        out.append((reads.FP, v, 64) if real else (reads.GP, x, 64 if isinstance(t, dict) or outside.SIZE[t] == 8 else 32))
+        x, v = x + (not real), v + real
+    return out if max(x, v) <= 8 else None
+
+
+def without_vectors(code):
+    out = bytearray(code)
+    for at in range(0, len(code) // 4 * 4, 4):
+        w = int.from_bytes(code[at:at + 4], 'little')
+        if w >> 25 & 7 == 7 and (not w >> 28 & 1 or w >> 30 & 1) and reads.step(w) is None:
+            out[at:at + 4] = (CMP | w & 0x3e0).to_bytes(4, 'little') if w & 0x9fe08400 == 0x0e000400 else NOP
+    return bytes(out)
+
+
+def asked(program, d):
+    elf = program.objects[d.path].elf
+    code, calls = elf.data(d.section, d.value, d.size), {}
+    try:
+        words, callees = outside.slots(program, d)
+    except objects.Refused:
+        return None
+    for i, s in enumerate(words[:d.size // 4]):
+        call = re.fullmatch(r'(?:@|%tail:)(\d+)', s)
+        if call:
+            c = callees[int(call[1])]
+            args = program.said.get(objects.place(c), (c, None, None))[1] if c.path else None
+            calls[i] = handed(args) if args is not None else None
+            if calls[i] is None:
+                return None
+        elif s.startswith('!') or re.fullmatch(r'd63f0[0-9a-f]{3}', s):
+            return None
+    found = reads.entry_reads(without_vectors(code), calls, elf.jumps.get((d.section, d.value), {}))
+    return None if found is None else {f'x{r}' for k, r in found if k == reads.GP}
+
+
+def aired(program, who, table):
+    out = []
+    for t in table:
+        m = UNSET.search(t[5]) if t[2:4] == ['unset', 'unknown'] and who.get(t[0]) else None
+        seen = asked(program, who[t[0]]) if m else None
+        if seen is not None:
+            left = [r for r in m[1].split(', ') if r[0] == 'v' or r == 'x0' or r in seen]
+            if not left:
+                continue
+            t = [*t[:5], t[5].replace(m[1], ', '.join(left), 1), *t[6:]]
+        out.append(t)
+    return out
 
 
 class Own:
@@ -148,7 +208,7 @@ class Own:
 
 
 def settle(a, program, who, table, tool, library, run_lean):
-    calls = graph(program, who)
+    calls, table = graph(program, who), aired(program, who, table)
     names = wanted(calls, table)
     if not names:
         return table, []
@@ -175,5 +235,5 @@ def settle(a, program, who, table, tool, library, run_lean):
             kinds.setdefault(t[0], set()).add(t[2])
     done = {n for n, k in kinds.items() if BOTH <= k}
     print(f'own calls: {len(names)} functions with open rows call functions of the given objects, {len(done)} of them are proved together with their callees', file=sys.stderr)
-    keep = [t for t in table if not (t[0] in done and t[2] in verdict.BY_ALL and t[3] != 'input')]
+    keep = [t for t in table if not (t[0] in done and verdict.settles(t) and t[3] != 'input')]
     return keep + [t for t in rows if t[0] in done or t[2] == 'contract' and t[3] in ('input', 'unknown')], broken

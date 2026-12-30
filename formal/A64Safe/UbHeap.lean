@@ -542,14 +542,14 @@ theorem heap_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.length < 
             exact hr
           · exact absurd hx hz
 
-def Apart (W : World) (c : Cfg) (a : BitVec 64) : Prop :=
-  ∃ (r : Root) (d : Int), r ≠ .num ∧ (∀ i k, (i, k) ∈ c.news → r ≠ symR k) ∧ -big ≤ d ∧ d ≤ big ∧ a = BitVec.ofInt 64 (W.R r + d)
+def Apart (W : World) (c : Cfg) (os : List (Root × Int × Int)) (x : Touch) : Prop :=
+  ∃ o, o ∈ os ∧ o.1 ≠ .num ∧ (∀ i k, (i, k) ∈ c.news → o.1 ≠ symR k) ∧ Within W.R o x
 
-def readChk (c : Cfg) (i : Nat) (A : St) (a : HA) : Bool :=
+def readChk (c : Cfg) (os : List (Root × Int × Int)) (i : Nat) (A : St) (a : HA) : Bool :=
   a.1.all Blk.full || match c.code[i]? with
     | none => false
     | some sl => (accs c.al A sl).all fun y => y.st ||
-        (decide (y.a.root ≠ .num ∧ -big ≤ y.a.lo ∧ y.a.hi ≤ big) && c.news.all fun q => y.a.root != symR q.2) ||
+        (decide (y.a.root ≠ .num) && fromA os y && c.news.all fun q => y.a.root != symR q.2) ||
         a.1.any fun b => decide (y.a.root = symR b.k ∧ 0 ≤ y.a.lo ∧ y.a.hi + y.len ≤ 18446744073709551616) && coverL (b.l.length + 1) b.l y.a.lo.toNat (y.a.hi.toNat + y.len) &&
           a.1.all fun b' => b'.full || b' == b
 
@@ -572,11 +572,11 @@ theorem moves_with {c c' : Cfg} {W : World} {t u : State} (h : Moves c W t u) (h
       rw [h7, h2]
       exact k3.keep
 
-theorem heap_read {c : Cfg} {ms : List (Nat × Maker)} {inv : List (Nat × St × HA)} {fuel : Nat} {chk : Nat → St → HA → Bool}
+theorem heap_read {c : Cfg} {ms : List (Nat × Maker)} {inv : List (Nat × St × HA)} {fuel : Nat} {os : List (Root × Int × Int)} {chk : Nat → St → HA → Bool}
     (hc : checkG c (([], none) : HA) inv chk (nextAH c ms) (fun a b => a == b) fuel = true)
-    (hk : ∀ i A a, chk i A a = true → heapOk c ms i A a = true ∧ readChk c i A a = true) (hms : ms.all (fun q => decide (q.1 < 4294967296) && isCall (c.code[q.1]?.getD (.tail 0))) = true)
+    (hk : ∀ i A a, chk i A a = true → heapOk c ms i A a = true ∧ readChk c os i A a = true) (hms : ms.all (fun q => decide (q.1 < 4294967296) && isCall (c.code[q.1]?.getD (.tail 0))) = true)
     {W : World} (h : Starts c W) {t : State} {g : Hp} (hg : GoesG c W Hp.all (nextH W.base ms) t g) :
-    ∀ x, x ∈ touches t → x.st = false → Apart W c x.a ∨ ∀ j, j < x.len → g.wr (x.a + BitVec.ofNat 64 j) = true := by
+    ∀ x, x ∈ touches t → x.st = false → Apart W c os x ∨ ∀ j, j < x.len → g.wr (x.a + BitVec.ofNat 64 j) = true := by
   have hlen : c.code.length < 4294967296 := by
     unfold checkG at hc
     rw [Bool.and_eq_true, Bool.and_eq_true] at hc
@@ -600,18 +600,17 @@ theorem heap_read {c : Cfg} {ms : List (Nat × Maker)} {inv : List (Nat × St ×
   · obtain ⟨y, y1, y2⟩ := accs_ok h.ok h2 h1 (h.placed _ _ hs) (goes_img h (ghost_goes hg)) hx
     have k := List.all_eq_true.mp k y y1
     rw [Bool.or_eq_true, Bool.or_eq_true, y2.2.2.2, hst] at k
+    have y3 := y2
     obtain ⟨⟨o, a1, a2, _, a4⟩, _, a5, _⟩ := y2
     have hxl := x.a.isLt
     rcases k with (k | k) | k
     · cases k
-    · rw [Bool.and_eq_true] at k
-      obtain ⟨c1, c2, c3⟩ := of_decide_eq_true k.1
-      refine Or.inl ⟨y.a.root, o, c1, fun i' k' hk' e => ?_, by omega, by omega, ?_⟩
-      · have := List.all_eq_true.mp k.2 _ hk'
-        simp [e] at this
-      · apply BitVec.eq_of_toNat_eq
-        rw [BitVec.toNat_ofInt]
-        omega
+    · rw [Bool.and_eq_true, Bool.and_eq_true] at k
+      obtain ⟨o', c1, c2, c3⟩ := within_ok y3 k.1.2
+      refine Or.inl ⟨o', c1, by rw [c2]; exact of_decide_eq_true k.1.1, fun i' k' hk' e => ?_, c3⟩
+      have := List.all_eq_true.mp k.2 _ hk'
+      rw [c2] at e
+      simp [e] at this
     · obtain ⟨b, b1, k⟩ := List.any_eq_true.mp k
       rw [Bool.and_eq_true, Bool.and_eq_true] at k
       obtain ⟨⟨k1, k2⟩, k3⟩ := k

@@ -84,7 +84,7 @@ def readFn (done : List Item) (bad : List (String × String)) : List String → 
       | none => .error (match bad.find? (·.1 == g) with
         | some (_, w) => s!"callee {g} is refused: {w}"
         | none => s!"callee {g} is refused")
-    let some code := (raw.filter (!isDatum ·)).mapM slot? | .error (oddsText raw)
+    let some code := (raw.filter fun s => !isDatum s && !isEdge s).mapM slot? | .error (oddsText raw)
     let cs := ds.map fun d => ⟨d.src.u.sig, d.total⟩
     match Plan.plan code args ret cs (locs := locs) (fret := fret) (data := dataOf raw) with
     | .error e => .error e.text

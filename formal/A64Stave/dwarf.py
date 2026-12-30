@@ -8,6 +8,7 @@ SUBPROGRAM, PARAM, MORE = 0x2e, 0x05, 0x18
 BASE, POINTER, REFERENCE, RVALUE, STRUCT, UNION, CLASS, ARRAY, ENUM = 0x24, 0x0f, 0x10, 0x42, 0x13, 0x17, 0x02, 0x01, 0x04
 SAME = {0x16, 0x26, 0x35, 0x37, 0x47}
 NAME, SIZE, STMT, LOW, COMP_DIR, ORIGIN, ENCODING, SPEC, TYPE, LINKAGE, OFFSETS, ADDRS = 0x03, 0x0b, 0x10, 0x11, 0x1b, 0x31, 0x3e, 0x47, 0x49, 0x6e, 0x72, 0x73
+CONVENTION = 0x36
 SIGNED, UNSIGNED = {5, 6, 0x0d}, {2, 7, 8, 0x10}
 FLOAT = 4
 
@@ -226,8 +227,9 @@ class Debug:
                     self.folders.add(self.far(keep[COMP_DIR], u))
                 if tag not in (PARAM, 0x34, 0x0d) and NAME in keep:
                     self.known.add(self.far(keep[NAME], u))
-                if tag == 0x28 and isinstance(keep.get(0x1c), int):
-                    self.values[self.far(keep[NAME], u)] = keep[0x1c]
+                if tag == 0x28 and NAME in keep:
+                    name, v = self.far(keep[NAME], u), keep.get(0x1c)
+                    self.values[name] = v if isinstance(v, int) and self.values.get(name, v) == v else None
                 if above:
                     self.dies[above[-1]]['kids'].append(here)
                 if tag == SUBPROGRAM and LOW in keep:
@@ -364,7 +366,79 @@ class Debug:
     def signature(self, d):
         kids = self.kids(d)
         args = [('...' if k['tag'] == MORE else self.type(self.get(k, TYPE))) for k in kids]
-        return {self.get(d, NAME), self.get(d, LINKAGE)} - {None}, args, self.type(self.get(d, TYPE))
+        return {self.get(d, NAME), self.get(d, LINKAGE)} - {None}, args, self.type(self.get(d, TYPE)), self.kept(d, kids)
+
+    def kept(self, d, kids):
+        rule, start = self.get(d, CONVENTION), self.far(d[LOW], d['u'])
+        if rule in (None, 1) and self.producer(d).startswith('GNU '):
+            return True
+        first = self.dies.get(d.get(ORIGIN, d.get(SPEC)))
+        same = first is None or [self.get(k, NAME) for k in self.kids(first)] == [self.get(k, NAME) for k in kids]
+        return rule not in (None, 1), [self.arrives(k, start) for k in kids if k['tag'] == PARAM] if same else []
+
+    def arrives(self, k, start):
+        try:
+            return self.entry(k, start)
+        except (Bad, ValueError, IndexError, KeyError, struct.error):
+            return None
+
+    def entry(self, k, start):
+        v, u = k.get(0x02), k['u']
+        if isinstance(v, tuple) and v[0] == 'loc':
+            at = u.get('lists', 12)
+            v = at + Reader(self.part('.debug_loclists'), at + v[1] * u['off']).num(u['off'])
+        if isinstance(v, int) and not isinstance(v, bool):
+            v = self.first(v, u, start)
+        if not isinstance(v, bytes) or not v:
+            return None
+        if v[0] == 0x91 or v[0] == 0x8f:
+            return 'frame'
+        if len(v) == 1 and 0x50 <= v[0] < 0x6f:
+            return 'x', v[0] - 0x50
+        r = Reader(v, 1)
+        n = r.uleb() - 64 if v[0] == 0x90 else -1
+        return ('d', n) if 0 <= n < 32 and r.at == len(v) else None
+
+    def first(self, at, u, start):
+        top = next((d for a, d in self.dies.items() if a >= u['start'] and d['tag'] == 0x11), {})
+        base, low = self.far(top[LOW], u) if LOW in top else None, None
+        name, size = '.debug_loc' if u['version'] < 5 else '.debug_loclists', u['addr']
+        r = Reader(self.part(name), at)
+
+        def fixed():
+            return self.place(name, r.at, r.num(size))
+
+        def far():
+            return self.far(('addr', r.uleb()), u)
+
+        def near(n):
+            return base and (base[0], base[1] + n)
+        if u['version'] < 5:
+            while True:
+                at, a, b = r.at, r.num(size), r.num(size)
+                if a == 2 ** (8 * size) - 1:
+                    base = self.place(name, at + size, b)
+                elif (a, b) == (0, 0) and at not in self.sections[name][1]:
+                    return None
+                else:
+                    low = self.place(name, at, a) if at in self.sections[name][1] or base is None else near(a)
+                    return r.take(r.num(2)) if low == start else None
+        while kind := r.num(1):
+            if kind == 1:
+                base = far()
+            elif kind == 6:
+                base = fixed()
+            elif kind in (2, 3):
+                low, _ = far(), r.uleb()
+            elif kind == 4:
+                low, _ = near(r.uleb()), r.uleb()
+            elif kind in (7, 8):
+                low, _ = fixed(), r.num(size) if kind == 7 else r.uleb()
+            else:
+                return None
+            if kind not in (1, 6):
+                return r.take(r.uleb()) if low == start else None
+        return None
 
     def type(self, at):
         for _ in range(32):

@@ -238,3 +238,27 @@ float grid_outside(const float *a, u32 w, u32 h) {
       s += a[y * (u64)h + x];
   return s;
 }
+u32 *row_ok(u32 *a, u32 r) { return &a[4 * (r % 4)]; }
+u32 *row_result(u32 *a, u32 r) { return &a[4 * (r % 5)]; }
+u32 *found_ok(u32 *a, u32 n, u32 x) {
+  for (u32 i = 0; i < n; i++)
+    if (a[i] == x) return &a[i];
+  return a + n;
+}
+u32 *found_result(u32 *a, u32 n, u32 x) {
+  for (u32 i = 0; i < n; i++)
+    if (a[i] == x) return &a[i];
+  return a + n + 1;
+}
+u32 fixed_ok(u32 k) {
+  u32 a[4], b[4];
+  for (u32 i = 0; i < 4; i++) { a[i] = k + i; b[i] = k ^ i; }
+  u32 s = a[1];
+  return s + b[3];
+}
+u32 fixed_unsure(u32 k) {
+  u32 a[4], b[4];
+  for (u32 i = 0; i < 4; i++) { a[i] = k + i; b[i] = k ^ i; }
+  u32 s = a[1];
+  return s + b[4];
+}

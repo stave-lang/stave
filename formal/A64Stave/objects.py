@@ -8,6 +8,8 @@ LOCAL, WEAK = 0, 2
 NOTYPE, FUNC, SECTION = 0, 2, 3
 EXEC = 4
 CALL26 = 283
+REAL = ('f32', 'f64')
+MOVED = {'ptr', 'type', 'null', 'count', 'len', 'end', 'align', 'zero', 'overlap', 'fields', 'at', 'link', 'acyclic'}
 
 CLONE = re.compile(r'(.+?)(?:\.(?:isra|part|constprop|cold|lto_priv)(?:\.\d+)?)+')
 
@@ -47,6 +49,35 @@ def place(d):
     return d.path, d.section, d.value
 
 
+def moved(t, to):
+    if not isinstance(t, dict):
+        return t if t == 'bool' or lifted(t) else None
+    if set(t) - MOVED or any(t[k] not in to for k in ('len', 'end') if k in t):
+        return None
+    out = {**t, **{k: to[t[k]] for k in ('len', 'end') if k in t}, **({'overlap': [to[k] for k in t['overlap'] if k in to]} if 'overlap' in t else {})}
+    inner = [moved(x, to) for x in [*t.get('fields', ()), *([t['ptr']] if isinstance(t['ptr'], dict) else [])]]
+    if None in inner:
+        return None
+    return {**out, **({'fields': inner[:len(t['fields'])]} if 'fields' in t else {}), **({'ptr': inner[-1]} if isinstance(t['ptr'], dict) else {})}
+
+
+def weakly(program, d):
+    o, out = program.objects[d.path], set()
+    elf, bind, named = o.elf, getattr(o, 'bind', ()), getattr(program, 'named', {})
+
+    def soft(name, own):
+        l = [x.bind for x in named.get(name, {}).values() if x.bind != LOCAL]
+        return WEAK in (l or [own]) and set(l) <= {WEAK}
+    for at, (_, sym, _) in elf.relocs.get(d.section, {}).items():
+        if d.value <= at < d.value + d.size and sym < len(bind) and bind[sym] != LOCAL and soft(elf.syms[sym][0], bind[sym]):
+            out.add(elf.syms[sym][0])
+    for i, (w,) in enumerate(struct.iter_unpack('<I', elf.data(d.section, d.value, d.size // 4 * 4)) if getattr(elf, 'kind', 1) != 1 else ()):
+        stub = elf.plt_info.get(d.value + 4 * i + 4 * LIFT.sext(w & 0x3ffffff, 26)) if w >> 26 & 31 == 5 else None
+        if stub and any(x.bind != LOCAL for x in named.get(stub[0], {}).values()):
+            out.add(stub[0])
+    return out - {''}
+
+
 def untyped(name):
     return f'{name}: a global label in a code section that is not marked as a function (.type {name}, %function)'
 
@@ -59,6 +90,7 @@ class Object:
     def __init__(self, path, root=None):
         self.path, self.root = path, root
         self.elf = o = LIFT.Obj(path)
+        o.root = root
         self.bind = []
         for s in o.sec:
             if s[1] == 2 or (s[1] == 11 and not any(t[1] == 2 for t in o.sec)):
@@ -79,6 +111,11 @@ class Object:
             return False
         _, _, flags, start, _, size, *_ = self.elf.sec[section]
         return bool(flags & EXEC) and 0 <= value - (0 if self.elf.kind == 1 else start) < size
+
+    @property
+    def kept(self):
+        said = [t for i, s in enumerate(self.elf.sec) if s[1] == 1 and self.elf.section(i) == '.comment' for t in self.elf.b[s[4]:s[4] + s[5]].split(b'\0') if t]
+        return any(t.startswith(b'GCC: ') for t in said) and all(t.startswith((b'GCC: ', b'Linker: ')) for t in said)
 
     @property
     def debug(self):
@@ -107,11 +144,14 @@ class Types:
     def give(self, d, args, ret):
         self.given[place(d)] = (tuple(args), ret)
 
+    def fit(self, d):
+        rows = self.rows.get(d.name, [])
+        return [r for r in rows if r[0] == os.path.basename(d.path)], [r for r in rows if r[0] is None]
+
     def of(self, d, same):
         if place(d) in self.given:
             return self.given[place(d)]
-        rows = self.rows.get(d.name, [])
-        exact = [r for r in rows if r[0] == os.path.basename(d.path)]
+        exact, rows = self.fit(d)
         found = []
         for r in exact or rows:
             if r[1:] not in found:
@@ -126,7 +166,7 @@ class Types:
 class Program:
     def __init__(self, paths, types, root=None):
         self.types, self.objects, self.named, self.notes = types, {}, {}, {}
-        self.keys, self.taken, self.said, self.weak = {}, set(), {}, {}
+        self.keys, self.taken, self.said, self.parts, self.shrunk = {}, set(), {}, {}, set()
         for p in paths:
             p = os.path.realpath(p)
             if p not in self.objects:
@@ -162,11 +202,9 @@ class Program:
             raise Refused(f'{name}: no such function in the given objects')
         return self.one(name, [d for d in ds if d.bind != WEAK] or ds)
 
-    def loose(self, order):
-        out = {}
-        for n, (d, _, _, calls, _) in order.items():
-            out[n] = set().union(self.weak.get(place(d), ()), *(out[c] for c in calls))
-        return {n: sorted(l) for n, l in out.items() if l}
+    def loose(self, names, under):
+        out = {n: weakly(self, d) for n, d in names.items()}
+        return {n: sorted(l) for n in names if (l := out[n].union(*(out.get(c, ()) for c in under(n))))}
 
     def pick(self, name, path):
         ds = list(self.named.get(name, {}).values())
@@ -201,8 +239,6 @@ class Program:
                     target = o.local_at(section, value + add)
                 elif add == 0:
                     target = self.linked(name)
-                    if target.bind == WEAK:
-                        self.weak.setdefault(place(d), set()).add(name)
             elif w >> 26 == 0b100101:
                 at = d.value + i + 4 * LIFT.sext(w & 0x3ffffff, 26)
                 if o.elf.kind != 1 and at in o.elf.plt_info:
@@ -255,15 +291,58 @@ class Program:
             args, ret = self.types.of(d, list(self.named[d.name].values()))
         except Untyped:
             args, ret = self.guess(d)
+        if why := self.changed(d, args):
+            args = self.cut(d, args, why)
+            self.shrunk.add(place(d))
         self.said[place(d)] = d, args, ret
         bad = sorted({shown(t) for t in args if not lifted(t)}) + ([] if lifted(ret) else [f'result {shown(ret)}'])
         if bad:
             raise Refused(f'{d.name}: the signature has a type that is not lifted: {", ".join(bad)}')
         return tuple(args), ret
 
+    def changed(self, d, args):
+        o = self.objects[d.path]
+        kept = o.debug.functions.get((d.section, d.value), ((), (), '', None))[3]
+        if kept is None:
+            sure = d.bind != LOCAL or CLONE.fullmatch(d.name) or place(d) in self.types.given or o.kept
+            return '' if sure else 'it is a local function without debug information, and nothing says that the compiler kept its arguments'
+        if kept is True:
+            return ''
+        if kept[0]:
+            return 'the debug information says so'
+        want, ints, reals = [], 0, 0
+        for t in args:
+            if t != '...':
+                real = t in REAL
+                want.append(('d', reals) if real else ('x', ints))
+                ints, reals = ints + (not real), reals + real
+        fine = {'frame', None} if '...' in args else {'frame'}
+        if d.bind == LOCAL and (len(kept[1]) != len(want) or any(k not in fine and k != w for k, w in zip(kept[1], want))):
+            return 'the debug information does not show each argument in its register at the start'
+        return ''
+
+    def cut(self, d, args, why):
+        shown = self.objects[d.path].debug.functions.get((d.section, d.value), ((), (), '', None))[3]
+        named = [t for t in args if t != '...']
+        seen = shown[1] if shown and len(shown[1]) == len(named) else []
+        at = {k: i for i, k in enumerate(seen) if isinstance(k, tuple) and k[1] < 8 and seen.count(k) == 1 and (k[0] == 'd') == (named[i] in REAL)}
+        try:
+            read = self.arguments(d)
+        except Refused as e:
+            if not at:
+                raise Untyped(str(e).replace(f'{d.name}: no signature, and ', f'{d.name}: the compiler may have changed the arguments, and '))
+            read = []
+        ints, reals = [t for t in read if t != 'f64'], [t for t in read if t == 'f64']
+        ints += ['u64'] * (max((r + 1 for k, r in at if k == 'x'), default=0) - len(ints))
+        reals += ['f64'] * (max((r + 1 for k, r in at if k == 'd'), default=0) - len(reals))
+        to = {i: r for (k, r), i in at.items() if k == 'x'}
+        out = [moved(named[at['x', r]], to) or t if ('x', r) in at else t for r, t in enumerate(ints)] + [named[at['d', r]] if ('d', r) in at else t for r, t in enumerate(reals)]
+        self.note(d, f'the compiler may have changed the arguments, {why}: they are taken from the registers that the code reads' + (' and from the places that the debug information gives' if at else ''))
+        return out
+
     def guess(self, d):
         debug = self.objects[d.path].debug
-        names, args, ret = debug.functions.get((d.section, d.value), ((), (), ''))
+        names, args, ret, _ = debug.functions.get((d.section, d.value), ((), (), '', None))
         if d.name in names:
             self.note(d, 'signature from the debug information')
             return args, ret
@@ -281,6 +360,17 @@ class Program:
         return args, ret
 
     def arguments(self, d):
+        if place(d) not in self.parts:
+            self.parts[place(d)] = Untyped(f'{d.name}: no signature, and the function calls itself')
+            try:
+                self.parts[place(d)] = self.registers(d)
+            except Refused as e:
+                self.parts[place(d)] = e
+        if isinstance(self.parts[place(d)], Refused):
+            raise self.parts[place(d)]
+        return list(self.parts[place(d)])
+
+    def registers(self, d):
         code, calls = self.objects[d.path].elf.data(d.section, d.value, d.size), {}
         words, callees = self.slots(d)
         for i, s in enumerate(words):

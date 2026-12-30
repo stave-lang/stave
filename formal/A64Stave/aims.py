@@ -182,7 +182,7 @@ class Aims:
             return self.world
         if f.lo not in self.views:
             w, arrays = self.world, self.arrays(f)
-            self.views[f.lo] = types.SimpleNamespace(vars=w.vars, arrays=arrays, fixed=w.fixed, made=w.made, values=w.values, known=w.known, outer={}, mixed=arrays.keys() & w.plain[f == self.main])
+            self.views[f.lo] = types.SimpleNamespace(vars=w.vars, arrays=arrays, fixed=w.fixed, made=w.made, values=w.values, known=w.known, own={n: l for n, m in w.own.items() if (l := [v for v in m if v.own == (f == self.main)])}, grains=w.grains, still=w.still, sizes=w.sizes, outer={}, mixed=arrays.keys() & w.plain[f == self.main])
         return self.views[f.lo]
 
     def of_part(self, n):

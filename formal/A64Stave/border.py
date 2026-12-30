@@ -1,13 +1,18 @@
-import re, struct
+import re, struct, types
 
 import aims, source
 
 LOCATION, BASE_, UPPER, COUNT = 0x02, 0x40, 0x2f, 0x37
-SIZE, TYPE = 0x0b, 0x49
+SIZE, TYPE, ENCODING, FLOAT = 0x0b, 0x49, 0x3e, (0x03, 0x04)
 VARIABLE, PARAM, BLOCK, INLINED, SUBRANGE, ARRAY = 0x34, 0x05, 0x0b, 0x1d, 0x21, 0x01
 SAME = {0x16, 0x26, 0x35, 0x37, 0x47}
 CFA, SP, FP = 'c', 's', 'f'
 TOLD, READ, GIVEN = 0, 1, 2
+EXACT = re.compile(r'__builtin_(?:add|sub|mul)_overflow|__atomic_[a-z_]+|__sync_[a-z_]+')
+QUIET = re.compile(r'__builtin_(?:expect|unreachable|trap|constant_p|abs|labs|llabs)')
+HIDDEN = re.compile(r'(?:__builtin_)?alloca\w*|__builtin_(?:frame_address|apply\w*|stack_\w+|dwarf_\w+|setjmp|longjmp)|setjmp|_setjmp|sigsetjmp')
+BEFORE = {'=', ',', '(', 'return', '?', ':', '', ';', '{', '[', '!', '==', '!=', '<', '>', '<=', '>=', '&&', '||'}
+AFTER = {',', ')', ';', '', ':', '?', ']', '}', '==', '!=', '<', '>', '<=', '>=', '&&', '||'}
 
 
 def sleb(b, at=0):
@@ -71,6 +76,16 @@ def scalar(debug, at):
             return False
         if d['tag'] not in SAME:
             return d['tag'] in (0x24, 0x0f, 0x10, 0x42, 0x04)
+        at = d.get(TYPE)
+    return False
+
+
+def narrow(debug, at):
+    n = size_of(debug, at)
+    for _ in range(32):
+        d = debug.dies.get(at)
+        if d is None or d['tag'] not in SAME:
+            return isinstance(n, int) and 0 < n <= 8 and d is not None and d['tag'] not in (0x13, 0x17, ARRAY) and debug.get(d, ENCODING) not in FLOAT
         at = d.get(TYPE)
     return False
 
@@ -148,18 +163,54 @@ def firm(debug, at):
     return False
 
 
+def grain(debug, at, deep=0):
+    memo, hard = debug.__dict__.setdefault('grains', {}), False
+    if (at, deep) in memo:
+        return memo[at, deep]
+    first, out = at, None
+    for _ in range(32):
+        d = debug.dies.get(at)
+        if d is None or d['tag'] not in SAME:
+            break
+        at, hard = d.get(TYPE), hard or d['tag'] == 0x26
+    else:
+        d = None
+    if d is None or deep > 4:
+        pass
+    elif d['tag'] == 0x24:
+        kind, n = debug.get(d, ENCODING), debug.get(d, SIZE)
+        out = 1 if kind == 2 else min((1 << 31) - 1, (1 << 8 * n - 1) - 1) if kind in (5, 6, 7, 8, 0x10) and isinstance(n, int) and n > 0 else None
+    elif d['tag'] == 0x04:
+        out = 1
+    elif d['tag'] in (0x0f, ARRAY):
+        at, held = d.get(TYPE), False
+        while (k := debug.dies.get(at)) is not None and k['tag'] in SAME:
+            at, held = k.get(TYPE), held or k['tag'] == 0x26
+        more = d['tag'] == ARRAY and sum(debug.dies[k]['tag'] == SUBRANGE for k in d['kids'])
+        out = grain(debug, d.get(TYPE), deep + 1)
+        for _ in range(more or 1):
+            out = 'to', out, hard or held
+    elif d['tag'] in (0x13, 0x17):
+        rows = {debug.get(k, 0x03): 1 if {0x0d, 0x6b, 0x0c} & k.keys() else grain(debug, k.get(TYPE), deep + 1) for k in (debug.dies[k] for k in d['kids']) if k['tag'] == 0x0d}
+        out = 'in', {k: v for k, v in rows.items() if k}
+    memo[first, deep] = out
+    return out
+
+
 class Var:
     def __init__(self, debug, d, base):
         at = debug.get(d, TYPE)
         self.name, self.line, self.type, self.array = debug.get(d, 0x03), debug.get(d, 0x3b), shape(debug, at), d['tag'] == VARIABLE and has_array(debug, at)
-        self.homes = {p for b in debug.places(d) if (p := place_of(b, base))}
+        said = debug.places(d)
+        self.homes, self.stays = {p for b in said if (p := place_of(b, base))}, all(isinstance(b, bytes) and (not b or b[-1] == 0x9f or b[0] != 0x91 and not 0x70 <= b[0] <= 0x8f) for b in said)
         self.home, self.size, self.one, self.firm, self.place = min(self.homes) if len(self.homes) == 1 else None, size_of(debug, at), scalar(debug, at), firm(debug, at), None
         self.own, self.param, self.points = True, False, points(debug, at)
+        self.grain, self.fast = grain(debug, at), any(b[:1] in (b'\x03', b'\xa1') for b in said if isinstance(b, bytes))
 
 
 class Frame:
     def __init__(self, debug, d):
-        self.vars, self.name = [], debug.get(d, 0x03)
+        self.vars, self.name, self.flat, self.inside = [], debug.get(d, 0x03), True, set()
         self.said = [(self.name, debug.get(d, 0x3b))]
         base, said, inner = base_of(debug.get(d, BASE_)), debug.producer(d), False
 
@@ -169,16 +220,18 @@ class Frame:
                 k = debug.dies[k]
                 if k['tag'] in (BLOCK, INLINED):
                     inner = inner or k['tag'] == INLINED
+                    self.inside |= {debug.get(k, 0x03)} if k['tag'] == INLINED else set()
                     walk(k, own and k['tag'] == BLOCK)
                 elif k['tag'] in (VARIABLE, PARAM):
                     self.vars.append(Var(debug, k, base))
                     self.vars[-1].own, self.vars[-1].param = own, own and k['tag'] == PARAM
+                    self.flat = self.flat and (not self.vars[-1].param or narrow(debug, debug.get(k, TYPE)))
                     if own and self.vars[-1].name:
                         self.said.append((self.vars[-1].name, self.vars[-1].line))
         walk(d, True)
         self.arrays = any(v.array for v in self.vars)
         if said.startswith('GNU C'):
-            self.plain = not re.search(r'(^| )-O(?!0)', said)
+            self.plain = not re.search(r'(^| )-O(?!0)', said) and all(v.home or v.fast or not v.size for v in self.vars)
         else:
             self.plain = 'clang version' in said and not (d.keys() & {0x7a, 0x2117, 0x3fe1}) and all(v.home or not v.size for v in self.vars)
         self.plain = self.plain and not inner
@@ -310,10 +363,10 @@ class Walk:
         self.calls, self.back = calls, back
         self.ws = [w for w, in struct.iter_unpack('<I', code[:len(code) // 4 * 4])]
         self.lent, self.jumps, self.span, self.leak, self.lost = lent, jumps, span, leak, False
-        self.made, self.seen = {}, {}
+        self.made, self.seen, self.given = {}, {}, {}
         self.run()
         if self.leak and not leak:
-            self.made, self.seen = {}, {}
+            self.made, self.seen, self.given = {}, {}, {}
             self.run()
 
     def run(self):
@@ -367,6 +420,9 @@ class Walk:
     def step(self, i, st):
         w, regs = self.ws[i], st.regs
         rd, rn, rm, ra, top = w & 31, w >> 5 & 31, w >> 16 & 31, w >> 10 & 31, w >> 25 & 15
+        if w >> 26 == 0b100101:
+            for r, l in enumerate(self.given.setdefault(i, [set() for _ in range(8)])):
+                l.add(regs.get(r))
         if w >> 26 == 0b100101 or w >> 25 == 0b1101011:
             self.leak = self.leak or any(regs.get(r) != FAR for r in range(8))
             first = regs.get(0)
@@ -499,10 +555,169 @@ class Walk:
             self.wipe(st, None, 0)
 
 
+def tokens_at(toks, k):
+    return toks[k][1] if 0 <= k < len(toks) else ''
+
+
+def opened(toks, k):
+    deep = 0
+    for j in range(k, -1, -1):
+        if toks[j][0] == 'op':
+            deep += (toks[j][1] in source.CLOSES) - (toks[j][1] in source.OPENS)
+            if deep == 0:
+                return j
+    return 0
+
+
+def heads(toks, j):
+    return j > 0 and toks[j - 1][0] == 'name' and toks[j - 1][1] not in ('return', 'else', 'do')
+
+
+def taken(toks, k, world):
+    if toks[k][1] != '&' or not source.unary(toks, k, world):
+        return None
+    j = k + 1
+    while tokens_at(toks, j) == '(':
+        j += 1
+    if j >= len(toks) or toks[j][0] != 'name':
+        return None
+    end, open_ = j + 1, j - k - 1
+    while end < len(toks):
+        if toks[end][1] == ')' and open_:
+            end, open_ = end + 1, open_ - 1
+        elif toks[end][1] == '.' and end + 1 < len(toks):
+            end += 2
+        else:
+            break
+    return None if tokens_at(toks, end) in ('->', '[') else (j, end)
+
+
+def strange(toks, world, text):
+    for k, t in enumerate(toks):
+        if t[0] == 'name' and tokens_at(toks, k - 1) not in ('.', '->', 'goto') and tokens_at(toks, k + 1) != ':' and not (
+                t[1] in source.KEYWORDS or t[1] in world.vars or t[1] in world.known or t[1] in text.types or t[1] in text.tops or t[1] in world.values or t[1] in ('sizeof', '__attribute__', 'noinline') or
+                tokens_at(toks, k + 1) == '(' and source.INLINE.match(t[1])):
+            return True
+    return False
+
+
+def nameless(toks, text):
+    if any(t[0] == 'name' and HIDDEN.fullmatch(t[1]) for t in toks):
+        return True
+    for k, t in enumerate(toks[:-1]):
+        if t[1] != ')' or toks[k + 1][1] not in ('{', '.'):
+            continue
+        call = heads(toks, opened(toks, k))
+        if toks[k + 1][1] == '{' and not call:
+            return True
+        if toks[k + 1][1] == '.' and call:
+            name, last = tokens_at(toks, k + 2), False
+            for p, q, r in zip(text.toks, text.toks[1:], text.toks[2:]):
+                if q[1] == name and r[1] in ('[', ':'):
+                    return True
+                last = last or q[1] == name and p[0] == 'name' and r[1] in (';', ',')
+            if not last:
+                return True
+    return False
+
+
+def about(toks, k, end, view):
+    left, casts = k - 1, []
+    while left >= 0:
+        if toks[left][1] == '(' and tokens_at(toks, end) == ')' and not heads(toks, left):
+            left, end = left - 1, end + 1
+        elif toks[left][1] == ')' and source.typed(toks, left, view):
+            open_ = opened(toks, left)
+            casts.append(toks[open_ + 1:left])
+            left = open_ - 1
+        else:
+            break
+    return left, end, casts
+
+
+def called(toks, left):
+    deep, j = 0, left
+    while j >= 0 and deep >= 0:
+        deep += (toks[j][1] in source.CLOSES) - (toks[j][1] in source.OPENS) if toks[j][0] == 'op' else 0
+        j -= deep >= 0
+    return toks[j - 1][1] if j > 0 and toks[j][1] == '(' and toks[j - 1][0] == 'name' and tokens_at(toks, j - 2) not in ('.', '->') else ''
+
+
+def firmly(text, name):
+    says = False
+    for n, (a, b) in enumerate(text.parts):
+        for k in range(a + 1, min(b, len(text.toks) - 1)):
+            if text.toks[k][:2] == ('name', name) and text.toks[k + 1][1] == '(':
+                before = text.toks[k - 1]
+                if before[1] == '*' or any(t[1] == 'static' for t in text.toks[a:k]):
+                    return False
+                says = says or before[1] == 'void' or 0 < (text.sizes.get(before[1]) or before[1] in source.KEYWORDS and source.basic([before[1]]) or 0) <= 4
+    return says
+
+
+def member(kind, toks):
+    off = 0
+    for k in range(0, len(toks) - 1, 2):
+        hit = kind[2].get(toks[k + 1][1]) if kind and kind[0] == 'struct' and toks[k][1] == '.' else None
+        if hit is None:
+            return None
+        off, kind = off + hit[0], hit[1]
+    return off
+
+
+def pointee(cast, text):
+    names = [t[1] for t in cast if t[1] != '*' and t[1] not in ('const', 'volatile')]
+    stars = sum(t[1] == '*' for t in cast)
+    if stars != 1:
+        return 8 if stars else None
+    if len(names) == 1 and names[0] in text.sizes:
+        return text.sizes[names[0]] if sum(b > a and text.toks[a][1] == 'typedef' and text.toks[b - 1][1] == names[0] for a, b in text.parts) == 1 else None
+    return source.basic(names) if names and set(names) <= source.KEYWORDS else None
+
+
+def settled(toks, view, text):
+    toks, k, sizes = [('name', '_exact', *t[2:]) if t[0] == 'name' and QUIET.fullmatch(t[1]) else t for t in toks], 0, {}
+    while k < len(toks):
+        hit = taken(toks, k, view)
+        vs = view.arrays.get(toks[hit[0]][1], []) if hit else []
+        if not vs or any(v.array for v in vs):
+            k += 1
+            continue
+        at, end = hit
+        name, chain = toks[at], [t for t in toks[at + 1:end] if t[1] != ')']
+        left, end, casts = about(toks, k, end, view)
+        first, last = tokens_at(toks, left), tokens_at(toks, end)
+        if first == '*' and source.unary(toks, left, view):
+            off, n = member(vs[0].type, chain), pointee(casts[-1], text) if casts else 0
+            if off is None or n is None or any(not v.size or off + n > v.size for v in vs) or last in ('[', '.', '->', '(', '++', '--'):
+                return None
+            if casts:
+                sizes.setdefault(name[1], set()).add((off, n))
+                toks, k = [*toks[:left], name, *toks[end:]], left + 1
+            else:
+                toks, k = [*toks[:left], name, *chain, *toks[end:]], left + 1
+            continue
+        if first not in BEFORE or last not in AFTER:
+            return None
+        if casts and EXACT.fullmatch(called(toks, left)):
+            return None
+        k = end
+    out = []
+    for k, t in enumerate(toks):
+        vs = view.arrays.get(t[1], []) if t[0] == 'name' and tokens_at(toks, k - 1) not in ('.', '->') else []
+        if vs and all(v.points and not v.array for v in vs) and (tokens_at(toks, k + 1) in ('->', '[') or tokens_at(toks, k - 1) == '*' and source.unary(toks, k - 1, view)):
+            out += [('name', '_exact', *t[2:]), ('op', '(', *t[2:]), t, ('op', ')', *t[2:])]
+        else:
+            out.append(('name', '_exact', *t[2:]) if t[0] == 'name' and EXACT.fullmatch(t[1]) else t)
+    return out, sizes
+
+
 class World:
-    def __init__(self, debug, f, down, fp, text):
+    def __init__(self, debug, f, down, fp, text, more=()):
         base = {CFA: 0, SP: -down, FP: None if fp is None else -fp}
-        self.vars, self.arrays, self.fixed, self.made, self.values, self.known = set(), {}, set(), {}, debug.values, debug.known
+        self.vars, self.arrays, self.fixed, self.made, self.known, self.more = set(), {}, set(), {}, debug.known, more
+        self.own, self.grains, self.still = {}, {}, f.plain
+        self.sizes = {n: z for n, z in text.sizes.items() if n not in text.flags} if text else {}
         self.places = []
         for v in f.vars:
             v.place = None if not v.home or base[v.home[0]] is None else base[v.home[0]] + v.home[1]
@@ -512,21 +727,28 @@ class World:
                 self.vars.add(v.name)
             if v.name and v.firm:
                 self.fixed.add(v.name)
-            if v.array:
+            if v.name:
+                self.own.setdefault(v.name, []).append(v)
+                self.grains[v.name] = v.grain if v.name not in self.grains or self.grains[v.name] == v.grain else None
+            if self.wide(v):
                 self.arrays.setdefault(v.name, []).append(v)
                 if text and v.name and (t := source.made(text, v.name, v.line)):
                     self.made.setdefault(v.name, set()).add(t)
+        self.values = {n: x for n, x in debug.values.items() if x is not None and n not in self.vars}
         self.whole = all(n and v.type for n, l in self.arrays.items() for v in l)
-        self.plain = {own: {v.name for v in f.vars if v.own == own and not v.array} for own in (True, False)}
+        self.plain = {own: {v.name for v in f.vars if v.own == own and not self.wide(v)} for own in (True, False)}
         self.points = {own: {v.name for v in f.vars if v.own == own and v.points} - {v.name for v in f.vars if v.own == own and not v.points} for own in (True, False)}
         self.mixed, self.outer = self.arrays.keys() & (self.plain[True] | self.plain[False]), {}
         self.body = text and text.body(*f.said[0])
+
+    def wide(self, v):
+        return v.array or v in self.more
 
     def holding(self, a, b):
         return [v for v in self.places if v.place <= a and b <= v.place + v.size]
 
     def span(self, a):
-        l = [v for v in self.places if v.place <= a < v.place + v.size + v.array]
+        l = [v for v in self.places if v.place <= a < v.place + v.size + self.wide(v)]
         return (min(v.place for v in l), max(v.place + v.size for v in l) - min(v.place for v in l)) if l else None
 
     def free(self, a, b):
@@ -539,10 +761,19 @@ class Proof:
         self.path = debug.position(section, value)[0]
         self.text = debug.source(self.path) if self.path else None
         self.by, self.how = GIVEN if self.path in debug.given else READ, set()
-        if self.text and self.by == GIVEN and not self.text.fits(f.said):
+        if self.text and (self.text.torn or self.by == GIVEN and not self.text.fits(f.said)):
             self.text = None
+        f.plain = f.plain and not (self.text and self.text.tuned)
         self.world = World(debug, f, down, fp, self.text)
         self.aims = aims.Aims(self.text, self.world) if self.text else None
+        self.lent_only, self.ws = False, [w for w, in struct.iter_unpack('<I', code[:len(code) // 4 * 4])]
+        named = self.addressed()
+        more = [v for v in f.vars if not v.array and (v.name in named if named is not None else not (v.one and v.stays))]
+        self.sole, self.wide, self.sight, self.told = named is not None and not more, self.world, self.aims, {}
+        if more and self.text:
+            self.wide = World(debug, f, down, fp, self.text, more)
+            self.wide.known = {*self.wide.known, '_exact'}
+            self.sight = aims.Aims(self.text, self.wide)
         jumps, calls = debug.elf.jumps.get((section, value), {}), debug.touched(section, value, len(code) // 4)
         own = {t[0] for t in getattr(debug.elf, 'syms', ()) if t[1] == 2 and t[4]}
         back = {i for i, name in debug.calls(section, value, len(code) // 4) if name not in own and name in ('memcpy', 'memmove', 'memset', 'strcpy', 'strcat', 'strncpy')}
@@ -550,7 +781,7 @@ class Proof:
         out = {v for l in self.walk.made.values() for x in l for v in ([] if x is None else self.world.holding(x, x + 1))}
         lost = any(x is None for l in self.walk.made.values() for x in l)
         self.walk = Walk(code, lambda at: lost or any(v in out for v in self.world.holding(at, at + 8)) or not self.world.holding(at, at + 8) and not self.world.free(at, at + 8), jumps, self.world.span, calls, back)
-        self.count, self.parts, self.said = {}, {}, {}
+        self.count, self.parts, self.said, self.lent = {}, {}, {}, None
         for i in range(len(self.walk.ws)):
             self.parts[i] = self.around(i)
         self.past, self.vague = self.over()
@@ -558,6 +789,78 @@ class Proof:
             for n, _ in self.parts[at] or ():
                 self.count.setdefault(n, {})
                 self.count[n][name] = self.count[n].get(name, 0) + 1
+
+    def addressed(self):
+        if not self.aims or not self.aims.main:
+            return None
+        fns = [g for g in self.aims.reached if g == self.aims.main or g.name in self.f.inside]
+        if not self.f.inside <= {g.name for g in fns} or any(nameless(self.aims.body(g), self.text) or strange(self.aims.body(g), self.world, self.text) for g in fns):
+            return None
+        if any(self.debug.position(self.section, self.value + 4 * i)[0] not in ('', self.path) for i in range(len(self.ws))):
+            return None
+        to = [callee(self.debug, self.section, self.value + 4 * i)[0] for i, w in enumerate(self.ws) if w >> 26 == 0b100101]
+        names, self.lent_only = set(), all(l and not any('.' in n for n in l) for l in to)
+        for g in fns:
+            toks = self.aims.body(g)
+            for k in range(len(toks)):
+                if hit := taken(toks, k, self.world):
+                    names.add(toks[hit[0]][1])
+                    left, end, casts = about(toks, k, hit[1], self.world)
+                    to = called(toks, left)
+                    self.lent_only = self.lent_only and tokens_at(toks, left) in ('(', ',') and tokens_at(toks, end) in (')', ',') and (
+                        not casts if EXACT.fullmatch(to) else bool(to) and not source.INLINE.match(to) and to not in self.f.inside and firmly(self.text, to))
+        return names
+
+    def heard(self, i):
+        segs = self.parts[i]
+        if not segs or not self.wide.whole:
+            return None
+        key = tuple(n for n, _ in segs)
+        if key not in self.told:
+            self.told[key], out, sizes, calls = None, [], {}, {}
+            for n, seg in segs:
+                toks = self.text.expand(seg)
+                got = None if toks is None or nameless(toks, self.text) else settled(toks, self.sight.of_part(n), self.text)
+                if got is None:
+                    return None
+                out.append((n, got[0]))
+                for name, l in got[1].items():
+                    sizes.setdefault(name, set()).update(l)
+                for name, k in self.count.get(n, {}).items():
+                    calls[name] = calls.get(name, 0) + k
+            said = source.read(self.text, out, self.sight.of_part, calls)
+            names = {t[1] for _, l in out for p, t in zip([('op', ''), *l], l) if t[0] == 'name' and p[1] not in ('.', '->')}
+            self.told[key] = said, names | said.names, sizes, not any(l for _, l in out)
+        return self.told[key]
+
+    def clear(self, i, a, b, vs, store=False):
+        if self.text is None:
+            self.how.add(TOLD)
+            return bool(vs) and all(v in vs or v.one and v.stays for v in self.f.vars)
+        self.how.add(self.by)
+        if self.sole or self.lent_only and not self.f.arrays:
+            return True
+        row = self.heard(i)
+        if row is None or row[0].wild or any(x < b and a < y for x, y in row[0].bad):
+            return False
+        said, names, _, bare = row
+        if bare:
+            return self.f.plain or all(v.param for v in vs)
+        mine = {v.name for v in vs if not self.double(i, v)}
+        if vs and not mine & names:
+            return False
+        rest = said.names - mine
+        return self.f.plain or not said.through and not rest & said.loose or self.named(i, store, self.sight) in mine
+
+    def double(self, i, v):
+        if self.f.plain or not any(x is not v and x.name == v.name and (x.place, x.size) != (v.place, v.size) for x in self.f.vars):
+            return False
+        views = [self.sight.of_part(n) for n, _ in self.parts[i]] if self.sight and self.sight.main else [None]
+        return not all(w and [x.place for x in w.arrays.get(v.name, ())] == [v.place] and v.name not in w.mixed and not any(v.name in l for l in w.outer.values()) for w in views)
+
+    def part(self, i, v, at, n):
+        row = None if self.text is None or self.sole else self.heard(i)
+        return row is not None and (at - v.place, n) in row[2].get(v.name, ())
 
     def over(self):
         if not self.text or not self.world.body or not self.world.whole:
@@ -583,9 +886,26 @@ class Proof:
             self.said[key] = source.read(self.text, segs, self.aims.of_part, calls)
         return self.said[key]
 
+    def quiet(self, v):
+        if self.lent is None:
+            self.lent, view = {None}, self.aims.main if self.aims else None
+            if view and view in self.aims.reached and all(source.familiar(self.aims.body(f), self.world, self.text) for f in self.aims.reached):
+                self.lent = {t for f in self.aims.reached for t in source.lent_out(self.aims.body(f))}
+        return v.stays or None not in self.lent and v.own and v.name and v.name not in self.lent
+
+    def shown(self, i, a, b, vs, said):
+        if not vs:
+            return True
+        if any(n in self.text.heads for n, _ in self.parts[i]) and any(v.param for v in vs):
+            return True
+        if any(r and r[0] == 'sp' and r[2] is not None for r in self.walk.seen.get(i, ())):
+            return any(x <= a and b <= y for x, y in said.exact)
+        return any(v.name in said.marks for v in vs)
+
     def sure(self, i, a, b, vs, store=False):
-        if all(v in vs for v in self.f.vars if v.array):
-            self.how.add(TOLD)
+        rest = [v for v in self.f.vars if v not in vs]
+        if vs and not any(v.array for v in rest) and all(self.quiet(v) for v in rest):
+            self.how |= {TOLD} if all(v.stays for v in rest) else {TOLD, self.by}
             return True
         self.how.add(self.by)
         said = self.read(i)
@@ -593,7 +913,9 @@ class Proof:
             return False
         names = {v.name for v in vs if not self.twin(i, v)}
         rest = said.names - names
-        if self.f.plain or not said.through and (not rest or not rest & said.loose and (said.names & names or not any(v.array for v in vs))):
+        if self.f.plain:
+            return self.shown(i, a, b, vs, said)
+        if not said.through and (not rest or not rest & said.loose and (said.names & names or not any(v.array for v in vs))):
             return True
         return self.named(i, store) in names
 
@@ -603,12 +925,12 @@ class Proof:
         views = [self.aims.of_part(n) for n, _ in self.parts[i]] if self.aims and self.aims.main else [None]
         return not all(w and [x.place for x in w.arrays.get(v.name, ())] == [v.place] and not any(v.name in l for l in w.outer.values()) for w in views)
 
-    def named(self, i, store):
+    def named(self, i, store, sight=None):
         _, line, col = self.debug.position(self.section, self.value + 4 * i)
-        n = self.parts[i][0][0]
-        name = self.text.named_at(line, col, store, self.aims.of_part(n))
+        n, sight = self.parts[i][0][0], sight or self.aims
+        name = self.text.named_at(line, col, store, sight.of_part(n))
         if name is None and not store and (right := self.text.right(line, col)) is not None:
-            said = source.read(self.text, [(n, right)], self.aims.of_part, {})
+            said = source.read(self.text, [(n, right)], sight.of_part, {})
             name = min(said.names) if len(said.names) == 1 and not (said.wild or said.through or said.past) else None
         return name
 
@@ -616,13 +938,17 @@ class Proof:
         rows = self.walk.seen.get(i, {None})
         return None not in rows and not any(r[4] for r in rows)
 
+    def fits(self, i, a, b, vs, store=False):
+        return self.sure(i, a, b, vs, store) and self.clear(i, a, b, vs, store)
+
     def start(self, i, at, use):
         vs = self.world.holding(at, at + 1)
         if len({(v.place, v.size) for v in vs}) > 1:
             said = self.read(i)
             self.how.add(self.by)
-            vs = [v for v in vs if said and v.name in said.names]
-        if not vs or len({(v.place, v.size) for v in vs}) > 1 or not (self.sure(i, at, at + 1, vs) or not self.f.plain and self.sure(use, at, at + 1, vs, self.stores(use))):
+            more = None if self.text is None or self.sole else self.heard(i)
+            vs = [v for v in vs if said and v.name in said.names or more and v.name in more[0].names]
+        if not vs or len({(v.place, v.size) for v in vs}) > 1 or not (self.fits(i, at, at + 1, vs) or not self.f.plain and self.fits(use, at, at + 1, vs, self.stores(use))):
             return None
         return vs[0].place, vs[0].size
 
@@ -660,12 +986,94 @@ class Proof:
         if self.f.plain and (i in first and any(v.param and v.one and (v.place, v.size) == (at, n) for v in self.world.places) or self.slot(i, at, n)):
             return at, n
         vs = self.world.holding(at, at + n)
+        if i in first and vs and all(v.param for v in vs) and self.parts[i] and self.text and self.parts[i][0][0] in self.text.heads:
+            return at, n
+        if not vs and len(regs) == 2 and not self.world.free(at, at + n):
+            two = [self.home(i, (form, base, at + k * n // 2, n // 2, load, (r,), vec, wide), saves) for k, r in enumerate(regs)]
+            return None if None in two else (at, n)
         if not vs:
-            return (at, n) if self.world.free(at, at + n) and self.sure(i, at, at + n, [], not load) else None
-        if not load and any(v.one and v.size != n for v in vs) or not self.sure(i, at, at + n, vs, not load):
+            return (at, n) if self.world.free(at, at + n) and self.fits(i, at, at + n, [], not load) else None
+        if not load and any(v.one and v.size != n and not self.part(i, v, at, n) for v in vs) or not self.fits(i, at, at + n, vs, not load):
             return None
         v = min(vs, key=lambda v: v.size)
         return v.place, v.size
+
+    def passed(self, i):
+        names, spot = callee(self.debug, self.section, self.value + 4 * i)
+        there = getattr(self.debug, 'frames', {}).get(spot)
+        path, line, col = self.debug.position(self.section, self.value + 4 * i)
+        if not self.text or not names or path != self.path or line < 1:
+            return None, None
+        toks = self.text.toks
+        hit = [k for k, t in enumerate(toks[:-1]) if t[0] == 'name' and t[2] == line and t[1].removeprefix('__builtin_') in names and toks[k + 1][1] == '(']
+        same = [k for k in hit if toks[k][3] == col] or hit * (len(hit) == 1 and not any(b[1] in names for _, l in self.text.macros.values() for b in l))
+        end = source.close(toks, same[0] + 1) if same else None
+        if end is None:
+            return None, None
+        if there and not there.flat:
+            return [], None
+        return [self.text.expand(a) for a in source.parts(toks[same[0] + 2:end])], self.aims.of_part(self.text.part[same[0]])
+
+    def meant(self, toks, view, at):
+        toks = aims.bare(toks, view) if toks else []
+        taken = bool(toks) and toks[0][1] == '&'
+        toks = toks[taken:]
+        if not toks or toks[0][0] != 'name':
+            return None
+        name, lent = toks[0][1], view.outer.get(toks[0][1]) if len(toks) == 1 and not taken else None
+        lent = lent if lent is not None and len(lent) == 1 else None
+        vs = [v for v in self.f.vars if v.name == (min(lent) if lent else name)]
+        if not vs or len({(v.place, v.size) for v in vs}) > 1 or vs[0].place is None or not vs[0].size or not vs[0].type:
+            return None
+        kind, off, area, j = vs[0].type, vs[0].place, (vs[0].place, vs[0].size), 1
+        while j < len(toks) and toks[j][1] in ('[', '.'):
+            if toks[j][1] == '[':
+                end = source.close(toks, j)
+                if end is None or kind[0] != 'array':
+                    return None
+                v = source.number(toks[j + 1:end], view)
+                kind, off, j = kind[2], None if v is None or off is None else off + v * source.width(kind[2]), end + 1
+                continue
+            hit = kind[2].get(toks[j + 1][1]) if kind[0] == 'struct' and j + 1 < len(toks) else None
+            if hit is None:
+                return None
+            kind, off, j = hit[1], None if off is None else off + hit[0], j + 2
+            if kind[0] == 'array' and off is not None:
+                area = off, source.width(kind)
+        if not lent and not taken and kind[0] != 'array' or j < len(toks) and (toks[j][1] not in ('+', '-') or source.number(toks[j + 1:], view) is None):
+            return None
+        return area if area[0] <= at < area[0] + area[1] else None
+
+    def handed(self, i, v, toks, view):
+        if v in (None, FAR) or v[1] is None:
+            return None
+        if toks is not None:
+            area = self.meant(toks, view, v[1])
+            return area and (*area, frozenset([TOLD, self.by]))
+        vs = self.world.holding(v[1], v[1] + 1)
+        if len({(x.place, x.size) for x in vs}) == 1 and all(x in vs or x.one and x.stays for x in self.f.vars):
+            return vs[0].place, vs[0].size, frozenset([TOLD])
+        if v[0] == 'sp' or not any(x.array for x in vs):
+            return None
+        self.how, found = set(), set()
+        for s in sites(v[0]):
+            made = self.walk.made.get(s, {None})
+            found.add(self.start(s, *made, i) if len(made) == 1 and None not in made else None)
+        area = found.pop() if len(found) == 1 else None
+        return (*area, frozenset(self.how | {TOLD})) if area and area[0] <= v[1] < area[0] + area[1] else None
+
+    def lends(self):
+        good = {}
+        for i, regs in sorted(self.walk.given.items()) if not self.walk.lost else ():
+            args, view = self.passed(i)
+            out = {}
+            for r, l in enumerate(regs if args is None else regs[:len(args)]):
+                if l - {None, FAR}:
+                    areas = {self.handed(i, v, None if args is None else args[r] or [], view) for v in l}
+                    out[r] = areas.pop() if len(areas) == 1 else None
+            if args is None or None not in out.values():
+                good.update({(i, r): x for r, x in out.items() if x})
+        return good
 
     def slot(self, i, at, n):
         if self.debug.position(self.section, self.value + 4 * i)[1] != 0 or not self.world.free(at, at + n) or any(x < at + n and at < y for x, y in self.past):
@@ -677,7 +1085,7 @@ class Proof:
                     if (r[2], r[3]) != (at, n):
                         return False
                     stores += [j] * (not r[4])
-        return bool(stores) and all(self.sure(j, at, at + n, [], True) if self.debug.position(self.section, self.value + 4 * j)[1] else not self.vague for j in stores)
+        return bool(stores) and all(self.fits(j, at, at + n, [], True) if self.debug.position(self.section, self.value + 4 * j)[1] else not self.vague for j in stores)
 
     def saves(self):
         ws, n = self.walk.ws, len(self.walk.ws)
@@ -692,7 +1100,7 @@ class Proof:
         kept, slots, first = set(), {}, set()
         for i, rows in self.walk.seen.items():
             f, row = fixed(ws[i]), next(iter(rows))
-            if f and not f[4] and not f[5] and i in may and len(f[3]) == 1 and f[3][0] < 8 and not may[i] >> f[3][0] & 1:
+            if f and not f[4] and i in may and all(r < 8 and not may[i] >> r & 1 for r in f[3]):
                 first.add(i)
             if f is None or f[4] or not f[6] or len(rows) != 1 or row is None or row[0] != 'sp' or row[2] is None or i not in may:
                 continue
@@ -704,7 +1112,7 @@ class Proof:
 
     def all(self):
         good, odd, saves = {}, [], self.saves()
-        self.leans = set()
+        self.leans, self.blind = set(), False
         if self.walk.lost:
             return {}, [i for i, w in enumerate(self.walk.ws) if w >> 27 & 1 and not w >> 25 & 1]
         for i, rows in sorted(self.walk.seen.items()):
@@ -714,15 +1122,50 @@ class Proof:
                 (at, n), = l
                 good[i] = -at, n, max(self.how, default=TOLD)
                 self.leans |= self.how
+            elif not self.f.arrays and all(r is None or r[0] == 'far' for r in rows):
+                self.blind = self.blind or None in rows
             elif any(r is None or r[0] != 'far' and not (r[0] == 'sp' and r[2] is not None and r[2] >= 0) for r in rows):
                 odd.append(i)
         return good, odd
+
+
+def callee(debug, section, at):
+    elf = debug.elf
+    r = elf.relocs.get(section, {}).get(at)
+    if r:
+        name, _, sec, value, *_ = elf.syms[r[1]]
+        if r[0] != 283 or not sec:
+            return ({name} if r[0] == 283 and name and not r[2] else set()), None
+        spot = sec, value + r[2]
+    else:
+        spot = section, at + 4 * signed(int.from_bytes(elf.data(section, at, 4), 'little') & 0x3ffffff, 26)
+    return {t[0] for t in elf.syms if t[1] == 2 and t[2:4] == spot}, spot
+
+
+def busy(code, jumps):
+    walk = Walk(code, lambda at: True, jumps, lambda at: None)
+    if walk.lost:
+        return steps(code)[0] != 0
+    kept, slots, _ = Proof.saves(types.SimpleNamespace(walk=walk))
+
+    def used(i, r):
+        if r is None or r[0] != 'sp' or r[2] is not None and r[2] >= 0:
+            return r is None and steps(code)[0] != 0
+        return i not in kept and not (r[2] is not None and r[4] and r[7] and all(slots.get(r[2] + 8 * k) == {(x, r[6])} for k, x in enumerate(r[5])))
+    return bool(walk.made) or any(used(i, r) for i, rows in walk.seen.items() for r in rows)
 
 
 def tokens(debug, section, value, code):
     f = getattr(debug, 'frames', {}).get((section, value))
     if f is None or not f.vars:
         return []
+    known = vars(debug).setdefault('edges', {})
+    if (section, value) not in known:
+        known[section, value] = edges(debug, section, value, code, f)
+    return known[section, value][0]
+
+
+def edges(debug, section, value, code, f):
     down, fp, _ = steps(code)
     out = set()
     for v in f.vars:
@@ -731,14 +1174,27 @@ def tokens(debug, section, value, code):
             if base is not None and base - v.home[1] > 0:
                 out.add((base - v.home[1], v.size))
     head = [f'&{a}:{n}' for a, n in sorted(out)]
-    if not f.arrays:
-        return head
-    if not down:
-        return head + ['&*']
+    if not down or not f.arrays and not busy(code, debug.elf.jumps.get((section, value), {})):
+        lost = down is None and busy(code, debug.elf.jumps.get((section, value), {}))
+        return head + ['&*'] * bool(f.arrays or lost), lost, lost
     proof = Proof(debug, section, value, code, f, down, fp)
+    lent = proof.lends()
+    said = [f'&@{i}:{r}:{-at}:{n}' + f':{max(how)}' * (max(how) != TOLD) for (i, r), (at, n, how) in lent.items()]
+    leans, over = {k for _, _, how in lent.values() for k in how}, any(l - {None, FAR} for regs in proof.walk.given.values() for l in regs)
+    if proof.sole and not f.arrays:
+        debug.leans[section, value] = leans | {TOLD, proof.by}
+        return head + said, False, over
     good, odd = proof.all()
-    debug.leans[section, value] = proof.leans
-    return head + ['&*'] + [f'&={i}:{a}:{n}' + f':{by}' * (by != TOLD) for i, (a, n, by) in good.items()] + [f'&-:{i}' for i in odd]
+    debug.leans[section, value] = proof.leans | leans
+    return head + ['&*'] + said + [f'&={i}:{a}:{n}' + f':{by}' * (by != TOLD) for i, (a, n, by) in good.items()] + [f'&-:{i}' for i in odd], bool(odd), over or proof.blind
+
+
+def unsure(debug, section, value):
+    return getattr(debug, 'edges', {}).get((section, value), (0, False, False))[1]
+
+
+def hands(debug, section, value):
+    return getattr(debug, 'edges', {}).get((section, value), (0, False, False))[2]
 
 
 def told(debug, section, value):

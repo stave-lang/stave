@@ -248,6 +248,12 @@ open A64Safe.Need in
   ((rowOf "sum4" .lost sum4.told).splitOn "agrees").length = 1
 
 open A64Safe.Need in
+#guard globText [{ base := .arg 0, rd := .lit 4 }, { base := .glob 0, rd := .lit 32, wr := .lit 32 }] = ["p1=g0: 32 bytes of the object that may be read and written"]
+
+open A64Safe.OutRow A64Safe.Need in
+#guard (reqOf "fn f w 0 0 d65f03c0 $16 #0:0:0 ^0:4:0:40:1").any (fun r => (globNote r).contains "globals:section globals]") && (reqOf "fn f w 0 0 d65f03c0").any (fun r => globNote r = "")
+
+open A64Safe.Need in
 #guard (signsOf "f 0=*,l4,a1 1?=c8.4 0~8 0^1").length = 1
 
 open A64Safe.Need in

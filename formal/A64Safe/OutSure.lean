@@ -101,8 +101,8 @@ theorem sure_hits (hs : surely k size D = true) (s : State) (a : BitVec 64) : (s
   unfold Deal.hits
   rw [hv]
   generalize D.seen s = vs
-  have hit {p p' : Span} (e : p' = { p with fill := none }) (w : Got × Nat × Nat) (hw : p'.write s.mem noMem vs 0#64 = some w) :
-      ∃ w', p.write s.mem noMem vs 0#64 = some w' ∧ lentHit a w' = lentHit a w := by
+  have hit {r : BitVec 64} {p p' : Span} (e : p' = { p with fill := none }) (w : Got × Nat × Nat) (hw : p'.write s.mem noMem vs r = some w) :
+      ∃ w', p.write s.mem noMem vs r = some w' ∧ lentHit a w' = lentHit a w := by
     subst e
     unfold Span.write at hw ⊢
     have e1 : ({ p with fill := none } : Span).asks s.mem noMem vs = p.asks s.mem noMem vs := rfl
@@ -124,8 +124,8 @@ theorem sure_hits (hs : surely k size D = true) (s : State) (a : BitVec 64) : (s
           | (rw [hx]; exact ⟨_, rfl, rfl⟩)
       · cases hw
     · cases hw
-  have tih {p p' : Span} (e : p' = { p with fill := none }) (w : Got × Nat × Nat) (hw : p.write s.mem noMem vs 0#64 = some w) :
-      ∃ w', p'.write s.mem noMem vs 0#64 = some w' ∧ lentHit a w' = lentHit a w := by
+  have tih {r : BitVec 64} {p p' : Span} (e : p' = { p with fill := none }) (w : Got × Nat × Nat) (hw : p.write s.mem noMem vs r = some w) :
+      ∃ w', p'.write s.mem noMem vs r = some w' ∧ lentHit a w' = lentHit a w := by
     subst e
     unfold Span.write at hw ⊢
     have e1 : ({ p with fill := none } : Span).asks s.mem noMem vs = p.asks s.mem noMem vs := rfl

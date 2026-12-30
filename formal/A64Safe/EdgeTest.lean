@@ -48,4 +48,10 @@ def through := "bad_ptr w 1 w 0 d10103ff b9003fe0 910073e8 f9000be8 b9403fe8 f94
 
 #guard (rows through).contains (6, "crosses", "unknown", false) && proved through 26
 
+def read_ok := "read_ok w 1 w 0 d100c3ff b9000fe0 b9400fe0 b9002fe0 b9400fe0 11000400 b9001be0 b9400fe0 11000800 b9002be0 910063e0 f90013e0 f94013e0 b9400000 b9001fe0 b9401fe1 b9402fe0 b000021 b9401be0 b000021 b9402be0 b000020 9100c3ff d65f03c0 &4:4 &8:4 &16:8 &20:4 &24:4 &36:4 &* &=1:36:4 &=2:36:4:2 &=3:4:4:2 &=4:36:4:2 &=6:24:4:2 &=7:36:4:2 &=9:8:4:2 &=11:16:8:2 &=12:16:8:2 &=13:24:4:2 &=14:20:4:2 &=15:20:4:2 &=16:4:4:2 &=18:24:4:2 &=20:8:4:2"
+def macro_bad := "macro_bad w 1 w 0 d10083ff b9000fe0 b9400fe0 b9001fe0 b9400fe0 11000400 b90017e0 b9400fe0 11000800 b9001be0 910053e0 91001000 52800081 b9000001 b94017e1 b9401fe0 b000021 b9401be0 b000020 910083ff d65f03c0 &4:4 &8:4 &12:4 &20:4 &* &=1:20:4 &=2:20:4:2 &=3:4:4:2 &=4:20:4:2 &=6:12:4:2 &=7:20:4:2 &=9:8:4:2 &=14:12:4:2 &=15:4:4:2 &=17:8:4:2 &-:13"
+
+#guard (Main.read [] (read_ok.splitOn " ")).toOption.isSome && rows read_ok == [] && rows s!"{read_ok} &-:12" == [(12, "crosses", "unknown", false)]
+#guard rows macro_bad == [(13, "crosses", "unknown", false)]
+
 end A64Safe.EdgeTest

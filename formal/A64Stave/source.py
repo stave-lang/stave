@@ -1,4 +1,4 @@
-import hashlib, os, re
+import bisect, hashlib, os, re
 
 TOKEN = re.compile(r'''(?P<skip>\s+|//[^\n]*|/\*.*?\*/|\\\n)|(?P<text>"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(?P<name>[A-Za-z_]\w*)|(?P<num>\.?\d(?:[eEpP][+-]|[\w.])*)|(?P<op><<=|>>=|\.\.\.|->|\+\+|--|<=|>=|==|!=|&&|\|\||<<|>>|[-+*/%&|^]=|\#\#|.)''', re.S)
 DIRECTIVE = re.compile(r'^[ \t]*#(?:[^\n\\]|\\.|\\\n)*', re.M)
@@ -10,7 +10,12 @@ INLINE = re.compile(r'__builtin_|__atomic_|__sync_|_?_?(?:mem|str|stp|wmem|wcs|b
 COPIES = {p + n for p in ('', '__builtin_') for n in ('memcpy', 'memmove', 'memset')}
 SCALAR = re.compile(r'__builtin_(?:(?:ctz|clz|clrsb|popcount|parity|ffs)(?:l|ll)?|bswap(?:16|32|64))')
 NUMBER = re.compile(r'(0[xX][0-9a-fA-F]+|0[bB][01]+|\d+)[uUlL]*')
-OPS = set('+ - * / % & | ^ ~ ( ) << >>'.split())
+LEVELS = ('|',), ('^',), ('&',), ('<<', '>>'), ('+', '-'), ('*', '/', '%')
+TOP = (1 << 31) - 1
+SAMPLES = sorted({*range(33), *((1 << k) - e for k in range(5, 32) for e in (0, 1) if (1 << k) - e <= TOP)})
+REMARK = re.compile(r"""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//(?:\\\n|[^\n])*|/\*.*?\*/""", re.S)
+ODD = re.compile(r'<:|:>|%:|\?\?[=(/)\'<!>-]|\bpop_macro\b')
+TUNED = re.compile(r'\b(?:__)?optimize(?:__)?\b|#\s*pragma\s+GCC\s+\w+_options')
 OPENS, CLOSES = '([{', ')]}'
 DEEP = 8
 
@@ -38,16 +43,62 @@ def close(toks, at):
 
 class Source:
     def __init__(self, text):
-        self.macros, self.types, self.values, self.sizes, self.tops = {}, set(), {}, {}, set()
+        self.macros, self.types, self.values, self.sizes, self.flags, self.tops = {}, set(), {}, {}, set(), set()
+        self.since, self.vague = {}, set()
+        self.torn, self.cuts, ways, deep = bool(ODD.search(text)), [], [], 0
+
+        def remark(m):
+            if m[1]:
+                return m[0]
+            self.torn = self.torn or '\n' in m[0] and text[text.rfind('\n', 0, m.start()) + 1:m.start()].lstrip()[:1] == '#'
+            return re.sub(r'[^\n]', ' ', m[0])
 
         def directive(m):
-            if d := DEFINE.match(m[0]):
-                self.macros[d[1]] = [p.strip() for p in d[2][1:-1].split(',')] if d[2] else None, [t[:2] for t in scan(d[3])]
+            nonlocal deep
+            line, word = plain.count('\n', 0, m.start()) + 1, re.match(r'\s*#\s*(\w*)\s*(\w*)', m[0])
+            self.cuts.append(line)
+            if word[1] in ('if', 'ifdef', 'ifndef', 'elif', 'elifdef', 'elifndef', 'else', 'endif'):
+                deep += (word[1] in ('if', 'ifdef', 'ifndef')) - (word[1] == 'endif')
+                ways.append((line, deep > 0))
+            elif word[1] == 'line' or word[1].isdigit():
+                self.torn = True
+            elif word[1] == 'undef':
+                self.vague.add(word[2])
+            elif d := DEFINE.match(m[0]):
+                self.vague |= {d[1]} if d[1] in self.macros or deep else set()
+                self.macros[d[1]] = [p.strip() for p in d[2][1:-1].split(',')] if d[2] else None, [*self.macros.get(d[1], (None, []))[1], *(t[:2] for t in scan(d[3]))]
+                self.since[d[1]] = line
             return re.sub(r'[^\n]', ' ', m[0])
-        self.toks = scan(DIRECTIVE.sub(directive, text))
+        plain = REMARK.sub(remark, text)
+        self.tuned = bool(TUNED.search(plain))
+        self.toks = scan(DIRECTIVE.sub(directive, plain))
+        self.torn = self.torn or deep != 0 or self.uneven(ways) or self.pierced()
+        self.below = [(lo, hi) for (lo, inside), (hi, _) in zip(ways, ways[1:]) if inside]
         self.parts, self.part, self.heads, self.tails = [], [], set(), set()
         self.split()
         self.named()
+
+    def uneven(self, ways):
+        lines = [t[2] for t in self.toks]
+        for (lo, inside), (hi, _) in zip(ways, ways[1:]):
+            deep = 0
+            for t in self.toks[bisect.bisect_right(lines, lo):bisect.bisect_left(lines, hi)] if inside else ():
+                deep += (t[0] == 'op') * ((t[1] in OPENS) - (t[1] in CLOSES))
+                if deep < 0:
+                    return True
+            if deep:
+                return True
+        return False
+
+    def pierced(self):
+        deep, k = 0, 0
+        for kind, s, line, _ in self.toks if self.cuts else ():
+            while k < len(self.cuts) and self.cuts[k] < line:
+                if deep > 0:
+                    return True
+                k += 1
+            deep += (kind == 'op') * ((s in ('(', '[')) - (s in (')', ']')))
+        return False
 
     def split(self):
         start, open_ = 0, []
@@ -103,7 +154,9 @@ class Source:
             if seg and seg[0][1] == 'typedef':
                 self.types.update(t[1] for t in seg if t[0] == 'name')
                 if len(seg) > 2 and all(t[0] == 'name' for t in seg) and (size := basic([t[1] for t in seg[1:-1]])):
-                    self.sizes[seg[-1][1]] = size
+                    twice = self.sizes.get(seg[-1][1], size) != size or any(lo < seg[0][2] < hi for lo, hi in self.below)
+                    self.sizes[seg[-1][1]] = 0 if twice else size
+                    self.flags |= {seg[-1][1]} if twice or {t[1] for t in seg} & {'_Bool', 'bool'} else set()
             if seg and any(t[1] in ('struct', 'union', 'enum') for t in seg):
                 self.types.update(t[1] for p, t in zip(seg, seg[1:]) if p[1] in ('struct', 'union', 'enum') and t[0] == 'name')
             if a and self.toks[a - 1][1] == '{' and any(t[1] == 'enum' for t in self.toks[max(0, a - 3):a]):
@@ -113,6 +166,8 @@ class Source:
 
     def around(self, line, col):
         toks = self.toks
+        if self.torn:
+            return None
         if not toks:
             return []
         if col > 0:
@@ -127,7 +182,7 @@ class Source:
 
     def body(self, name, line):
         toks = self.toks
-        for k, t in enumerate(toks):
+        for k, t in enumerate(toks if not self.torn else ()):
             if t[:3] == ('name', name, line) and k + 1 < len(toks) and toks[k + 1][1] == '(' and (end := close(toks, k + 1)) and end + 1 < len(toks) and toks[end + 1][1] == '{' and (last := close(toks, end + 1)):
                 return end + 1, last
         return None
@@ -182,12 +237,14 @@ class Source:
         while k < len(seg):
             t = seg[k]
             row = self.macros.get(t[1]) if t[0] == 'name' else None
+            if t[0] == 'name' and t[1] in self.vague:
+                return None
             if row is None or row[0] is not None and not (k + 1 < len(seg) and seg[k + 1][1] == '('):
                 out.append(t)
                 k += 1
                 continue
             params, body = row
-            if any(b[1] in ('#', '##') for b in body):
+            if t[2] <= self.since[t[1]] or any(b[1] in ('#', '##') for b in body):
                 return None
             body, k = [(*b, *t[2:]) for b in body], k + 1
             if params is not None:
@@ -229,7 +286,7 @@ def load(path, digest, beside=None):
 class Said:
     def __init__(self):
         self.names, self.bad, self.wild, self.through, self.loose, self.past = set(), [], '', False, set(), []
-        self.asked, self.open = {}, set()
+        self.asked, self.open, self.exact, self.marks = {}, set(), [], set()
 
     def stop(self, why):
         self.wild = self.wild or why
@@ -245,29 +302,219 @@ def literal(s):
         return None
 
 
+class Unread(Exception):
+    pass
+
+
+class Term:
+    def __init__(self, toks, world):
+        self.toks, self.world, self.at, self.atoms, self.loads = toks, world, 0, {}, {}
+        self.tree = self.level(0)
+        if self.at != len(toks):
+            raise Unread
+
+    def peek(self):
+        return self.toks[self.at][1] if self.at < len(self.toks) and self.toks[self.at][0] == 'op' else ''
+
+    def level(self, n):
+        if n == len(LEVELS):
+            return self.unary()
+        left = self.level(n + 1)
+        while self.peek() in LEVELS[n]:
+            op, self.at = self.peek(), self.at + 1
+            left = op, left, self.level(n + 1)
+        return left
+
+    def unary(self):
+        if self.at >= len(self.toks):
+            raise Unread
+        toks, (kind, s, *_) = self.toks, self.toks[self.at]
+        if kind == 'num' or kind == 'text' and s[0] == "'" and len(s) == 3 and s.isascii():
+            v, self.at = literal(s) if kind == 'num' else ord(s[1]), self.at + 1
+            if v is None or v > TOP:
+                raise Unread
+            return 'num', v
+        if kind == 'op' and s in ('-', '~'):
+            self.at += 1
+            return s, self.unary()
+        if kind == 'op' and s in ('*', '++', '--'):
+            return self.aimed(self.at)
+        if s == '(':
+            end = close(toks, self.at)
+            if end is None:
+                raise Unread
+            if (most := self.cast(toks[self.at + 1:end])) and end + 1 < len(toks) and typed(toks, end, self.world):
+                self.at = end + 1
+                return 'cast', most, self.unary()
+            self.at += 1
+            v = self.level(0)
+            if self.at != end or end + 1 < len(toks) and toks[end + 1][1] in ('[', '.', '->', '(', '++', '--'):
+                raise Unread
+            self.at = end + 1
+            return v
+        if kind != 'name':
+            raise Unread
+        if s in self.world.values and s not in self.world.vars:
+            self.at += 1
+            if not 0 <= self.world.values[s] <= TOP:
+                raise Unread
+            return 'num', self.world.values[s]
+        return self.called() if s not in self.world.vars else self.path(self.at)
+
+    def cast(self, toks):
+        names, sizes = [t[1] for t in toks], getattr(self.world, 'sizes', {})
+        if not names or any(t[0] != 'name' for t in toks) or set(names) & {'float', 'double', 'void', '_Complex', 'struct', 'union', *self.world.values}:
+            return 0
+        if set(names) <= KEYWORDS:
+            size = basic(['long'] if names[-1] in ('size_t', 'ssize_t', 'ptrdiff_t', 'intptr_t', 'uintptr_t') else names)
+            return 0 if size is None else 1 if set(names) & {'_Bool', 'bool'} else min(TOP, (1 << 8 * size - 1) - 1)
+        return 0 if len(names) > 1 or names[0] not in sizes and names[0] not in self.world.known else min(TOP, (1 << 8 * sizes[names[0]] - 1) - 1) if names[0] in sizes else 1
+
+    def aimed(self, start):
+        while self.peek() in ('*', '++', '--'):
+            self.at += 1
+        if self.peek() == '(' and (end := close(self.toks, self.at)):
+            self.at = end + 1
+            return self.atom(start, 1, self.loose(self.toks[start:end]))
+        if self.at < len(self.toks) and self.toks[self.at][0] == 'name' and self.toks[self.at][1] in self.world.vars:
+            star = any(t[1] == '*' for t in self.toks[start:self.at])
+            return self.path(self.at, self.at if not star else start)
+        raise Unread
+
+    def loose(self, toks):
+        return any(t[0] == 'name' and t[1] in self.world.vars and t[1] not in self.world.fixed and t[1] not in self.world.arrays and not (p and p[1] in ('.', '->')) for p, t in zip([None, *toks], toks))
+
+    def called(self):
+        toks, start = self.toks, self.at
+        s, end = toks[start][1], close(toks, start + 1) if start + 1 < len(toks) and toks[start + 1][1] == '(' else None
+        if end is None or s in KEYWORDS:
+            raise Unread
+        args = toks[start + 2:end]
+        if SCALAR.fullmatch(s) and (len(args) != 1 or not self.loose(args)) or not SCALAR.fullmatch(s) and INLINE.match(s) or not self.loose(args):
+            raise Unread
+        self.at = end + 1
+        self.after()
+        return self.atom(start, 1, True)
+
+    def after(self):
+        out = []
+        while (s := self.peek()) in ('[', '.', '->', '++', '--') and s:
+            end = close(self.toks, self.at) if s == '[' else self.at + (s in ('.', '->'))
+            if end is None or end >= len(self.toks):
+                raise Unread
+            if s not in ('++', '--'):
+                out.append((s, self.toks[self.at + 1:end] if s == '[' else self.toks[end][1]))
+            self.at = end + 1
+        return out
+
+    def path(self, at, start=None):
+        name, world, start = self.toks[at][1], self.world, at if start is None else start
+        self.at = at + 1
+        steps, kind = self.after(), getattr(world, 'grains', {}).get(name)
+        free = any(self.loose(x) for s, x in steps if s == '[')
+        if not steps and start == at:
+            far = at > 1 and self.toks[at - 1][1] == '-' and self.toks[at - 2][1] in world.vars and self.toks[at - 2][1] not in world.arrays
+            if name in world.fixed or name in world.arrays and not far:
+                raise Unread
+            return self.atom(start, kind if isinstance(kind, int) else TOP if kind and kind[0] == 'to' else 1, True, name)
+        firm = name in world.fixed or name in world.arrays and not (kind and kind[0] == 'to' and not kind[2])
+        for s, x in steps:
+            kind = kind[1] if s == '[' and kind and kind[0] == 'to' else kind[1].get(x) if s == '.' and kind and kind[0] == 'in' else kind[1][1].get(x) if s == '->' and kind and kind[0] == 'to' and kind[1] and kind[1][0] == 'in' else None
+            kind = (kind,) if isinstance(kind, int) else kind
+        for t in self.toks[start:at]:
+            kind = kind[1] if t[1] == '*' and kind and kind[0] == 'to' else None
+            kind = (kind,) if isinstance(kind, int) else kind
+        return self.atom(start, kind[0] if kind and isinstance(kind[0], int) else 1, free or not firm)
+
+    def atom(self, start, most, free, name=None):
+        toks = self.toks[start:self.at]
+        key = name or ' '.join(t[1] for t in toks)
+        names = frozenset(t[1] for t in toks if t[0] == 'name')
+        frame, plain = ' '.join('#' if t[0] == 'num' else t[1] for t in toks), all(p[1] == '[' and q[1] == ']' for p, t, q in zip(toks, toks[1:], toks[2:]) if t[0] == 'num')
+        if not free or name is None and any(k != key and n == names and not (plain and even and form == frame) for k, (n, form, even) in self.loads.items()):
+            raise Unread
+        if name is None:
+            self.loads[key] = names, frame, plain
+        self.atoms[key] = most
+        return 'atom', key
+
+
+def worth(tree, env):
+    op = tree[0]
+    if op == 'num':
+        return tree[1]
+    if op == 'atom':
+        return env[tree[1]]
+    if op == 'cast':
+        v = worth(tree[2], env)
+        if v > tree[1]:
+            raise Unread
+        return v
+    if len(tree) == 2:
+        raise Unread
+    turned = [x[0] == '~' for x in tree[1:]]
+    if op == '&' and any(turned) and not all(turned):
+        a, b = tree[1:] if turned[1] else tree[:0:-1]
+        return worth(a, env) & ~worth(b[1], env)
+    a, b = worth(tree[1], env), worth(tree[2], env)
+    if op in ('/', '%') and b == 0 or op in ('<<', '>>') and b > 31:
+        raise Unread
+    v = {'+': a + b, '-': a - b, '*': a * b, '&': a & b, '|': a | b, '^': a ^ b}[op] if op in '+-*&|^' else a // b if op == '/' else a % b if op == '%' else a << b if op == '<<' else a >> b
+    if not 0 <= v <= TOP:
+        raise Unread
+    return v
+
+
+def apart(tree):
+    op = tree[0]
+    if op in ('num', 'atom'):
+        return tree[1] if op == 'num' else 0
+    if op == 'cast':
+        return apart(tree[2])
+    if len(tree) == 2:
+        return -apart(tree[1]) if op == '-' else ~apart(tree[1])
+    a, b = apart(tree[1]), apart(tree[2])
+    if op in ('/', '%'):
+        return 0 if b == 0 else a // b if op == '/' else a % b
+    if op in ('<<', '>>'):
+        return 0 if not 0 <= b < 32 else a << b if op == '<<' else a >> b
+    return {'+': a + b, '-': a - b, '*': a * b, '&': a & b, '|': a | b, '^': a ^ b}[op]
+
+
 def number(toks, world):
-    text = ''
-    for kind, s, *_ in toks:
-        if kind == 'num' and (v := literal(s)) is not None and v < 1 << 32:
-            text += str(v)
-        elif kind == 'text' and s[0] == "'" and len(s) == 3:
-            text += str(ord(s[1]))
-        elif kind == 'name' and s in world.values:
-            text += f'({world.values[s]})'
-        elif kind == 'op' and s in OPS:
-            text += '//' if s == '/' else s
-        else:
-            return None
-        text += ' '
-    if len(text) > 400 or '**' in text.replace(' ', '') or text.count('<<') > 1 or '<<' in text and any(int(d) > 64 for d in re.findall(r'\d+', text)):
+    if len(toks) == 2 and toks[0][1] == '-' and toks[1][0] == 'num' and toks[1][1][-1] not in 'uU':
+        toks, sign = toks[1:], -1
+    else:
+        sign = 1
+    if len(toks) > 200:
         return None
     try:
-        v = eval(text, {'__builtins__': {}})
-    except (SyntaxError, ArithmeticError, ValueError, TypeError):
+        t = Term(toks, world)
+        return None if t.atoms else sign * worth(t.tree, {})
+    except (Unread, RecursionError):
         return None
-    if not isinstance(v, int) or ('/' in text or '%' in text) and '-' in text or v < 0 and any(t[0] == 'num' and t[1][-1] in 'uU' for t in toks):
+
+
+def moves(toks, world):
+    if len(toks) > 200:
         return None
-    return v
+    try:
+        t = Term(toks, world)
+    except (Unread, RecursionError):
+        return None
+    seen = set()
+    for base in (0, 1, 2, 3, 7, 64, 127, 1 << 20):
+        for name, most in t.atoms.items():
+            for v in SAMPLES:
+                if v > most:
+                    break
+                try:
+                    seen.add(worth(t.tree, {**{n: min(base, m) for n, m in t.atoms.items()}, name: v}))
+                except Unread:
+                    continue
+                if len(seen) > 1:
+                    return apart(t.tree)
+    return None
 
 
 def choice(toks):
@@ -290,6 +537,8 @@ def index(toks, world):
     v = number(toks, world)
     if v is not None:
         return v
+    if getattr(world, 'still', True):
+        return None if moves(toks, world) is None else 'var'
     if any(t[1] == '?' or t[1] == ',' for t in toks):
         two = choice(toks) if sum(t[1] == '?' for t in toks) == 1 and not any(t[1] == ',' for t in toks) else None
         ways = [index(x, world) for x in two] if two and index(toks[:next(k for k, t in enumerate(toks) if t[1] == '?')], world) == 'var' else []
@@ -306,6 +555,12 @@ def read(source, segs, world, calls):
     out = Said()
     view = world if callable(world) else lambda n: world
     for n, seg in segs:
+        if seg and any(seg[0][2] < line <= seg[-1][2] for line in source.cuts):
+            out.stop('a directive inside the statement')
+            continue
+        if seg and seg[0][1] in PAST[:1] + PAST[3:]:
+            out.stop('a part of a value without a name')
+            continue
         plain = source.expand(seg)
         if plain is None:
             out.stop('a macro that is not read')
@@ -374,10 +629,12 @@ def sized(toks, k, world, source):
         return (size, stop) if size else None
     star = names[:1] == ['*']
     inner = inner[star:]
-    if not inner or inner[0][1] not in world.arrays or inner[0][1] in world.mixed:
+    if not inner or inner[0][1] not in owned(world) or inner[0][1] in world.mixed:
         return None
     out = set()
-    for r in world.arrays[inner[0][1]]:
+    for r in owned(world)[inner[0][1]]:
+        if not r.type:
+            return None
         j, kind = 1, r.type
         while j < len(inner):
             if inner[j][1] == '[' and kind[0] == 'array' and (end := close(inner, j)):
@@ -390,6 +647,10 @@ def sized(toks, k, world, source):
             return None
         out.add(width(kind[2] if star else kind))
     return (out.pop(), stop) if len(out) == 1 else None
+
+
+def owned(world):
+    return getattr(world, 'own', world.arrays)
 
 
 def parts(toks):
@@ -415,32 +676,33 @@ def reach(toks, world):
             return None
     taken = bool(toks) and toks[0][1] == '&'
     toks = toks[taken:]
-    if not toks or toks[0][1] not in world.arrays or toks[0][1] in world.mixed:
+    if not toks or toks[0][1] not in owned(world) or toks[0][1] in world.mixed or any(not r.type for r in owned(world)[toks[0][1]]):
         return None
-    left = []
-    for r in world.arrays[toks[0][1]]:
-        j, kind, rest = 1, r.type, width(r.type)
+    left, spots = [], []
+    for r in owned(world)[toks[0][1]]:
+        j, kind, rest, off = 1, r.type, width(r.type), 0
         while j < len(toks) and toks[j][1] in ('[', '.'):
             if toks[j][1] == '[':
                 end = close(toks, j)
                 v = number(toks[j + 1:end], world) if end is not None and kind[0] == 'array' else None
                 if v is None or not 0 <= v <= kind[1]:
                     return None
-                kind, rest, j = kind[2], (kind[1] - v) * width(kind[2]), end + 1
+                kind, rest, off, j = kind[2], (kind[1] - v) * width(kind[2]), off + v * width(kind[2]), end + 1
             else:
                 hit = kind[2].get(toks[j + 1][1]) if kind[0] == 'struct' and j + 1 < len(toks) else None
                 if hit is None:
                     return None
-                kind, rest, j = hit[1], width(hit[1]), j + 2
+                kind, rest, off, j = hit[1], width(hit[1]), off + hit[0], j + 2
         if j < len(toks):
             v = number(toks[j + 1:], world) if toks[j][1] == '+' and kind[0] == 'array' and not taken else None
             if v is None or not 0 <= v <= kind[1]:
                 return None
-            rest = (kind[1] - v) * width(kind[2])
+            rest, off = (kind[1] - v) * width(kind[2]), off + v * width(kind[2])
         elif kind[0] != 'array' and not taken:
             return None
         left.append(width(kind) if kind[0] == 'array' and j == len(toks) else rest)
-    return toks[0][1], min(left)
+        spots += [] if r.place is None else [r.place + off]
+    return toks[0][1], min(left), spots
 
 
 def copied(toks, k, world, out, source):
@@ -451,11 +713,13 @@ def copied(toks, k, world, out, source):
         return None
     own = 1 if toks[k][1].endswith('memset') else 2
     rows = [(a, reach(a, world)) for a in args[:own]]
-    if any(n > r[1] if r else any(t[1] in world.arrays for t in a) for a, r in rows):
+    if any(n > r[1] if r else any(t[1] in world.arrays or p[1] == '&' and t[1] in owned(world) and q[1] not in ('[', '->') for p, t, q in zip([('op', ''), *a], a, [*a[1:], ('op', '')])) for a, r in rows):
         return None
     for a, r in rows:
         if r:
-            out.names.add(r[0])
+            out.names |= {r[0]} & world.arrays.keys()
+            out.marks.add(r[0])
+            out.exact += [(x, x + n) for x in r[2]]
             continue
         taken = a[:1] != [] and a[0][1] == '&'
         if len(a) == taken + 1 and not taken or len(a) > taken + 1 and (close(a, 2) == len(a) - 1 and a[2][1] == '[' if taken else a[1][1] in ('+', '-')):
@@ -474,6 +738,12 @@ def walk(toks, world, out, source):
         kind, s = toks[k][:2]
         before, after = toks[k - 1] if k else ('op', '', 0, 0), toks[k + 1] if k + 1 < len(toks) else ('op', '', 0, 0)
         if kind == 'op':
+            if s == '{' and before[1] == ')' and not bare_value(toks, k):
+                out.stop('a value in braces that is not read')
+            if s == '&' and after[1] == '(' and unary(toks, k, world) and ((end := close(toks, k + 1)) is None or end + 1 < len(toks) and toks[end + 1][1] in PAST or goes_on(toks, k, end + 1)):
+                out.stop('a place counted from an address')
+            if s in ('.', '[') and before[1] == ')' and kept_apart(toks, k, world):
+                out.stop('a part of a value without a name')
             if s == '->' or s == '[':
                 lent(toks, k - 1, world, out)
             if s == '*' and unary(toks, k, world):
@@ -492,6 +762,8 @@ def walk(toks, world, out, source):
             out.names.add(s)
             k = mention(toks, k, world, out, source)
             continue
+        if s in owned(world) and s in world.vars and after[1] != '(':
+            single(toks, k, world, out)
         if after[1] == '(' and s not in KEYWORDS and s not in world.vars:
             if SCALAR.fullmatch(s):
                 pass
@@ -507,6 +779,25 @@ def walk(toks, world, out, source):
         elif not (s in KEYWORDS or s in world.vars or s in world.known or s in source.types or s in source.tops or s in world.values or after[1] == ':' or s == 'sizeof'):
             out.stop(f'{s} is not known')
         k += 1
+
+
+def familiar(toks, world, source):
+    for p, t, q in zip([('op', ';')] + toks, toks, toks[1:] + [('op', '')]):
+        s = t[1]
+        if t[0] == 'name' and p[1] not in ('.', '->', 'goto') and not (q[1] == ':' and p[1] in (';', '{', '}', ':')) and not (s in KEYWORDS or s in world.vars or s in world.known or s in source.types or s in source.tops or s in world.values or INLINE.match(s) or s.startswith('__attribute')):
+            return False
+    return True
+
+
+def lent_out(toks):
+    for k, t in enumerate(toks):
+        if t[1] == '{' and k and toks[k - 1][1] == ')' and not ((o := opener(toks, k - 1)) and toks[o - 1][1] in ('if', 'while', 'for', 'switch')) or t[1] == '.' and k and toks[k - 1][1] == ')':
+            yield None
+        if t[1] == '&':
+            while k + 1 < len(toks) and toks[k + 1][1] in ('(', '*', '&'):
+                k += 1
+            if k + 1 < len(toks) and toks[k + 1][0] == 'name':
+                yield toks[k + 1][1]
 
 
 def unary(toks, k, world):
@@ -541,6 +832,111 @@ def typed(toks, k, world):
     return False
 
 
+PAST = ('[', '+', '-', '->', '.')
+
+
+def kept_apart(toks, k, world):
+    o, j = opener(toks, k - 1), k
+    if o and (toks[o - 1][0] == 'name' and toks[o - 1][1] != 'return' or toks[o - 1][1] in (')', ']')):
+        while j + 1 < len(toks) and toks[j][1] == '.':
+            j += 2
+        return toks[k][1] == '.' and j < len(toks) and toks[j][1] == '['
+    return any(t[1] in world.arrays for t in toks[o:k])
+
+
+def bare_value(toks, k):
+    end, deep, open_ = close(toks, k), 0, None
+    for j in range(k - 1, -1, -1):
+        deep += (toks[j][0] == 'op') * ((toks[j][1] in CLOSES) - (toks[j][1] in OPENS))
+        if deep == 0:
+            open_ = j
+            break
+    if end is None or open_ is None or any(t[1] == '[' for t in toks[open_:k]) or open_ and toks[open_ - 1][1] == '&':
+        return False
+    return not (end + 1 < len(toks) and toks[end + 1][1] in PAST or goes_on(toks, open_, end + 1))
+
+
+def peeled(toks, lo, hi):
+    while lo and hi < len(toks) and toks[lo - 1][1] == '(' and toks[hi][1] == ')' and not (lo > 1 and toks[lo - 2][0] == 'name' and toks[lo - 2][1] != 'return'):
+        lo, hi = lo - 1, hi + 1
+    return lo, hi, toks[lo - 1][1] if lo else '', toks[hi][1] if hi < len(toks) else ''
+
+
+def opener(toks, k):
+    deep = 0
+    for j in range(k, -1, -1):
+        deep += (toks[j][0] == 'op') * ((toks[j][1] in CLOSES) - (toks[j][1] in OPENS))
+        if deep == 0:
+            return j
+    return 0
+
+
+def taken(toks, lo, world):
+    if lo < 1 or toks[lo - 1][1] != '&' or lo > 1 and not unary(toks, lo - 1, world) and toks[lo - 2][1] != ')':
+        return False
+    if lo < 2 or unary(toks, lo - 1, world):
+        return True
+    o = opener(toks, lo - 2)
+    return not (o and toks[o - 1][0] == 'name' and toks[o - 1][1] != 'return') and not any(t[1] in world.vars for t in toks[o:lo - 2])
+
+
+def turned(toks, lo, hi, world):
+    c = lo - 1
+    if c < 0 or toks[c][1] != ')':
+        return None
+    o = opener(toks, c)
+    if o and toks[o - 1][1] in ('if', 'while', 'for', 'switch'):
+        return None
+    if not typed(toks, c, world):
+        return -1
+    lo, hi, before, after = peeled(toks, o, hi)
+    if before != '*' or not unary(toks, lo - 1, world):
+        return 0
+    names = [t[1] for t in toks[o + 1:c]]
+    if names[-1] != '*' or names.count('*') != 1:
+        return -1
+    sizes = getattr(world, 'sizes', {})
+    return (sizes.get(names[0]) if len(names) == 2 and names[0] in sizes else basic(names[:-1]) if set(names[:-1]) <= KEYWORDS and names[:-1] else None) or -1
+
+
+def within(toks, lo):
+    deep = 0
+    for j in range(lo - 1, -1, -1):
+        deep += (toks[j][0] == 'op') * ((toks[j][1] in CLOSES) - (toks[j][1] in OPENS))
+        if deep == -1:
+            return toks[j][1] == '['
+    return False
+
+
+def single(toks, k, world, out):
+    name, k, at = toks[k][1], k + 1, k
+    ways = []
+    for r in owned(world)[name]:
+        j, kind, off, size = k, r.type, 0, width(r.type) if r.type else r.size
+        while kind and kind[0] == 'struct' and j + 1 < len(toks) and toks[j][1] == '.':
+            hit = kind[2].get(toks[j + 1][1])
+            if hit is None:
+                while j + 1 < len(toks) and toks[j][1] == '.':
+                    j += 2
+                break
+            off, kind, j = off + hit[0], hit[1], j + 2
+            size = width(kind)
+        ways.append((r, off, size, j))
+    last = max(w[3] for w in ways)
+    lo, hi, before, after = peeled(toks, at, last)
+    held = taken(toks, lo, world) and not (lo == at and after in ('[', '->'))
+    cast = turned(toks, lo - 1, hi, world) if held else None
+    if held and (after in PAST and not (cast and cast > 0 and after in ('+', '-')) or goes_on(toks, lo - 1, hi) or cast == -1 or lo > 1 and toks[lo - 2][1] == '+' or within(toks, lo - 1)):
+        out.stop(f'a place counted from {name} that is not read')
+    for r, off, size, _ in ways:
+        out.marks.add(name)
+        whole = width(r.type) if r.type else r.size
+        if held and cast and cast > 0 and size and off + cast > whole:
+            out.stop(f'{name} through a larger type')
+        elif r.place is not None and size:
+            out.exact.append((r.place + off, r.place + off + (cast if held and cast and cast > 0 else size)))
+
+
 def goes_on(toks, k, end):
     while end < len(toks) and toks[end][1] == ')':
         deep, open_ = 0, None
@@ -560,15 +956,17 @@ def goes_on(toks, k, end):
 
 def mention(toks, k, world, out, source):
     at, name = k, toks[k][1]
-    before = toks[k - 1][1] if k else ''
     k += 1
+    out.marks.add(name)
     if toks[at][2:] in world.made.get(name, ()):
+        out.exact += [(r.place, r.place + width(r.type)) for r in world.arrays[name] if r.place is not None and r.type]
         while k < len(toks) and toks[k][1] == '[':
             k = (close(toks, k) or len(toks)) + 1
         return k
     ends, inner = [k], []
     for r in world.arrays[name]:
         j, kind, off, free, bad = k, r.type, 0, False, False
+        slips = []
         while j < len(toks) and toks[j][1] in ('[', '.', '->'):
             if toks[j][1] == '[':
                 end = close(toks, j)
@@ -585,6 +983,7 @@ def mention(toks, k, world, out, source):
                     v = 0
                 if v == 'var':
                     free = True
+                    slips.append((moves(toks[j + 1:end], world) or 0, kind[1], width(kind[2])))
                 else:
                     bad, off = bad or not 0 <= v < kind[1], off + v * width(kind[2])
                 kind, j = kind[2], end + 1
@@ -596,11 +995,17 @@ def mention(toks, k, world, out, source):
                 return j + 1
             off, kind, j = off + hit[0], hit[1], j + 2
         ends.append(j)
-        after, last = toks[j][1] if j < len(toks) else '', j
-        cast = before == ')' and typed(toks, at - 1, world)
-        if kind[0] == 'array' and before == '+' or (cast and kind[0] == 'array' or before == '&') and after in ('+', '-'):
+        lo, hi, before, after = peeled(toks, at, j)
+        held, last = taken(toks, lo, world), j
+        gone = kind[0] == 'array' or held
+        cast = turned(toks, lo - held, hi, world) if gone else None
+        read = cast is not None and cast > 0
+        star = kind[0] == 'array' and before == '*' and after in ('+', '-')
+        if gone and lo < at and after in PAST and not star:
             out.stop(f'a place counted from {name} that is not read')
-        elif kind[0] == 'array' and after in ('+', '-'):
+        elif kind[0] == 'array' and before == '+' or held and lo > 1 and toks[lo - 2][1] == '+' or (cast is not None and not read and kind[0] == 'array' or held and not read) and after in ('+', '-'):
+            out.stop(f'a place counted from {name} that is not read')
+        elif kind[0] == 'array' and after in ('+', '-') and lo == at and not star and not read:
             end = j + 1
             while end < len(toks) and toks[end][1] not in (',', ')', ']', '}', '<', '>', '<=', '>=', '==', '!=', '&&', '||', '?', ':', '='):
                 end = (close(toks, end) or len(toks)) + 1 if toks[end][1] in ('(', '[') else end + 1
@@ -609,18 +1014,30 @@ def mention(toks, k, world, out, source):
                 out.stop(f'a place counted from {name} that is not read')
             elif v == 'var':
                 free = True
+                v = moves(toks[j + 1:end], world) or 0
+                slips.append((v if after == '+' else -v, kind[1], width(kind[2])))
             else:
                 v = v if after == '+' else -v
                 bad, off, kind = bad or not 0 <= v < kind[1], off + v * width(kind[2]), kind[2]
-        if not free and (r.type[0] == 'array' or before == '&') and goes_on(toks, at, last) and (kind[0] == 'array' or before == '&' or last != j):
+        if cast == -1 or read and off + cast > width(r.type):
+            out.stop(f'{name} through another type')
+        if gone and before not in ('*', '-') and within(toks, lo - held):
+            out.stop(f'{name} between brackets')
+        if not free and (r.type[0] == 'array' or held) and goes_on(toks, at, last) and (kind[0] == 'array' or held or last != j):
             out.stop(f'a place counted from {name} that is not read')
         if bad and (free or r.place is None):
             out.stop(f'an index of {name} outside its array')
         elif bad:
             out.bad.append((r.place + off, r.place + off + max(1, width(kind))))
-            if before != '&' and (last == j or before == '*' or before == '(' and at > 1 and toks[at - 2][1] == '*'):
+            if not held and (last == j or before == '*' or before == '(' and at > 1 and toks[at - 2][1] == '*'):
                 out.past.append(out.bad[-1])
-        if free or kind[0] == 'array' or before == '&' or last != j:
+        elif free and r.place is not None:
+            out.bad += [(r.place + off + c * w, r.place + off + (c + 1) * w) for c, n, w in slips if not 0 <= c <= n]
+        elif r.place is not None and (last != j or kind[0] != 'array'):
+            out.exact.append((r.place + off, r.place + off + (cast if read else width(kind))))
+        elif r.place is not None and (read or before == '*'):
+            out.exact.append((r.place + off, r.place + off + (cast if read else width(kind[2]))))
+        if free or kind[0] == 'array' or held or last != j:
             out.loose.add(name)
     for a, b in inner:
         walk(toks[a:b], world, out, source)

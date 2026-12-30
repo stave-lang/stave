@@ -102,7 +102,7 @@ def step (wide : List String) (done : List Done) (r : Req) : Done × Option Stri
     | none => fail "one callee with two bounds"
     | some deps =>
     let mine := (ties.filter (!·.own)).map (fun t => if r'.deals.any fun p => p.1 == t.g then A64Safe.Aim.nameOf t.name else "callee:" ++ t.name) ++ byPointer r' l
-    let others := (namesOf r' v).filter fun n => !ready.any fun (_, d, _) => n == "contract:" ++ d.name || n == "contract:" ++ (d.name.drop 4).toString || n == "callee:" ++ d.name
+    let others := (namesOf r' v ++ wholeNames more).filter fun n => !ready.any fun (_, d, _) => n == "contract:" ++ d.name || n == "contract:" ++ (d.name.drop 4).toString || n == "callee:" ++ d.name
     let assumes := (others ++ mine ++ near.flatMap (·.assumes)).eraseDups
     let backs := (near.flatMap Done.said).eraseDups
     let ds := l.o.u.sig.depth
@@ -191,7 +191,7 @@ def ringStep (wide : List String) (rs : List Req) : Except String (List Done × 
   | some (f, fs) =>
     let ms ← ((whole.zip ts).zip (ls.zip fs)).mapM fun ((s, t), ((r', l), facts)) =>
       let (v, more) := pickText wide r'.name (study1 r' l)
-      if settledIn r'.name v.lean then .ok (⟨s, f, t, v.lean, facts, namesOf r' v, more⟩ : Member)
+      if settledIn r'.name v.lean then .ok (⟨s, f, t, v.lean, facts, (namesOf r' v ++ wholeNames more).eraseDups, more⟩ : Member)
       else .error ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ")
     let ds ← rs.mapM (dealAt wr)
     let text := String.join ((ms.zip ds).map fun (m, D) => m.said ++ m.baseSrc D ms) ++ String.join (ms.map fun m => fallSrc m.t m.f m.facts) ++

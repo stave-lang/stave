@@ -1,6 +1,7 @@
 import A64Safe.OutSure
 import A64Safe.OutAllFind
 import A64Safe.PassText
+import A64Safe.Trim
 
 set_option autoImplicit false
 
@@ -41,11 +42,17 @@ def puts (bs : List Blk) : List Nat :=
 
 def lessTo (to : List Nat) (c : Cfg) : List Nat := to.filter fun pc => !(c.sk.contains (code .wild pc) || c.sk.contains (code .raw pc))
 
+def trimmed (p : Plan) (bs : List Blk) (size : Size) (c : Cfg) (ap : List (Nat × Size) := []) : Cfg :=
+  let t := Trim.fewer c (quests p bs c)
+  if ok p.ws bs p.at_ size p.to t ap p.hint then t else c
+
 def tries (ws : List Width) (bs : List Blk) (ps : List (List Width)) (at_ : Nat) (size : Size) : Nat → List Nat → Option (List Nat × Cfg)
   | 0, _ => none
   | f + 1, to => do
     let c ← search ws bs ps at_ size to
-    if ok ws bs at_ size to { c with sk := [] } then return (to, { c with sk := [] })
+    if ok ws bs at_ size to { c with sk := [] } then
+      let len ← lenE ws size
+      return (to, trimmed ⟨ws, at_, len, to, [], []⟩ bs size { c with sk := [] })
     let less := lessTo to c
     if less.isEmpty || less == to then none else tries ws bs ps at_ size f less
 
@@ -65,7 +72,7 @@ def beside (ws : List Width) (bs : List Blk) (ps : List (List Width)) (size : Si
   | 0, _ => none
   | f + 1, p =>
     let c := searchP p bs ps size
-    if ok ws bs p.at_ size p.to { c with sk := [] } ap p.hint then some (p, { c with sk := [] }) else
+    if ok ws bs p.at_ size p.to { c with sk := [] } ap p.hint then some (p, trimmed p bs size { c with sk := [] } ap) else
     let qs := quests p bs c
     let near := (List.range bs.length).flatMap fun h => match c.ps[h]?, c.invs[h]? with
       | some ws, some I => Lent.picks c.M p.ap (open_ ws I) ws.length (body qs h)

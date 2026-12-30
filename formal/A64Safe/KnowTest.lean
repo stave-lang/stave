@@ -1,5 +1,7 @@
 import A64Safe.LiveVc
 import A64Run.KnowTable
+import A64Run.KnowMeet
+import A64Run.KnowPrint
 import A64Safe.KeepTest
 
 set_option autoImplicit false
@@ -157,10 +159,61 @@ theorem second_return_is_not_the_first {s v : State} {j k : Nat} (h : Firsts s k
 
 theorem lent_memory_is_held {u : Fn} {base : BitVec 64} {s0 s : State} {M : Mem} {a : BitVec 64} (h : (M a).isSome = true) : Held u base s0 M s a := .inl h
 
+def met (spec : String) : Bool := (Deal.parse "f" spec).isSome
+
+#guard Known.table.all Deal.can
+#guard met "a=w;ret=is.w.a0;tidy"
+#guard !met "a=x;ret=is.w.a0;tidy"
+#guard !met "a=w;ret=is.w.4294967296;tidy"
+#guard !met "a=ww;ret=is.w.add.a0.a1;tidy"
+#guard met "a=ww;ret=is.x.mul.a0.a1;tidy"
+#guard !met "a=xx;ret=is.x.mul.a0.a1;tidy"
+#guard met "a=x;ret=into.0.4;tidy"
+#guard !met "a=xx;ret=into.0.a1;tidy"
+#guard !met "a=w;ret=is.w.a0;keep=0;tidy"
+#guard met "a=w;ret=is.w.a0;keep=1;tidy"
+
+#guard met "a=w;ret=between.w.1.10;tidy"
+#guard met "a=x;ret=between.w.2.add.2147483647.mul.2147483648.min.1.t0;tidy"
+#guard met "a=w;ret=between.w.4.4;tidy"
+#guard !met "a=w;ret=between.w.5.4;tidy"
+#guard !met "a=w;ret=between.w.a0.10;tidy"
+#guard !met "a=w;ret=between.w.4294967296.4294967297;tidy"
+#guard !met "a=w;ret=between.w.1;tidy"
+#guard !met "a=w;ret=between.w.1.2.3;tidy"
+
+def numbers (l : List Nat) : List Got := l.map fun n => .val (.x (BitVec.ofNat 64 n))
+
+def shown (f : String) (l : List Nat) : Option String := (printed noMem noMem 100 f.toList (numbers l)).map String.ofList
+
+#guard shown "%u;%d;%i" [0, 4294967295, 7] == some "0;-1;7"
+#guard shown "%hhu;%hhd;%hu;%lu" [511, 255, 65537, 2 ^ 64 - 1] == some "255;-1;1;18446744073709551615"
+#guard shown "%5u|%-5u|%05d|%+d|% d" [42, 42, 4294967254, 42, 42] == some "   42|42   |-0042|+42| 42"
+#guard shown "%.3u|%6.3d|%.0u|%.0u|%05.1u" [7, 4294967289, 0, 1, 3] == some "007|  -007||1|    3"
+#guard shown "%x|%X|%#x|%#x|%#06x|%o|%#o|%#o" [255, 255, 255, 0, 255, 8, 8, 0] == some "ff|FF|0xff|0|0x00ff|10|010|0"
+#guard shown "%c%%%3c" [97, 98] == some "a%  b"
+#guard shown "%f" [1] == none
+#guard shown "%*u" [3, 1] == none
+#guard shown "%s" [1] == none
+#guard shown "%u" [] == none
+
+def held (l : List Nat) : Mem := fun a => if a.toNat < 4096 then none else (l[a.toNat - 4096]?).map (BitVec.ofNat 8)
+
+#guard (printed (held [104, 105, 0]) noMem 100 "<%s|%.1s|%4s>".toList (numbers [4096, 4096, 4096])).map String.ofList == some "<hi|h|  hi>"
+#guard (printed (held [104, 105]) noMem 100 "%s".toList (numbers [4096])).isNone
+#guard (printed (held [104, 105]) noMem 100 "%.2s".toList (numbers [4096])).map String.ofList == some "hi"
+
+theorem no_answer_fits {M z : Mem} {vs : List Got} (r : BitVec 64) : ¬ Back.fits M z vs r (.is .w (.lit (2 ^ 32))) = true := fun h => by
+  have h1 : (of64 .w r).toNat = 2 ^ 32 := beq_iff_eq.1 h
+  have h2 := (of64 .w r).isLt
+  rw [h1] at h2
+  exact absurd h2 (by decide)
+
 end A64Safe.KnowTest
 
 #print axioms A64Safe.KnowTest.double_free
 #print axioms A64Run.calls_kept_g
+#print axioms A64Run.can_met
 #print axioms A64Safe.fine_deal
 #print axioms A64Safe.fine_deal_g
 #print axioms A64Safe.fine_zeros

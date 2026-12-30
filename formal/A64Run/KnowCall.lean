@@ -73,7 +73,7 @@ def Firsts (s : State) (k : Nat) : Prop := ∀ j, j < k → ∀ v, runN j s = so
 
 def Back.hands : Back → Bool
   | .fresh _ => true
-  | .any | .same _ | .is _ _ | .upTo _ _ | .signed _ _ | .inside _ _ | .into _ _ => false
+  | .any | .same _ | .is _ _ | .upTo _ _ | .between _ _ _ | .signed _ _ | .inside _ _ | .into _ _ => false
 
 theorem given_hands {D : Deal} {M z : Mem} {vs : List Got} {r a : BitVec 64} (h : inBlock (D.given M z vs r) a = true) : D.back.hands = true := by
   unfold Deal.given at h

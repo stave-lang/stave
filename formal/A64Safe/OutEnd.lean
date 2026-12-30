@@ -388,15 +388,16 @@ theorem word_next {a p v q : BitVec 64} {R k : Prop} (h : R → k) : ((a = p →
 end A64Safe
 
 macro "out_core" : tactic => `(tactic| first
-  | assumption
+  | with_reducible assumption
   | bv_omega
   | (apply A64Safe.apart_of_diff <;> bv_omega)
+  | ((simp (disch := omega) only [A64Safe.sign_small] at *) <;> bv_omega)
+  | assumption
   | (simp -implicitDefEqProofs +decide only [A64Safe.and_low, A64Safe.and_high, bitvec_to_nat, Nat.reducePow, Nat.reduceMod,
       Nat.reduceSub, Nat.reduceAdd] at * <;> omega)
   | ((simp -implicitDefEqProofs +decide only [A64Safe.and_low, A64Safe.and_high, bitvec_to_nat, Nat.reducePow, Nat.reduceMod,
       Nat.reduceSub, Nat.reduceAdd] at *)
      (simp (disch := omega) only [Nat.mod_eq_of_lt] at *) <;> omega)
-  | ((simp (disch := omega) only [A64Safe.sign_small] at *) <;> bv_omega)
   | out_arith)
 
 macro "out_word" : tactic => `(tactic| first

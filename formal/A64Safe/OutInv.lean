@@ -1,6 +1,7 @@
 import A64Run.OutPlan
 import A64Safe.OutVcOk
 import A64Run.KnowTable
+import A64Run.KnowPrint
 import Std.Data.HashMap
 
 set_option autoImplicit false
@@ -154,6 +155,7 @@ structure Mach where
   stray : Bool := false
   lits : Array Nat := #[]
   made : Bool := false
+  vague : Option Nat := none
   hard : Array (BitVec 64 × Nat) := #[]
 
 def Mach.say (q : Mach) (e : Ev) : Mach :=
@@ -273,6 +275,9 @@ def dealValue (vs : List Got) (js : List (Nat × Nat)) (pe : List Prov) : Back �
   | .upTo w s => do
     let n := sizeN vs js s
     return (BitVec.ofNat 64 ((← match ← below 4 with | 0 => pure n | 1 => pure 0 | _ => below (n + 1)) + (← junk w)), .plain)
+  | .between w a b => do
+    let (lo, hi) := (sizeN vs js a, sizeN vs js b)
+    return (BitVec.ofNat 64 ((← match ← below 4 with | 0 => pure hi | 1 => pure lo | _ => (do return lo + (← below (hi - lo + 1)))) + (← junk w)), .plain)
   | .signed w s => do
     let n := min (sizeN vs js s) (2 ^ (w.bits - 1) - 1)
     return (BitVec.ofNat 64 (← match ← below 4 with | 0 => pure (2 ^ w.bits - 1) | 1 => pure n | _ => below (n + 1)), .plain)
@@ -345,7 +350,10 @@ def dealStep (hv : Bool) (pc up : Nat) (D : Deal) (vs : List Got) (pe : List Pro
     | _ => slip := some ⟨true, 0#64, 2 ^ 63⟩
   if slip.isSome then return (0#64, .plain, { q with halt := some slip })
   if D.gone || noneLeft vs js D.back then return (0#64, .plain, { q with halt := some none })
-  let (r0, rp0) ← dealValue vs js pe D.back
+  let text := if hv then none else D.printed M q.z vs
+  let (r0, rp0) ← match text with
+    | some l => (do return (BitVec.ofNat 64 (l.length + (← junk .w)), .plain))
+    | none => dealValue vs js pe D.back
   let mut r := r0
   let mut rp := rp0
   if let .fresh sz := D.back then
@@ -356,6 +364,20 @@ def dealStep (hv : Bool) (pc up : Nat) (D : Deal) (vs : List Got) (pe : List Pro
       rp := .buf (q.bArg + 2 * k)
   let s ← rnd
   if hv then return (r, rp, q)
+  if let some l := text then
+    if let some w := (D.writes M q.z vs r)[0]? then
+      let l := (if w.2.1 == 0 then [] else l.take (w.2.1 - 1) ++ [0#8]).toArray
+      match w.1 with
+      | .own _ o =>
+        let z := q.z
+        q := { q with z := fun x => match l[(x - o).toNat]? with | some b => some b | none => z x }
+      | .val (.x a) =>
+        q := { q with
+          w := (List.range l.size).foldl (fun w i => w.insert (UInt64.ofNat (a + BitVec.ofNat 64 i).toNat) (UInt8.ofNat (l[i]!).toNat)) q.w
+          fields := q.fields.filter fun (p, _, _) => !overlaps a l.size p 8 }
+      | _ => pure ()
+    return (r, rp, q)
+  if D.prints then q := { q with vague := q.vague <|> some q.tr.size }
   let ws := D.writes M q.z vs r
   let az (x : BitVec 64) : BitVec 8 := BitVec.ofNat 8 (mixH (UInt64.ofNat x.toNat) s >>> 9).toNat
   if ws.any fun w => match w with | (.own _ _, _, _) => true | _ => false then
@@ -626,6 +648,7 @@ structure Seen where
   over : Array (Nat × Int) := #[]
   stuck : Nat := 0
   slip : Option (Cx × Slip × UInt64) := none
+  slipMade : Bool := false
   loops : Nat := 0
   runs : Nat := 0
 
@@ -736,21 +759,26 @@ def drive (l : OLifted) (args : List Arg) (lvls : List Nat) (tries steps : Nat) 
           let k ← below (s.met[h]! + 1)
           if k < 1500 then s := { s with heads := s.heads.modify h (·.set! k (c, as.toArray)) }
         s := { s with met := s.met.modify h (· + 1) }
-        let (x, q') ← goBlk false rw bs[h]! as { q with tr := #[] } ps
-        for e in q'.tr do
+        let (x, q') ← goBlk false rw bs[h]! as { q with tr := #[], vague := q.vague.map fun _ => 0 } ps
+        for (e, i) in q'.tr.zipIdx do
           if isDeep c e then
             if s.deep.isNone then s := { s with deep := some (e.pc, e.st, e.n) }
             if !s.deepPcs.contains e.pc then s := { s with deepPcs := s.deepPcs.push e.pc }
           else
             s := note s c e
-            if s.bad.isNone && !inside1 c e then s := { s with bad := some (lvl, c, { e with sure := e.sure && !q'.made }, seed) }
+            let sure := e.sure && !q'.made && !q'.vague.any (· ≤ i)
+            if (s.bad.elim true fun b => sure && !b.2.2.1.sure) && !inside1 c e then s := { s with bad := some (lvl, c, { e with sure := sure }, seed) }
         if q'.stray then s := { s with stray := true }
         q := q'
         c := c.relive q'.blocks
         match x with
         | .ret _ => break
         | .stuck p =>
-          s := { s with stuck := s.stuck + 1, slip := worse l.o.u.size s.slip (p.map fun p => (c, p, seed)) }
+          s := { s with stuck := s.stuck + 1 }
+          let made := q'.made || q'.vague.isSome
+          if let some p := p then
+            if s.slip.isNone || s.slipMade && !made then s := { s with slip := some (c, p, seed), slipMade := made }
+            else if s.slipMade == made then s := { s with slip := worse l.o.u.size s.slip (some (c, p, seed)) }
           break
         | .jump h' as' ps' =>
           h := h'

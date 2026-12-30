@@ -387,6 +387,18 @@ int truth_holds(u64 a, u64 n, int heap) {
   for (int i = 0; i < nsects; i++) if (a >= sects[i].lo && a < sects[i].hi) return a + n <= sects[i].hi && !heap;
   return 0;
 }
+i64 truth_room(u64 a, int heap, int from) {
+  if (a >= stack_lo && a < stack_hi) return -1;
+  struct region *r = find(a);
+  if (r && a >= r->at && a <= r->at + r->len) {
+    if (!r->live || heap && (!r->heap || a != r->at) || from >= 0 && r->arg >= 0 && r->arg != from && r != find(args_[from])) return -1;
+    return (i64)(r->at + r->len - a);
+  }
+  if (from >= 0 || heap) return -1;
+  for (int i = 0; i < nsects; i++) if (a >= sects[i].lo && a < sects[i].hi) return (i64)(sects[i].hi - a);
+  return -1;
+}
+__attribute__((weak)) int truth_ret(int id, u64 v, const u64 *x);
 void truth_broken(int arg, int why) {
   int by = frames[nframes - 2].fn;
   note(here, 1000000 + 8 * arg + why, 0, 0, 0, (i64)((now->x[30] > text_lo && now->x[30] <= text_hi ? now->x[30] - 4 : jumped) - entries[by - 1]), by);
@@ -585,6 +597,7 @@ static void run(const struct fun *f, int no, int p) {
   running = 1;
   enter(&c);
   running = 0;
+  if (code == OK && truth_ret && (code_near = truth_ret(f->id, ret_x, args_))) { code = RESULT; code_addr = ret_x; }
   got.code = code; got.obj = code_obj; got.size = code_size; got.dir = code_dir; got.pc = code_pc; got.addr = code_addr; got.near = code_near; got.lib = code_lib;
   got.hash = code == OK ? digest(result(f->ret, ret_x, ret_d)) : code == ENDED ? digest(1) : 0;
   clear();

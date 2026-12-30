@@ -23,7 +23,7 @@ def SpanFills (M z : Mem) (vs : List Got) (p : Span) (x : BitVec 64) : Prop :=
 def ReadsM (b : Area) (W : BitVec 64 → Prop) (q : Now) : Move → Prop
   | .load _ l a => Reads b W (a.ev q.ρ .x) l.mw.bytes
   | .deal _ _ D _ as => D.cells = [] ∧ D.strs = [] ∧ ∀ p ∈ D.spans, SpanReads b W q.M q.z (as.map (Given.ev q.ρ)) p
-  | .ask _ _ | .free => False
+  | .ask _ _ => False
   | _ => True
 
 def FillsM (W : BitVec 64 → Prop) (q : Now) : Move → BitVec 64 → Prop
@@ -118,7 +118,7 @@ def movesQ (p : Plan) (K : Nat → Q) : List Move → Nat → Q
   | .deal pc _ D _ as :: t, n =>
     if D.cells.isEmpty && D.strs.isEmpty then spansQ p pc as D.spans (hav pc .x (n + p.ws.length) (hav pc .x (n + 1 + p.ws.length) (movesQ p K t (n + 2)))) else bad pc
   | .ask pc _ :: _, _ => bad pc
-  | .free :: _, _ => bad 0
+  | .free :: t, n => hav 0 .x (n + p.ws.length) (movesQ p K t (n + 1))
 
 def short : Nat := 2 ^ 19
 
@@ -564,7 +564,16 @@ theorem moves_ok (hp : Set_ p args b) {K : Nat → Q} {Z : Now → (BitVec 64 �
           · exact moves_ok hp hK t _ hl (hr.mono fun _ h => .inl h) h1
         · cases hq
       | ask pc g => exact (Ends.bad (h : Ends rw sk I τ (bad pc) (q.n + args.length) ρ' m)).elim
-      | free => exact (Ends.bad (h : Ends rw sk I τ (bad 0) (q.n + args.length) ρ' m)).elim
+      | free =>
+        simp only [Move.run] at hq
+        split at hq
+        · cases hq
+        · rename_i a _ _
+          cases hq
+          have h1 : Ends rw sk I τ (hav 0 .x (q.n + p.ws.length) (movesQ p K t (q.n + 1))) (q.n + args.length) ρ' m := h
+          rw [hg] at h1
+          obtain ⟨h4, h5⟩ := hav1 h1 hl a.r
+          exact ⟨True.intro, moves_ok hp hK t _ h4 hr h5⟩
       | fop w g as =>
         cases hq
         have h1 : Ends rw sk I τ (hav 0 w (q.n + p.ws.length) (movesQ p K t (q.n + 1))) (q.n + args.length) ρ' m := h

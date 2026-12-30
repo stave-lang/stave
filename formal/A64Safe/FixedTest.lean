@@ -32,6 +32,41 @@ def whole (line : String) : Option Req := (reqOf (line.replace "^0:4:0:32:0" "^0
 #guard ((reqOf reads).map fun r => { r.widen 4 with globs := [40] }).any fun r => r.datas.length == 1 && r.solid == []
 #guard ((reqOf reads).map fun r => { r with fixed := true }).any fun r => r.solid == [0] && r.fixedNames == ["table:fixed"]
 #guard ((reqOf (reads ++ " &!0:.rodata")).map fun r => { r with fixed := true }).any fun r => r.fixedNames == ["table:fixed:.rodata"] && r.placeOf 0 == " in .rodata"
+def placed := reads.replace "^0:4:0:32:0" "^0:4:4:40:1 ^=4:00000000010000000200000003000000040000000500000006000000070000000800000000000000 &!0:.rodata"
+def joinedTo (line : String) : Option (Req × String) := (lifted line).map fun (r, l) => (r, (study1 r l).1.row)
+
+#guard ((reqOf placed).map fun r => r.widen 4).any fun r => r.datas.map (fun p => (p.1, p.2.length)) == [(0, 40)] && r.names == ["globals:section"] && r.hazy == []
+#guard ((reqOf (placed.replace "000000 &!0" " &!0")).map fun r => r.widen 4).any fun r => r.datas == [] && r.hazy == [0]
+#guard (reqOf reads).any fun r => r.names == [] && r.hazy == []
+#guard (reqOf (reads ++ " &?table:fixed:.rodata &?globals")).any fun r => r.names == ["table:fixed:.rodata", "globals"] && r.edges.isEmpty && r.strays == []
+#guard (joinedTo placed).any fun p => (p.2.splitOn "[assume globals:section]").length == 2
+
+def reached (why : String) (a n : Nat) : Option Nat := (reqOf (reads.replace "^0:4:0:32:0" "^0:4:4:40:1")).bind fun r =>
+  r.crossed { heads := #[], bad := some (0, { as := [], bufs := #[(2, 4096#64, 32)] }, { pc := 0, a := BitVec.ofNat 64 a, n := n, st := false, why := why }, 0) }
+
+#guard reached "" 4128 4 == some 4 && reached "" 4128 8 == none && reached "" 4091 1 == none && reached "" 4092 4 == some 4
+#guard reached "snprintf" 4128 261 == some 4 && reached "snprintf" 4132 1 == none
+
+def zeroText (g : String) : String := s!"def f.zeros (g0 : BitVec 64) : A64Safe.Zeros := [(a1, g1.toNat), ({g}, 32)]\n\ntheorem f.outside (hz : A64Safe.ZerosHold (f.zeros g0) M)"
+
+#guard (reqOf (reads ++ " &!0:.rodata")).any fun r => r.zeroNames (zeroText "g0") == ["table:fixed:.rodata"] && r.zeroNames (zeroText "a0") == [] && r.zeroNames ((zeroText "g0").replace "ZerosHold" "") == []
+
+def heaped := "f\t+0x8\toutside\tinput\t\tload of 4 bytes at g0 + 20 with a0 -> object; seen in a run of the model, no theorem\n"
+
+#guard stamped "fn f w 0 0 d65f03c0 $16 #0:0:0" heaped == heaped
+#guard stamped "fn f w 0 0 d65f03c0 $16 #0:0:0 ^0:4:0:40:1" heaped == "f\t+0x8\toutside\tunknown\t\tload of 4 bytes at g0 + 20 with a0 -> object; the border of that variable is a guess, so it decides nothing; [assume globals:section]\n"
+#guard stamped "fn f w 0 0 d65f03c0 $16 #0:0:0 ^0:4:0:40:1" (heaped.replace " at g0" " at a0") == (heaped.replace " at g0" " at a0").replace "\n" "; [assume globals:section]\n"
+#guard ((stamped "fn f w 0 0 d65f03c0 $16 #0:0:0 &!0:.rodata" (heaped.replace " at g0" " at a0")).splitOn "\tunknown\t").length == 2
+#guard stamped "fn f w 0 0 d65f03c0 $16 #0:0:0 =0:f,g:.rodata &!0:.rodata" heaped == heaped
+
+def dark (tail : String) : List String := match lifted s!"fn f w 1 w 0 71000c1f 54000108 %page:1:0 %addlo:1:1:0 b8605821 %page:2:1 %addlo:2:2:1 b8616840 d65f03c0 52800000 d65f03c0 {tail}" with
+  | some (r, l) => (((study1 r l).1.row.splitOn "\t").drop 1).take 3
+  | none => []
+
+#guard (dark "$16 $16 #0:0:0 #1:1:0")[2]? == some "input"
+#guard (dark "$16 $16 #0:0:0 #1:1:0 &!0:.data.rel.ro")[2]? == some "unknown"
+#guard (dark "$16 $16 #0:0:0 #1:1:0 &!1:.data.rel.ro")[2]? == some "input"
+
 #guard (rows stores).contains ["+0x10", "table_write", "unknown"] && !(rows reads).any fun r => r[1]? == some "table_write"
 
 def inside := "fn old_l_ok w 2 p4*4 w 0 d10083ff aa1f03e8 910043e9 910003ea b868780b b8287948 b828792b 91000508 f100111f 54ffff61 12000428 910043e9 910003ea b8685929 b8685948 b090100 910083ff d65f03c0 &16:16 &32:16 &* &=5:32:16 &=6:16:16 &=13:16:16 &=14:32:16"

@@ -75,6 +75,15 @@ def areaOf? (s : String) : Option Area :=
     | _ => none
   else none
 
+def sectOf? (s : String) : Option (Nat × List (BitVec 8)) :=
+  if s.startsWith "^=" then
+    match (s.drop 2).toString.splitOn ":" with
+    | [k, b] => k.toNat?.bind fun k => (hexBytes? b).map fun b => (k, b)
+    | _ => none
+  else none
+
+def restOf? (s : String) : Option String := if s.startsWith "&?" then some (s.drop 2).toString else none
+
 structure Table where
   names : List String
   sec : String
@@ -173,14 +182,31 @@ structure Req where
   held : List (Nat × Aim.Src) := []
   firm : List (Nat × String) := []
   fixed : Bool := false
+  rests : List String := []
+  sects : List (Nat × List (BitVec 8)) := []
+
+def section_ : String := "globals:section"
+
+def Req.names (r : Req) : List String := (r.rests ++ if r.merged.isEmpty && !r.areas.any (·.guess) then [] else [section_]).eraseDups
+
+def Req.hazy (r : Req) : List Nat := (List.range r.globs.length).filter fun m =>
+  r.firm.any (·.1 == m) && !r.tabs.any (·.1 == m) && (r.datas.lookup m).map (·.length) != r.globs[m]?
+
+def tableName (s : String) : String := if s == "" then "table:fixed" else "table:fixed:" ++ s
+
+def Req.zeroNames (r : Req) (text : String) : List String :=
+  if (text.splitOn "A64Safe.ZerosHold").length < 2 then [] else
+  let said := match text.splitOn " : A64Safe.Zeros := " with
+    | _ :: t :: _ => (t.splitOn "\n").headD ""
+    | _ => ""
+  (((List.range r.globs.length).filter fun m => (said.splitOn s!"(g{m}, ").length > 1).map fun m => tableName ((r.firm.lookup m).getD "")).eraseDups
 
 def Req.solid (r : Req) : List Nat := (r.datas.filter fun (m, b) => !b.isEmpty && b.length ≤ 512 && r.globs[m]? == some b.length).map (·.1)
 
 def Req.still (r : Req) : List Nat := (r.datas.map (·.1) ++ r.tabs.map (·.1) ++ r.firm.map (·.1)).eraseDups
 
 def Req.fixedNames (r : Req) : List String :=
-  ((r.tabs.map (·.2.sec) ++ if r.fixed then r.solid.map fun m => (r.firm.lookup m).getD "" else []).eraseDups).map fun s =>
-    if s == "" then "table:fixed" else "table:fixed:" ++ s
+  ((r.tabs.map (·.2.sec) ++ if r.fixed then r.solid.map fun m => (r.firm.lookup m).getD "" else []).eraseDups).map tableName
 
 def Req.placeOf (r : Req) (m : Nat) : String := match r.firm.lookup m with
   | none | some "" => ""
@@ -226,7 +252,7 @@ def reqOf0 (l : String) : Option Req :=
              ghosts := (List.range texts.length).map (solid.length + ·), datas := blobs.zipIdx.map fun (b, i) => (globs0.length + i, b)
              code := codeRaw.map slot, data := dataOf raw
              odd := codeRaw.filter (·.startsWith "!") ++ if twice (dataOf raw).length gmap (codeRaw.map slot) then ["!both:constant"] else [], globs := globs, gmap := gmap, areas := raw.filterMap areaOf?
-             tabs := raw.filterMap tabOf?, words := words, edges := Border.edgesOf raw, strays := Border.oddsOf raw, firm := raw.filterMap firmOf? }
+             tabs := raw.filterMap tabOf?, words := words, edges := Border.edgesOf raw, strays := Border.oddsOf raw, firm := raw.filterMap firmOf?, rests := raw.filterMap restOf?, sects := raw.filterMap sectOf? }
   | _ => none
 
 def askOf (r : Req) (cs : List Callee) : A64Run.OutPlan.Ask :=
@@ -265,7 +291,9 @@ def Req.widen (r : Req) (sec : Nat) : Req :=
       areas := (r.areas.filter (·.sec != sec)).map fun b => { b with j := idx b.j }
       ghosts := r.ghosts.map idx
       datas := (r.datas.filter fun (j, _) => !gone.contains j && j != a.j).map (fun (j, b) => (idx j, b)) ++
-        (match joined ((a :: t).filterMap fun b => (r.datas.lookup b.j).map fun l => (b.off, l)) with | [] => [] | l => [(idx a.j, l)])
+        (match (r.sects.lookup sec).filter (·.length == a.size) with
+          | some l => [(idx a.j, l)]
+          | none => match joined ((a :: t).filterMap fun b => (r.datas.lookup b.j).map fun l => (b.off, l)) with | [] => [] | l => [(idx a.j, l)])
       firm := (r.firm.map (fun p => (idx p.1, p.2)) ++ r.datas.map (fun p => (idx p.1, ""))).eraseDups
       tabs := (r.tabs.filter fun (j, _) => !gone.contains j && j != a.j).map fun (j, n) => (idx j, n)
       words := r.words.map fun (j, k) => (idx j, idx k)
@@ -278,7 +306,7 @@ def Req.crossed (r : Req) (s : Seen) : Option Nat :=
   | some (_, c, e, _) =>
     let (i, d) := nearest c e.a
     (r.areas.find? fun a => r.args.length + a.j == i).bind fun a =>
-      if 0 ≤ d + a.off && d + a.off + e.n ≤ a.size then some a.sec else none
+      if 0 ≤ d + a.off && d + a.off + (if e.why == "" then e.n else 1) ≤ a.size then some a.sec else none
 
 def settle : Nat → Req → OLifted → Seen → R (Req × OLifted × Seen)
   | 0, r, l, s => return (r, l, s)
@@ -370,6 +398,33 @@ def sureOf (l : OLifted) : Bool := l.blocks.all fun b => b.moves.all fun m => ma
 
 def guessed : String := "; the run needs a value that the model leaves open, so it decides nothing"
 
+def dimmed : String := "; the run invented bytes of a constant table, so it decides nothing"
+
+def dim (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) (steps : Nat := 1200) : R Bool := do
+  let hazy := r.hazy.map (r.args.length + ·)
+  if hazy.isEmpty then return false
+  let bs := l.blocks.toArray
+  let spots := c.bufs.toList.filter fun (i, _, _) => hazy.contains i
+  let mut c := c
+  let mut q : Mach := startMach c seed
+  let mut h := 0
+  let mut as := c.as.take c.bArg
+  let mut ps := c.provs.take c.bArg
+  for _ in [0:steps] do
+    let (x, q') ← goBlk false l.o.u.sig.ret bs[h]! as { q with tr := #[] } ps
+    for e in q'.tr do
+      if !e.st && spots.any fun (_, p, n) => (e.a - p).toNat + (if e.why == "" then e.n else 1) ≤ n then return true
+      if !isDeep c e && !inside1 c e then return false
+    q := q'
+    c := c.relive q'.blocks
+    match x with
+    | .ret _ | .stuck _ => return false
+    | .jump h' as' ps' =>
+      h := h'
+      as := as'
+      ps := ps'
+  return false
+
 def beside (l : OLifted) (loose : List String) (away : Bool) : String :=
   if away then (if firm l.o.u then "" else "; the area was guessed and the frame goes on beside it, so it decides nothing")
   else if loose.isEmpty then "" else "; a callee may have written them, so it decides nothing"
@@ -445,20 +500,28 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
   let sure := sureOf l
   let own := if whole then "" else " while the run stays in its own frame area and reads there only bytes that it wrote; no proof that it does"
   let names := contractNames kept ++ r.unknown.map (fun n => "callee:" ++ n) ++ (if wild then (if seen.stray then none else aims).elim ["callee:pointer"] (·.map ("callee:" ++ ·)) else [])
-  let names := names ++ r.fixedNames ++ (if r.words.isEmpty then [] else ["guard:fixed"])
+  let names := names ++ r.names ++ r.fixedNames ++ (if r.words.isEmpty then [] else ["guard:fixed"])
   let mark := mark ++ if r.fixed then s!"; {", ".intercalate (r.solid.map fun m => s!"g{m}{r.placeOf m}")}: a constant table with the bytes of the object, and nothing writes it: in a function that stores, each other buffer lies apart from it" else ""
   let pac := pac ++ if names.isEmpty then "" else s!"; [assume {" ".intercalate names}]"
+  let zeros (t : String) : String := match r.zeroNames t with | [] => "" | l => s!"; a constant table with the bytes of the object, and nothing writes it [assume {" ".intercalate l}]"
   if let some (_, c, e, seed) := seen.bad then
+    let murky ← dim r l c seed
+    let sure := sure && !murky
+    let e := { e with sure := e.sure && !murky }
+    let guessed := if murky then dimmed else guessed
     if e.why != "" then
       let what := if e.n ≥ 2 ^ 63 then e.why else
         let (i, d) := nearest c e.a
         s!"{e.why} is asked to {if e.st then "write" else "read"} {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"}"
-      return ⟨head ++ s!"{hx (4 * e.pc)}\tcontract\t{if e.sure then "input" else "unknown"}\t\t{what} with {countText allA argc c}{if e.sure then "; seen in a run of the model, no theorem" else ""}{sizeText r}{mark}{pac}", "", "", ""⟩
+      return ⟨head ++ s!"{hx (4 * e.pc)}\tcontract\t{if e.sure then "input" else "unknown"}\t\t{what} with {countText allA argc c}{if e.sure then "; seen in a run of the model, no theorem" else if murky then dimmed else ""}{sizeText r}{mark}{pac}", "", "", ""⟩
     let (i, d) := nearest c e.a
     let t := hitText r l c e seed
     let none_ := if t != "" then "" else if !sure then guessed else if e.sure then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
     return ⟨head ++ s!"{hx (4 * e.pc)}\toutside\t{if t != "" || sure && e.sure then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{if e.st then "store" else "load"} of {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"} with {countText allA argc c}{none_}{sizeText r}{mark}{pac}", "", "", t⟩
   if let some (c, p, seed) := seen.slip then
+    let murky ← dim r l c seed
+    let sure := sure && !murky && !seen.slipMade
+    let guessed := if murky then dimmed else guessed
     let size := l.o.u.size
     let away := p.away size
     let pc := if away && seen.deep.isNone then stopOf r l c seed else none
@@ -475,12 +538,12 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
     let n := l.blocks.length
     let s : Study := ⟨l, allA, Array.replicate n #[], Array.replicate n #[], Array.replicate n [], [], marksOf l.o.u.code⟩
     if let some t := Lent.rewrite r.name r.args r.globs ((Paper.mk r.name s r.globs r.gmap [] []).src r.strangers) p c then
-      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}", "", "", t⟩
+      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", "", "", t⟩
   if let some (q, c, rs) := ends then
     let n := l.blocks.length
     let s : Study := ⟨l, allA, Array.replicate n #[], Array.replicate n #[], Array.replicate n [], [], marksOf l.o.u.code⟩
     if let some t := Ends.rewrite r.name r.args r.globs ((Paper.mk r.name s r.globs r.gmap [] []).src r.strangers) q c rs then
-      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}", "", "", t⟩
+      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", "", "", t⟩
   let (s, wide, weak) ← study l allA seen
   let said := String.join ((List.range l.blocks.length).map fun h =>
     let ps := (l.names.toArray[h]!).toArray
@@ -488,7 +551,7 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
   if !weak.isEmpty then return ⟨head ++ s!"{", ".intercalate (weak.map fun p => hx (4 * p))}\toutside\tunknown\t\tno relation found that keeps the access inside; {seen.runs} runs stay inside{mark}{pac}", "", said, ""⟩
   let t := (Paper.mk r.name s r.globs r.gmap (r.tabs.map (·.1)) r.words).src r.strangers
   let t' := (Paper.mk r.name wide r.globs r.gmap (r.tabs.map (·.1)) r.words).src r.strangers
-  return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}", if t' == t then "" else t', said, t⟩
+  return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", if t' == t then "" else t', said, t⟩
 
 inductive Told where
   | yes
@@ -578,7 +641,7 @@ def study1 (r : Req) (l : OLifted) : Verdict × List String :=
     let seen : Seen ← if seen.bad.isSome || far.slip.isSome || (l.blocks.all fun b => b.moves.all fun m => match m with | .deal .. => false | _ => true) then pure seen else do
       let big ← drive l (allArgsL r l) [255, 256, 257, 4096, 16384, 65535, 65536] 2 60
       pure { seen with bad := big.bad }
-    let seen : Seen := { seen with slip := far.slip }
+    let seen : Seen := { seen with slip := far.slip, slipMade := far.slipMade }
     let (l, seen, v) ← recut r l seen (← outsideRow r l seen)
     let acc ← accessRows r.name (askOf r []) l (allArgsL r l) r.args.length seen
     let acc := writeRows r l ++ acc
@@ -614,12 +677,30 @@ def paperHead : String := "import A64Safe.LiveVc\nimport A64Run.KnowTable\nimpor
 def paperOf (t : String) : String :=
   (if (t.splitOn "A64Safe.Excl.").length > 1 then "import A64Safe.ExclEnd\n" else "") ++ paperHead ++ t
 
+def unproven : String := "; seen in a run of the model, no theorem"
+
+def loosely : String := "; the border of that variable is a guess, so it decides nothing"
+
+def stamped (l rows : String) : String :=
+  let raw := l.splitOn " "
+  let unsure := (raw.filterMap areaOf?).any (·.guess)
+  let tabs := (raw.filterMap tabOf?).map (·.1)
+  let dark := (raw.filterMap firmOf?).any fun (j, _) => j < (raw.filterMap globOf?).length && !tabs.contains j
+  let names := (raw.filterMap restOf? ++ if unsure then [section_] else []).eraseDups
+  let tag := s!"; [assume {" ".intercalate names}]"
+  let tame (s : String) : String := match s.splitOn "\t" with
+    | [f, pc, kind, "input", "", why] =>
+      let no (t : String) : String := "\t".intercalate [f, pc, kind, "unknown", "", why.replace unproven "" ++ t]
+      if dark then no dimmed else if unsure && (why.splitOn " at g").length > 1 then no loosely else s
+    | _ => s
+  "\n".intercalate ((rows.splitOn "\n").map fun s => if s == "" then s else tame s ++ if names.isEmpty || (s.splitOn tag).length > 1 then "" else tag)
+
 def runAll (argv : List String) (lines : List String) (mine : String → Bool → String → IO (Option String) := fun _ _ _ => pure none) : IO UInt32 := do
   let out := argv.headD "."
   let mut rows := ""
   for l in lines do
     if let some t ← mine out (argv.contains "facts") l then
-      rows := rows ++ t
+      rows := rows ++ stamped l t
       continue
     match reqOf l with
     | none => IO.println s!"bad request: {l}"

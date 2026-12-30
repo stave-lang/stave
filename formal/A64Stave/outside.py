@@ -94,7 +94,8 @@ def result(ret):
 def spoken(program, d, args, ret, words, calls, more=()):
     if ret is None or None in args:
         return None
-    return ' '.join(['fn', safety.old_name(program.key(d)), ret, str(len(args)), *args, str(len(calls)), *('!' + (program.key(c) if c.path else known.said(c.name, words)) for c in calls), *words, *more])
+    names, words = known.told([(program.key(c), True) if c.path else (c.name, False) for c in calls], words, program.objects[d.path].elf.jumps.get((d.section, d.value), {}))
+    return ' '.join(['fn', safety.old_name(program.key(d)), ret, str(len(args)), *args, str(len(names)), *('!' + n for n in names), *words, *more])
 
 
 def heaps(calls):

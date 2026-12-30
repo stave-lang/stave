@@ -1034,7 +1034,7 @@ theorem not_hit {y : BitVec 64} (h : (D.writes m noMem (gots vs) 0#64).any (lent
   intro q hq hw hs
   obtain ⟨h1, a, h2, h3⟩ := hs
   have h4 := List.any_eq_false.1 h
-  refine h4 (.val (.x (a + q.from_ m noMem (gots vs))), q.len m noMem (gots vs), match q.fill with | some f => f.ev m noMem (gots vs) 0#64 | none => q.len m noMem (gots vs)) ?_ ?_
+  refine h4 (.val (.x (a + q.from_ m noMem (gots vs))), q.len m noMem (gots vs), match q.fill with | some f => f.ev m noMem (gots vs) (D.back.whole 0#64) | none => q.len m noMem (gots vs)) ?_ ?_
   · refine List.mem_filterMap.2 ⟨q, hq, ?_⟩
     unfold Span.write
     rw [hw, h1, h2]

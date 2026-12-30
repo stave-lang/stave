@@ -319,6 +319,10 @@ def main():
             k, _, no, fn, off, line, text_ = first
             row[3:7] = k, '+0x' + off if fn == m['function'] else f'{fn}+0x{off}', f'src/{x["prefix"]}.c:{line}' if line else '', f'({shown[m["function"]][no]}): {text_}'[:300].replace('\t', ' ')
         rows.append(row)
+    shown_bad = {r[1] for r in rows if r[2] == 'bad'}
+    for r in rows:
+        if r[8] == 'bad' and r[1] not in shown_bad:
+            r[8] = ''
     with open(a.out + '/truth.tsv', 'w') as f:
         f.write('object\tfunction\tverdict\tkind\tplace\tsource\tinput\tbasis\tc_text\tmachine_only\tnote\truns\n' + ''.join('\t'.join(map(str, r)) + '\n' for r in rows))
     c = collections.Counter(r[2] for r in rows)

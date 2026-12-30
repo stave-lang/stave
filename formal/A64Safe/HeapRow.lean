@@ -129,6 +129,11 @@ structure Told1 where
   facts : String := ""
   last : String := ""
 
+def apartOf (w : Want) : Bool :=
+  let link (c : Heap.Cell) : Bool := match c with | .link .. => true | _ => false
+  let near := (w.args.filter (·.2.isPtr)).length + w.globs.length
+  2 ≤ near + (w.shapes.map fun s => s.bufs.length + (s.cells.filter (link ·.2)).length).sum
+
 def tell (r : OutRow.Req) (w : Want) (l : OLifted) (drops : List (Nat × Nat) := []) : R Told1 := do
   let w := { w with lits := OutRow.litsOf l }
   let ns := l.o.u.heads.map (·.params.length)
@@ -143,7 +148,7 @@ def tell (r : OutRow.Req) (w : Want) (l : OLifted) (drops : List (Nat × Nat) :=
   let stops := OutRow.stopsOf l
   let heapy := !noHeap w.shapes || w.args.any fun (_, k) => match k with | .blk .. => true | _ => false
   let mark := (if kept.isEmpty then "" else s!"; rests on the contract of {", ".intercalate kept}") ++ if loose.isEmpty then "" else s!"; assumes of {", ".intercalate loose}: it returns, keeps x19-x30, sp, d8-d15, the caller's frame and the code, and leaves everything mapped, so a use after free does not show"
-  let names := (if w.args.any (·.2.isPtr) then ["buffers"] else []) ++ (if w.shapes.isEmpty then [] else ["fields"]) ++
+  let names := (if w.args.any (·.2.isPtr) then ["buffers"] else []) ++ (if apartOf w then ["objects:apart"] else []) ++ (if w.shapes.isEmpty then [] else ["fields"]) ++
     (if w.shapes.any fun s => s.cells.any fun (_, c) => match c with | .link _ _ true none => true | _ => false then ["links"] else []) ++
     (if w.globs.isEmpty then [] else ["globals"]) ++ (if OutRow.hasPac l.o.u then ["no_pac"] else []) ++ (if heapy then ["blocks"] else []) ++
     OutRow.contractNames kept ++ r.unknown.map (fun s => s!"callee:{s}") ++ OutRow.byPointer r l

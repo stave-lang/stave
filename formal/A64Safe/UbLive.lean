@@ -95,36 +95,35 @@ theorem slot_decode {W : World} {i : Nat} {sl : Slot} {s : State} (hat : SlotAt 
     | .ldr .x false .x, ⟨w, imm, h1, h2, _⟩ => exact no h1 (by unfold keepsW retW; rw [h2]; exact ⟨rfl, rfl⟩) rfl
     | .ldr .w true .x, ⟨w, imm, h1, h2, _⟩ => exact no h1 (by unfold keepsW retW; rw [h2]; exact ⟨rfl, rfl⟩) rfl
 
-def InOwn (W : World) (a : BitVec 64) : Prop := ∃ d : Int, -big ≤ d ∧ d ≤ big ∧ a = spAt W.R d
+def InOwn (W : World) (D : Nat) (x : Touch) : Prop := ∃ d : Int, -(D : Int) ≤ d ∧ d + x.len ≤ 0 ∧ x.a = spAt W.R d
 
 def Above (W : World) (t : State) (a : BitVec 64) : Prop := ∃ d e : Int, a = spAt W.R d ∧ t.sp = spAt W.R e ∧ -big ≤ e ∧ e ≤ d ∧ d ≤ big
 
-def NotOwn (W : World) (L : List Nat) (t : State) (v : BitVec 64) : Prop :=
-  (∃ i, i ∈ L ∧ t.pc = pcOf W.base i) ∨ (∃ (k : Nat) (d : Int), -big ≤ d ∧ d ≤ big ∧ v = BitVec.ofInt 64 (W.R (.dat k) + d)) ∨ v.toNat < 4294967296
+def NotOwn (W : World) (L : List Nat) (os : List (Root × Int × Int)) (t : State) (v : BitVec 64) : Prop :=
+  (∃ i, i ∈ L ∧ t.pc = pcOf W.base i) ∨ ∃ o, o ∈ os ∧ o.1 ≠ .sp ∧ From W.R o v
 
-structure Alive (W : World) (L : List Nat) (ptr : Bool) (t : State) : Prop where
-  use : ∀ x, x ∈ touches t → pushes t = true ∨ Above W t x.a ∨ NotOwn W L t x.a
-  put : ∀ r, r ∈ keeps t → (∀ x, x ∈ touches t → InOwn W x.a) ∨ NotOwn W L t (gpr t r.toNat)
-  give : ptr = true → returns t = true → NotOwn W L t (gpr t 0)
+structure Alive (W : World) (D : Nat) (L : List Nat) (os : List (Root × Int × Int)) (ptr : Bool) (t : State) : Prop where
+  use : ∀ x, x ∈ touches t → pushes t = true ∨ Above W t x.a ∨ NotOwn W L os t x.a
+  put : ∀ r, r ∈ keeps t → (∀ x, x ∈ touches t → InOwn W D x) ∨ NotOwn W L os t (gpr t r.toNat)
+  give : ptr = true → returns t = true → NotOwn W L os t (gpr t 0)
 
 def ownA (a : AV) : Bool := decide (a.root = .sp ∧ -big ≤ a.lo ∧ a.hi ≤ big)
 
-def farA (L : List Nat) (i : Nat) (a : AV) : Bool :=
-  L.contains i || match a.root with
-    | .dat _ => decide (-big ≤ a.lo ∧ a.hi ≤ big)
-    | .num => decide (0 ≤ a.lo ∧ a.hi < 4294967296)
-    | .sp => false
+def inA (D : Nat) (y : Acc) : Bool := decide (y.a.root = .sp ∧ -(D : Int) ≤ y.a.lo ∧ y.a.hi + y.len ≤ 0)
+
+def farA (L : List Nat) (os : List (Root × Int × Int)) (i : Nat) (a : AV) : Bool :=
+  L.contains i || os.any fun o => decide (o.1 = a.root ∧ o.1 ≠ .sp ∧ o.2.1 ≤ a.lo ∧ a.hi ≤ o.2.2)
 
 def valA (A : St) (r : Nat) : AV := if r < 31 then at_ A.x r else lit 0
 
-def aliveChk (c : Cfg) (L : List Nat) (ptr : Bool) (i : Nat) (A : St) : Bool :=
+def aliveChk (c : Cfg) (D : Nat) (L : List Nat) (os : List (Root × Int × Int)) (ptr : Bool) (i : Nat) (A : St) : Bool :=
   match c.code[i]? with
   | none => false
   | some sl =>
     let l := accs c.al A sl
-    (l.all fun y => pushS sl || (ownA y.a && ownA A.sp && decide (A.sp.hi ≤ y.a.lo)) || farA L i y.a) &&
-      ((keepS sl).all fun r => (l.all fun y => ownA y.a) || farA L i (valA A r.toNat)) &&
-      (!ptr || !retS sl || farA L i (at_ A.x 0))
+    (l.all fun y => pushS sl || (ownA y.a && ownA A.sp && decide (A.sp.hi ≤ y.a.lo)) || farA L os i y.a) &&
+      ((keepS sl).all fun r => (l.all (inA D)) || farA L os i (valA A r.toNat)) &&
+      (!ptr || !retS sl || farA L os i (at_ A.x 0))
 
 theorem own_at {R : Roots} {a : AV} {v : BitVec 64} (h : a.Has R v) (hr : a.root = .sp) : ∃ d, a.lo ≤ d ∧ d ≤ a.hi ∧ v = spAt R d := by
   obtain ⟨o, h1, h2, _, h4⟩ := h
@@ -136,31 +135,18 @@ theorem own_at {R : Roots} {a : AV} {v : BitVec 64} (h : a.Has R v) (hr : a.root
   have := v.isLt
   omega
 
-theorem farA_ok {W : World} {L : List Nat} {i : Nat} {a : AV} {t : State} {v : BitVec 64} (hR : W.R .num = 0) (hp : t.pc = pcOf W.base i) (h : farA L i a = true) (ha : a.Has W.R v) : NotOwn W L t v := by
+theorem farA_ok {W : World} {L : List Nat} {os : List (Root × Int × Int)} {i : Nat} {a : AV} {t : State} {v : BitVec 64} (hp : t.pc = pcOf W.base i) (h : farA L os i a = true) (ha : a.Has W.R v) :
+    NotOwn W L os t v := by
   unfold farA at h
   rw [Bool.or_eq_true] at h
   rcases h with h | h
   · exact Or.inl ⟨i, List.contains_iff_mem.mp h, hp⟩
-  · obtain ⟨o, h1, h2, _, h4⟩ := ha
-    have := v.isLt
-    cases hr : a.root with
-    | sp => rw [hr] at h; cases h
-    | dat k =>
-      rw [hr] at h h4
-      have h := of_decide_eq_true h
-      refine Or.inr (Or.inl ⟨k, o, by omega, by omega, ?_⟩)
-      apply BitVec.eq_of_toNat_eq
-      rw [BitVec.toNat_ofInt]
-      omega
-    | num =>
-      rw [hr] at h h4
-      rw [hR] at h4
-      have h := of_decide_eq_true h
-      refine Or.inr (Or.inr ?_)
-      omega
+  · obtain ⟨o, h1, h2⟩ := List.any_eq_true.mp h
+    obtain ⟨e, n, l, u⟩ := of_decide_eq_true h2
+    exact Or.inr ⟨o, h1, n, from_ok ha e l u⟩
 
-theorem alive {c : Cfg} {inv : List (Nat × St)} {chk : Nat → St → Bool} {fuel : Nat} {L : List Nat} {ptr : Bool} (hc : check c inv chk fuel = true)
-    (hk : ∀ i A, chk i A = true → aliveChk c L ptr i A = true) {W : World} (h : Starts c W) {t : State} (hg : Goes c W t) : Alive W L ptr t := by
+theorem alive {c : Cfg} {inv : List (Nat × St)} {chk : Nat → St → Bool} {fuel D : Nat} {L : List Nat} {os : List (Root × Int × Int)} {ptr : Bool} (hc : check c inv chk fuel = true)
+    (hk : ∀ i A, chk i A = true → aliveChk c D L os ptr i A = true) {W : World} (h : Starts c W) {t : State} (hg : Goes c W t) : Alive W D L os ptr t := by
   obtain ⟨i, A, f, l, h1, h2, h3, h4, _⟩ := walk_sound hc h hg
   have hs := List.getElem?_eq_getElem (next_len h4)
   have k := hk i A h3
@@ -181,7 +167,7 @@ theorem alive {c : Cfg} {inv : List (Nat × St)} {chk : Nat → St → Bool} {fu
       obtain ⟨d, b1, b2, b3⟩ := own_at h6.1 a1.1
       obtain ⟨e, c1, c2, c3⟩ := own_at h2.sp a2.1
       exact Or.inr (Or.inl ⟨d, e, b3, c3, by omega, by omega, by omega⟩)
-    · exact Or.inr (Or.inr (farA_ok h.ok.num h1 k h6.1))
+    · exact Or.inr (Or.inr (farA_ok h1 k h6.1))
   · have k := List.all_eq_true.mp k2 r (d1 r hr)
     rw [Bool.or_eq_true] at k
     rcases k with k | k
@@ -189,8 +175,9 @@ theorem alive {c : Cfg} {inv : List (Nat × St)} {chk : Nat → St → Bool} {fu
       obtain ⟨y, h5, h6⟩ := accs_ok h.ok h2 h1 (h.placed _ _ hs) (goes_img h hg) hx
       have a := of_decide_eq_true (List.all_eq_true.mp k y h5)
       obtain ⟨d, b1, b2, b3⟩ := own_at h6.1 a.1
+      have := h6.2.2.1
       exact ⟨d, by omega, by omega, b3⟩
-    · refine Or.inr (farA_ok h.ok.num h1 k ?_)
+    · refine Or.inr (farA_ok h1 k ?_)
       unfold valA
       split
       · next hr => exact h2.x _ hr
@@ -202,6 +189,6 @@ theorem alive {c : Cfg} {inv : List (Nat × St)} {chk : Nat → St → Bool} {fu
     rcases k3 with (k | k) | k
     · rw [hp] at k; cases k
     · rw [d2 hr] at k; cases k
-    · exact farA_ok h.ok.num h1 k (h2.x 0 (by decide))
+    · exact farA_ok h1 k (h2.x 0 (by decide))
 
 end A64Safe.Ub

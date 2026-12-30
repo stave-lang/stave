@@ -88,8 +88,14 @@ def farSrc (l : List String) : String := ls String.quote l
 def farOf (u : A64Run.Fn) (ts : List Tie) : List String :=
   (ts.flatMap fun t => if t.own then t.far else let D := u.dealOf t.g; if D.spans.any A64Safe.Fill.counts then [D.name] else []).eraseDups
 
-def tieSrc (t : Tie) : String :=
-  let s := s!"(A64Safe.Pass.own_obeys ({t.name}.gets img (callee {t.g}){gsApp s!"q{t.g}_" t.globs.length} k{t.g}) {t.name}.made hp hM (by decide) (by decide) ({t.name}.aligned k{t.g}) (A64Safe.Pass.keeps_all (by kernel_rfl)) hT " ++
+def triesSrc (ts : List Tie) : String :=
+  let l := ((ownTies ts).map fun t => s!"{t.name}.tries").eraseDups
+  if l.isEmpty then "false" else " || ".intercalate l
+
+def triesIn (said : String) : Bool := (said.splitOn "(hx : ExclEnds s)").length > 1
+
+def tieSrc (hx : String) (t : Tie) : String :=
+  let s := s!"(A64Safe.Pass.own_obeys ({t.name}.gets img (callee {t.g}){gsApp s!"q{t.g}_" t.globs.length} k{t.g}) {t.name}.made hp hM (by decide) (by decide) ({t.name}.aligned k{t.g}) (A64Safe.Pass.keeps_all (by kernel_rfl)) hT {hx} " ++
     (if t.globs.isEmpty then "(A64Safe.Pass.no_globs rfl) (A64Safe.Pass.quiet_of (by kernel_rfl)))" else s!"(A64Safe.Pass.some_globs rfl c{t.g}) (A64Safe.Pass.quiet_of (by kernel_rfl)))")
   match t.sure.getLast? with
   | some k => s!"({t.name}.sworn{k} k{t.g} {s})"
@@ -101,12 +107,12 @@ def vouchSrc (u : A64Run.Fn) (t : Tie) : String :=
     | none => ".quiet (by kernel_rfl)"
   else if (u.dealOf t.g).spans.any A64Safe.Fill.counts then ".told (by kernel_rfl)" else ".quiet (by kernel_rfl)"
 
-def obeySrc (f : String) (t : Tie) (st : String) : String :=
-  if t.own then tieSrc t ++ (if t.sure.isEmpty then "" else ".obeys")
+def obeySrc (hx f : String) (t : Tie) (st : String) : String :=
+  if t.own then tieSrc hx t ++ (if t.sure.isEmpty then "" else ".obeys")
   else if st == "" then s!"k{t.g}" else s!"(k{t.g} {st} M : Obeys img (callee {t.g}) {f}.fn.room {st} (shelf noBlocks {f}.fn {st} M []) ({f}.fn.u.dealOf {t.g}))"
 
-def swornSrc (u : A64Run.Fn) (t : Tie) : String :=
-  if t.own && !t.sure.isEmpty then s!"{tieSrc t}.mono (by kernel_rfl)" else s!"⟨{if t.own then tieSrc t else s!"k{t.g}"}, {vouchSrc u t}⟩"
+def swornSrc (hx : String) (u : A64Run.Fn) (t : Tie) : String :=
+  if t.own && !t.sure.isEmpty then s!"{tieSrc hx t}.mono (by kernel_rfl)" else s!"⟨{if t.own then tieSrc hx t else s!"k{t.g}"}, {vouchSrc u t}⟩"
 
 def Shape.dealSrc (s : Shape) (D : Deal) (ts : List Tie) : String :=
   let f := s.name
@@ -136,9 +142,11 @@ def Shape.getsSrc (s : Shape) (said : String) (ts : List Tie) : String := Id.run
   let bufT := s!"[{", ".intercalate bufs}]"
   let mem (k : Nat) : String := String.join (List.replicate k "(List.mem_cons_of_mem _ ") ++ "List.mem_cons_self" ++ String.join (List.replicate k ")")
   let deep := if ts.isEmpty then s!"{u.sig.depth}" else s!"({u.sig.depth} + {below ts})"
-  let mut out := s!"theorem {f}.gets (img : Mem) (entry : BitVec 64){gsBind "g" ng} (hk : {f}.linked img entry{gas}) :\n    A64Safe.Pass.Gets img entry {deep} {f}.contract {wS u.sig.ret} {ls toString u.sig.keep} {gs} := by\n"
+  let own := triesIn said
+  let many := (said.splitOn s!"∃ ans, Heard {f}.fn.u base s ans ∧ A64Safe.Safe").length > 1
+  let mut out := s!"def {f}.tries : Bool := {if own then "true" else triesSrc ts}\n\ntheorem {f}.gets (img : Mem) (entry : BitVec 64){gsBind "g" ng} (hk : {f}.linked img entry{gas}) :\n    A64Safe.Pass.Gets img entry {deep} {f}.contract {wS u.sig.ret} {ls toString u.sig.keep} {gs} {f}.tries := by\n"
   out := out ++ s!"  obtain ⟨callee, data, _, hl, hd, hgmap, {String.join (ts.map fun t => s!"k{t.g}, ")}_⟩ := hk\n"
-  out := out ++ s!"  intro t as0 ps zs M hT hp hw0 ha hM hH\n"
+  out := out ++ s!"  intro t as0 ps zs M hT hx hp hw0 ha hM hH\n"
   for (a, j) in s.args.zipIdx do
     out := out ++ s!"  obtain ⟨a{j}, as{j + 1}, rfl, hw{j + 1}⟩ := A64Safe.Pass.{if a.wd == .w then "cons_w" else "cons_x"} hw{j}\n"
   out := out ++ s!"  obtain rfl := A64Safe.Pass.cons_nil hw{s.args.length}\n"
@@ -151,17 +159,20 @@ def Shape.getsSrc (s : Shape) (said : String) (ts : List Tie) : String := Id.run
   let init := String.join (List.replicate nh "⟨rfl, ") ++ "True.intro" ++ String.join (List.replicate nh "⟩")
   let rs := String.join (rooms.map (" " ++ ·))
   let inv := if (said.splitOn s!"theorem {f}.starts ").length > 1 then s!"({f}.starts{as}{gas}{rs})" else s!"(show {f}.inv{as}{gas} 0 _ from {init})"
-  if ts.isEmpty then
+  if ts.isEmpty && !many then
     let keep := if s.wr then s!"(I := {f}.inv{as}{gas}) (.inr ⟨rfl, by kernel_rfl, {f}.stays{as}{gas}{rs}, {inv}⟩)" else "(I := fun _ _ => True) (.inl (by kernel_rfl))"
-    out := out ++ s!"  have hs := {f}.settled img entry callee data hl hd t hp{as}{gas} (A64Safe.Pass.args_at rfl ha){rs}{hg} M hM hB\n"
+    let told := ((((said.splitOn s!"theorem {f}.settled ").getD 1 "").splitOn " := by\n").headD "").splitOn s!"∃ ans, Heard {f}.fn.u base s ans ∧ "
+    let hs := if told.length == 2 then "obtain ⟨_, _, hs⟩" else "have hs"
+    out := out ++ s!"  {hs} := {f}.settled img entry callee data hl hd t hp{as}{gas} (A64Safe.Pass.args_at rfl ha){rs}{hg} M hM hB\n"
     out := out ++ s!"  kernel_exact A64Safe.Pass.gets_lens (bs' := {f}.blocks) hH rfl rfl hp hM hs.1 (by kernel_rfl) (by kernel_rfl) rfl {keep}\n\n#print axioms {f}.gets\n\n"
   else
     let hi := ((said.splitOn "  have hi : ").getD 1 "").splitOn "\n" |>.headD ""
     let keep := if s.wr then "(.inr ⟨rfl, by kernel_rfl⟩)" else "(.inl (by kernel_rfl))"
-    out := out ++ s!"  have hs : Strange img entry callee {f}.fn M t := A64Safe.Pass.strange_of (l := {ls (fun t => toString t.g) ts}) (by kernel_rfl) (by kernel_rfl) (by kernel_rfl)\n    ⟨{String.join (ts.map fun x => obeySrc f x "t" ++ ", ")}trivial⟩\n"
+    out := out ++ if ts.isEmpty then s!"  have hs : Strange img entry callee {f}.fn M t := A64Safe.no_calls (by kernel_rfl)\n" else s!"  have hs : Strange img entry callee {f}.fn M t := A64Safe.Pass.strange_of (l := {ls (fun t => toString t.g) ts}) (by kernel_rfl) (by kernel_rfl) (by kernel_rfl)\n    ⟨{String.join (ts.map fun x => obeySrc "(hx.less (by kernel_rfl))" f x "t" ++ ", ")}trivial⟩\n"
     out := out ++ s!"  have hi : {hi}\n"
     let ck := if ng == 0 then s!"(ocheck_ok {f}.checked).2.2" else s!"{f}.checked"
-    out := out ++ s!"  kernel_exact A64Safe.Pass.gets_nest (I := {f}.inv{as}{gas}) hH rfl rfl (A64Safe.Pass.pre_less hp (by decide)) (A64Safe.Pass.lends_less hM (by decide)) {f}.certified (by kernel_rfl) rfl hi {ck} (by kernel_rfl)\n    hl hd hgmap rfl (A64Safe.Pass.args_at rfl ha) hs rfl ({f}.stays{as}{gas}{rs}) {inv} {keep} (by kernel_rfl)\n\n#print axioms {f}.gets\n\n"
+    let fit := if ts.isEmpty then "hp hM" else "(A64Safe.Pass.pre_less hp (by decide)) (A64Safe.Pass.lends_less hM (by decide))"
+    out := out ++ s!"  kernel_exact {if own then "A64Safe.Excl.gets_tried" else "A64Safe.Pass.gets_nest"} (I := {f}.inv{as}{gas}) {if own then "(hx rfl) " else ""}hH rfl rfl {fit} {f}.certified (by kernel_rfl) rfl hi {ck} (by kernel_rfl)\n    hl hd hgmap rfl (A64Safe.Pass.args_at rfl ha) hs rfl ({f}.stays{as}{gas}{rs}) {inv} {keep} (by kernel_rfl)\n\n#print axioms {f}.gets\n\n"
   return out
 
 def ownSrc (f : String) (u : A64Run.Fn) (ts : List Tie) (byPtr : Bool) (said : String) : Option String :=
@@ -179,14 +190,14 @@ def ownSrc (f : String) (u : A64Run.Fn) (ts : List Tie) (byPtr : Bool) (said : S
           (if t.globs.isEmpty then "" else s!" (c{t.g} : A64Safe.Covers {ls (fun (n, m) => s!"(q{t.g}_{m}, {n})") t.globs.zipIdx} M)")
         else s!" (k{t.g} : Obeys img (callee {t.g}) {f}.fn.room s (shelf noBlocks {f}.fn s M []) ({f}.fn.u.dealOf {t.g}))")
       let ptr := if byPtr then s!" (kp : ∀ (pc : Nat) w i rn, {f}.fn.u.code[pc]? = some (.word w) → decode w = some i → outReg {f}.fn.u pc i = some rn →\n      Returns1 img (pcOf base pc) {f}.fn.room s (shelf noBlocks {f}.fn s M []) ({f}.fn.u.dealOf (regBase + pc)))" else ""
-      let names := (All.namesOf (binds.replace mark "")).replace " hp" " (A64Safe.Pass.pre_less hp (by decide))" |>.replace " hM" " (A64Safe.Pass.lends_less hM (by decide))"
-      let binds' := ((binds.replace mark (links ++ ptr)).replace s!"(hp : Pre img base {depth} s)" s!"(hT : A64Safe.Pass.Bare s) (hp : Pre img base {deep} s)").replace s!"(hM : Lends img {depth} s M)" s!"(hM : Lends img {deep} s M)"
+      let names := (All.namesOf binds).replace " hp" " (A64Safe.Pass.pre_less hp (by decide))" |>.replace " hM" " (A64Safe.Pass.lends_less hM (by decide))"
+      let binds' := ((binds.replace mark (links ++ ptr)).replace s!"(hp : Pre img base {depth} s)" s!"(hT : A64Safe.Pass.Bare s){if triesIn binds then "" else s!" (hy : A64Safe.Pass.Tries ({triesSrc ts}) s)"} (hp : Pre img base {deep} s)").replace s!"(hM : Lends img {depth} s M)" s!"(hM : Lends img {deep} s M)"
       let gs := ls (fun t => toString t.g) ts
-      let each := s!"⟨{String.join (ts.map fun x => swornSrc u x ++ ", ")}trivial⟩"
+      let each := s!"⟨{String.join (ts.map fun x => swornSrc (if triesIn binds then "(fun _ => hx)" else "(hy.less (by kernel_rfl))") u x ++ ", ")}trivial⟩"
       let st := if byPtr then s!"A64Safe.Pass.strange_on (l := {gs}) (by kernel_rfl) (by kernel_rfl) (A64Safe.Fill.all_obey hw) kp" else s!"A64Safe.Pass.strange_of (l := {gs}) (by kernel_rfl) (by kernel_rfl) (by kernel_rfl) (A64Safe.Fill.all_obey hw)"
       some <| s!"theorem {f}.own {binds'} :\n    ({ty}) ∧ A64Safe.Fill.Backed img {far} callee {f}.fn.u := by\n" ++
         s!"  have hw : A64Safe.Pass.Each (fun g => A64Safe.Fill.Sworn img {far} (callee g) {f}.fn.room s (shelf noBlocks {f}.fn s M []) ({f}.fn.u.dealOf g)) {gs} :=\n    {each}\n" ++
-        s!"  have hs : Strange img base callee {f}.fn M s := {st}\n  exact ⟨{f}.settled{names} hs, A64Safe.Fill.backed (by kernel_rfl) hw⟩\n\n#print axioms {f}.own\n\n"
+        s!"  have hs : Strange img base callee {f}.fn M s := {st}\n  exact ⟨{f}.settled{names}, A64Safe.Fill.backed (by kernel_rfl) hw⟩\n\n#print axioms {f}.own\n\n"
     | _ => none
   | _ => none
 

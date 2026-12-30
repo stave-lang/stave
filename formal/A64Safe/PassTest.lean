@@ -45,7 +45,8 @@ example (x : Ctx) (h : reads.GivenAt x) (h0 : ∀ a : BitVec 64, a.toNat < 4096 
 #guard (claim "f" "((8-a0)+1)*48" [] ["f\t\twhole\topen\tf.settled\tx"] "432").map namesIn == [["buffers", "stack:432", "top_byte"], ["buffers", "stack:432", "top_byte"]]
 #guard namesIn ("x" ++ OutRow.roomNote "theorem f.vc0 (hb0 : p) (hnn1 : q) (hzp2 : r) (hnn1 : q) (hap0_1 : s)") == ["not_null:a1", "ends:a2", "objects:apart"]
 #guard OutRow.roomNote "theorem f.vc0 (hb0 : p) : hnn1 := by" == ""
-#guard namesIn "f; g0 is a whole section of 16 bytes" == ["globals"]
+#guard namesIn "f; g0 is a whole section of 16 bytes" == ["globals:section"]
+#guard wholeNames ["f\t\twhole\topen\tf.settled\tx; [assume excl_ends]", "f\t\tend\tunknown\t\ty [assume lucky]"] == ["excl_ends"]
 
 #print axioms own_obeys
 #print axioms strange_of

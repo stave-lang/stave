@@ -51,7 +51,7 @@ def fitTest (gs : List GTx) : Test → Bool
   | .and a b | .or a b => fitTest gs a && fitTest gs b
 
 def fitDeal (D : Deal) (gs : List GTx) : Bool :=
-  (match D.back with | .is _ s | .upTo _ s | .signed _ s | .inside _ s | .into _ s | .fresh s => fitSize gs s | _ => true) &&
+  (match D.back with | .is _ s | .upTo _ s | .signed _ s | .inside _ s | .into _ s | .fresh s => fitSize gs s | .between _ a b => fitSize gs a && fitSize gs b | _ => true) &&
     D.spans.all fun p => fitSize gs p.off && fitSize gs p.size && fitTest gs p.when_ && (!(p.zero || p.till) || p.at_ < soft && p.off == .lit 0) &&
       (match p.fill with | some f => fitSize gs f | none => true)
 
@@ -125,6 +125,7 @@ def backT (gs : List GTx) (js : List (Nat × String)) (v : String) : Back → St
     | .own => ""
   | .is w s => s!"{low w v}.toNat = {sizeT gs js s} → "
   | .upTo w s => s!"{low w v}.toNat ≤ {sizeT gs js s} → "
+  | .between w a b => s!"¬ {low w v}.toNat < {sizeT gs js a} → {low w v}.toNat ≤ {sizeT gs js b} → "
   | .signed w s =>
     let n := sizeT gs js s
     let x := s!"{low w v}.toNat"

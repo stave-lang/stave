@@ -312,7 +312,7 @@ def Member.nextSrc (m : Member) (i : Nat) (ms : List Member) : String := Id.run 
   for (g, j) in m.t.calls do out := out ++ s!" (k{g} : callee {g} = e{j})"
   for j in List.range n do out := out ++ s!" (q{j} : e{j}.toNat % 4 = 0)"
   for (x, j) in ms.zipIdx do out := out ++ s!"\n    (r{j} : {x.getsTy s!"e{j}" s!"(b * {deep})" "b"})"
-  out := out ++ s!" :\n    {m.getsTy s!"e{i}" s!"((b + 1) * {deep})" "(b + 1)"} := by\n  intro t as0 ps zs M hT hp hw0 ha hM hH\n"
+  out := out ++ s!" :\n    {m.getsTy s!"e{i}" s!"((b + 1) * {deep})" "(b + 1)"} := by\n  intro t as0 ps zs M hT _ hp hw0 ha hM hH\n"
   for (a, j) in m.s.args.zipIdx do
     out := out ++ s!"  obtain ⟨a{j}, as{j + 1}, rfl, hw{j + 1}⟩ := A64Safe.Pass.{if a.wd == .w then "cons_w" else "cons_x"} hw{j}\n"
   out := out ++ s!"  obtain rfl := A64Safe.Pass.cons_nil hw{m.s.args.length}\n"
@@ -322,7 +322,7 @@ def Member.nextSrc (m : Member) (i : Nat) (ms : List Member) : String := Id.run 
   out := out ++ s!"  have h64 : {u.sig.depth} + b * {deep} < 2 ^ 64 := by omega\n"
   out := out ++ s!"  have hp1 : Pre img e{i} ({u.sig.depth} + b * {deep}) t := A64Safe.Pass.pre_to hp (by omega) hb\n"
   out := out ++ s!"  have hM1 : Lends img ({u.sig.depth} + b * {deep}) t M := A64Safe.Pass.lends_to hM (by omega) hb\n"
-  let tie (g j : Nat) : String := s!"(A64Safe.Pass.own_obeys (k{g} ▸ r{j}) ({nm j}.madeAt b) hp1 hM1 (Nat.le_refl _) h64 (k{g} ▸ q{j}) (A64Safe.Pass.keeps_all (by kernel_rfl)) hT (A64Safe.Pass.no_globs rfl) (A64Safe.Pass.quiet_of (by kernel_rfl))), "
+  let tie (g j : Nat) : String := s!"(A64Safe.Pass.own_obeys (k{g} ▸ r{j}) ({nm j}.madeAt b) hp1 hM1 (Nat.le_refl _) h64 (k{g} ▸ q{j}) (A64Safe.Pass.keeps_all (by kernel_rfl)) hT A64Safe.Pass.no_tries (A64Safe.Pass.no_globs rfl) (A64Safe.Pass.quiet_of (by kernel_rfl))), "
   out := out ++ s!"  have hs : Strange img e{i} callee (A64Safe.Pass.turnO {f}.fn ({f}.deals b)) M t := A64Safe.Pass.strange_of (l := {ls (fun p => toString p.1) m.t.calls}) (by kernel_rfl) (by kernel_rfl) (by kernel_rfl)\n    ⟨{String.join (m.t.calls.map fun (g, j) => tie g j)}trivial⟩\n"
   out := out ++ s!"  have hi : {hi}\n"
   let keep := if m.s.wr then "(.inr ⟨rfl, by kernel_rfl⟩)" else "(.inl (by kernel_rfl))"
@@ -352,7 +352,7 @@ def Member.ownSrc (m : Member) (i : Nat) (ms : List Member) : String := Id.run d
   out := out ++ s!"  have h64 : {u.sig.depth} + b * {deep} < 2 ^ 64 := by omega\n"
   out := out ++ s!"  have hp1 : Pre img e{i} ({u.sig.depth} + b * {deep}) t := A64Safe.Pass.pre_to hp (by omega) hb\n"
   out := out ++ s!"  have hM1 : Lends img ({u.sig.depth} + b * {deep}) t M := A64Safe.Pass.lends_to hM (by omega) hb\n"
-  let tie (g j : Nat) : String := s!"(A64Safe.Pass.own_obeys (k{i}_{g} ▸ r{j}) ({nm j}.madeAt b) hp1 hM1 (Nat.le_refl _) h64 (k{i}_{g} ▸ q{j}) (A64Safe.Pass.keeps_all (by kernel_rfl)) hT (A64Safe.Pass.no_globs rfl) (A64Safe.Pass.quiet_of (by kernel_rfl))), "
+  let tie (g j : Nat) : String := s!"(A64Safe.Pass.own_obeys (k{i}_{g} ▸ r{j}) ({nm j}.madeAt b) hp1 hM1 (Nat.le_refl _) h64 (k{i}_{g} ▸ q{j}) (A64Safe.Pass.keeps_all (by kernel_rfl)) hT A64Safe.Pass.no_tries (A64Safe.Pass.no_globs rfl) (A64Safe.Pass.quiet_of (by kernel_rfl))), "
   out := out ++ s!"  have hs : Strange img e{i} c{i} (A64Safe.Pass.turnO {f}.fn ({f}.deals b)) M t := A64Safe.Pass.strange_of (l := {ls (fun p => toString p.1) m.t.calls}) (by kernel_rfl) (by kernel_rfl) (by kernel_rfl)\n    ⟨{String.join (m.t.calls.map fun (g, j) => tie g j)}trivial⟩\n"
   out := out ++ s!"  have hi : {hi}\n"
   out := out ++ s!"  have h1 := A64Safe.Pass.safe_next (I := {f}.inv{as}) (J := {f}.fall{as}) (W := {f}.meas) (B := {m.f.tx s!"a{m.f.at_}"}) (bs' := {f}.blocks) (ds := {f}.deals b) hB (A64Safe.Pass.pre_to hp (show {u.sig.depth} ≤ _ by omega) hb) (A64Safe.Pass.lends_to hM (show {u.sig.depth} ≤ _ by omega) hb) {f}.certified (by kernel_rfl) rfl hi rfl ({f}.checkedAt b) (by kernel_rfl)\n    hl{i} hd{i} hg{i} rfl ha hs ({f}.stays{as}{rs}) (show {f}.inv{as} 0 _ from {init}) (by omega) (by kernel_rfl) ({f}.falls{as}) (show {f}.fall{as} 0 _ from {init}) (by kernel_rfl) (by kernel_rfl)\n  kernel_exact h1\n\n#print axioms {f}.own\n\n"
@@ -384,9 +384,10 @@ def Member.capSrc (m : Member) (i : Nat) (ms : List Member) (K : Nat) : String :
   let pat := if others.isEmpty then "hr" else s!"⟨{String.join (others.map fun j => s!"e{j}, ")}hr⟩"
   let proj := String.join (List.replicate i ".2") ++ ".1"
   s!"def {f}.contract : A64Safe.Need.Contract := {f}.cap {K}\n\ndef {f}.deal : A64Run.Deal := {f}.dealAt {K}\n\n" ++
+  s!"def {f}.tries : Bool := false\n\n" ++
   s!"theorem {f}.made : A64Safe.Pass.Made {f}.contract {wS u.sig.ret} {f}.deal := {f}.madeAt {K}\n\n" ++
   s!"def {f}.linked (img : Mem) (entry : BitVec 64) : Prop := entry.toNat % 4 = 0 ∧ {ex}{r}.ring img{app}\n\n" ++
   s!"theorem {f}.aligned \{img : Mem} \{entry : BitVec 64} : {f}.linked img entry → entry.toNat % 4 = 0 := fun h => h.1\n\n" ++
-  s!"theorem {f}.gets (img : Mem) (entry : BitVec 64) (hk : {f}.linked img entry) :\n    A64Safe.Pass.Gets img entry {K * deep} {f}.contract {wS u.sig.ret} {ls toString u.sig.keep} [] := by\n  obtain ⟨_, {pat}⟩ := hk\n  exact ({r}.all img{app} hr {K} (by decide)){proj}\n\n#print axioms {f}.gets\n\n"
+  s!"theorem {f}.gets (img : Mem) (entry : BitVec 64) (hk : {f}.linked img entry) :\n    A64Safe.Pass.Gets img entry {K * deep} {f}.contract {wS u.sig.ret} {ls toString u.sig.keep} [] {f}.tries := by\n  obtain ⟨_, {pat}⟩ := hk\n  exact ({r}.all img{app} hr {K} (by decide)){proj}\n\n#print axioms {f}.gets\n\n"
 
 end A64Safe.Pass

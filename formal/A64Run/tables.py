@@ -196,7 +196,7 @@ def find(obj, words, start, section, groups, targets, clobbers):
                 continue
             at, kind, wide, signed, rb, idx = got
             key = code.table(at, rb, adds)
-            if key is None or len(key) != 2 or not 0 < key[0] < len(obj.sec) or any(u['kind'] not in ('page', 'addlo') for u in groups[key]) or key in out:
+            if key is None or len(key) != 2 or not 0 < key[0] < len(obj.sec) or not obj.is_fixed(key[0]) or any(u['kind'] not in ('page', 'addlo') for u in groups[key]) or key in out:
                 continue
             base = code.base(i, other)
             if base is None and not (flat and kind == 'w' and signed and code.table(i, other, adds) == key):

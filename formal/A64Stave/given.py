@@ -89,7 +89,10 @@ def contract(e):
     if e.get('form'):
         if not FORM.fullmatch(e['form']):
             raise Odd('a form with odd signs')
-        return Contract(e['form'], words, look)
+        taken = ''.join(p[2:] for p in e['form'].split(';') if p.startswith('a='))
+        if args[-1:] == ['...'] or not ''.join(w for _, w in registers(args)).startswith(taken):
+            raise Odd('a form with other arguments than the types')
+        return Contract(e['form'], f'{words}, taken as {e["form"]}', look)
     many = bool(args) and args[-1] == '...'
     args = args[:-1] if many else args
     regs, said = registers(args), parts(words)

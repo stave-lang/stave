@@ -186,6 +186,9 @@ def backOfText (s : String) : Option Back :=
   | ["same", i] => i.toNat?.map .same
   | "is" :: w :: t => (widthOfText w).bind fun w => (size t).map (.is w)
   | "upto" :: w :: t => (widthOfText w).bind fun w => (size t).map (.upTo w)
+  | "between" :: w :: t => (widthOfText w).bind fun w => match Size.parse (t.length + 1) t with
+    | some (a, t) => (size t).map (.between w a)
+    | none => none
   | "signed" :: w :: t => (widthOfText w).bind fun w => (size t).map (.signed w)
   | "inside" :: i :: t => i.toNat?.bind fun i => (size t).map (.inside i)
   | "into" :: i :: t => i.toNat?.bind fun i => (size t).map (.into i)
@@ -217,7 +220,24 @@ def Deal.more (D : Deal) (s : String) : Option Deal :=
   else if s.startsWith "w" then (spanOfText true (rest 1)).map fun p => { D with spans := D.spans ++ [p] }
   else none
 
-def Deal.parse (name spec : String) : Option Deal := (spec.splitOn ";").foldlM Deal.more { name := name }
+def Size.ends (ws : List Width) : Size → Nat × Nat
+  | .lit n => (n, n)
+  | .arg i | .sarg i => (0, if ws[i]? = some .w then 2 ^ 32 - 1 else 2 ^ 64 - 1)
+  | .str _ => (0, 2 ^ 64)
+  | .ret => (0, 0)
+  | .add a b => ((a.ends ws).1 + (b.ends ws).1, (a.ends ws).2 + (b.ends ws).2)
+  | .mul a b => ((a.ends ws).1 * (b.ends ws).1, (a.ends ws).2 * (b.ends ws).2)
+  | .sub a b => ((a.ends ws).1 - (b.ends ws).2, (a.ends ws).2 - (b.ends ws).1)
+  | .min a b => (Nat.min (a.ends ws).1 (b.ends ws).1, Nat.min (a.ends ws).2 (b.ends ws).2)
+
+def Deal.can (D : Deal) : Bool :=
+  D.gone || !D.keeps.contains 0 && match D.back with
+    | .is w s => Nat.blt (s.ends D.args).2 (2 ^ w.bits)
+    | .between w a b => Nat.blt (a.ends D.args).2 (2 ^ w.bits) && Nat.ble (a.ends D.args).2 (b.ends D.args).1
+    | .into _ s => Nat.blt 0 (s.ends D.args).1
+    | _ => true
+
+def Deal.parse (name spec : String) : Option Deal := ((spec.splitOn ";").foldlM Deal.more { name := name }).filter Deal.can
 
 def Size.text : Size → String
   | .lit n => s!"(.lit {n})"
@@ -253,6 +273,7 @@ def Back.text : Back → String
   | .same i => s!".same {i}"
   | .is w s => s!".is {widthText w} {s.text}"
   | .upTo w s => s!".upTo {widthText w} {s.text}"
+  | .between w a b => s!".between {widthText w} {a.text} {b.text}"
   | .signed w s => s!".signed {widthText w} {s.text}"
   | .inside i s => s!".inside {i} {s.text}"
   | .into i s => s!".into {i} {s.text}"

@@ -86,6 +86,29 @@ def guarded (branch : String) : String := s!"fn old_f x 3 p1@1 x x 1 !given:ext_
 #guard said (guarded "54000082") == ["given:ext_fail"]
 #guard found (guarded "54000088") == ["input"]
 
+def prints (args deal code : String) : String := calls args ("snprintf|a=xxxx;w0:a1:f0;r2:t2:z;" ++ deal ++ ";tidy") (code ++ " %page:2:0 %addlo:2:2:0 @0") ++ " *257300 @0:0:0"
+
+#guard found (prints "2 p1*16 t1" "r3:t3:z;apart=0-1,0-2" "aa0103e3 d2800201") == ["open"]
+#guard said (prints "2 p1*16 t1" "r3:t3:z;apart=0-1,0-2" "aa0103e3 d2800201") == ["contract:snprintf", "ends:a1", "objects:apart", "table:fixed"]
+#guard said (prints "2 p1*16 t1" "r3:t3:z;apart=0-1,0-2" "aa0103e3 d2800201" ++ " &!0:.rodata") == ["contract:snprintf", "ends:a1", "objects:apart", "table:fixed:.rodata"]
+#guard found (prints "1 t1" "r3:t3:z;apart=0-1,0-2" "aa0003e3 d2800021") == ["input"]
+#guard found (prints "1 t1" "r3:t3:z;apart=0-1" "aa0003e3 d2800021") == ["open"]
+#guard found (prints "2 p1*16 p1*4" "r3:4:u;apart=0-1,0-2" "aa0103e3 d2800201") == ["open"]
+#guard found (prints "2 p1*16 p1*3" "r3:4:u;apart=0-1,0-2" "aa0103e3 d2800201") == ["input"]
+#guard said (prints "2 p1*16 t1" "r3:t3:z;apart=0-1,0-2;ret=is.w.4294967296" "aa0103e3 d2800201") == ["callee:snprintf", "ends:a1"]
+
+def counted (text ret load : String) : String :=
+  s!"fn old_f w 2 p1*16 w 1 !snprintf|a=xxxw;w0:a1:f0;r2:t2:z;apart=0-1;{ret};tidy a9be7bfd 2a0103e3 %page:2:0 910003fd %addlo:2:2:0 f9000bf3 aa0003f3 d2800201 @0 8b20c260 f9400bf3 {load} a8c27bfd d65f03c0 *{text} @0:0:0 &!0:.rodata"
+
+#guard found (counted "257500" "ret=between.w.1.10" "385ff000") == ["open"]
+#guard found (counted "257500" "ret=between.w.1.10" "385fe000") == ["input"]
+#guard found (counted "257500" "ret=upto.w.10" "385ff000") == ["unknown"]
+#guard found (counted "257500" "ret=is.w.4294967295" "385ff000") == ["unknown"]
+#guard found (counted "252e307500" "ret=upto.w.10" "385ff000") == ["input"]
+#guard found (counted "25387500" "ret=between.w.8.10" "385f8000") == ["open"]
+#guard found (counted "25387500" "ret=between.w.8.10" "385f7000") == ["input"]
+#guard found (counted "252a7500" "ret=any" "385ff000") == ["unknown"]
+
 def tab (code names : String) : String :=
   s!"fn old_f w 2 w w 0 a9bf7bfd 910003fd %page:2:0 %addlo:2:2:0 {code} 11000400 a8c17bfd d65f03c0 $16 #0:0:0 {names}"
 

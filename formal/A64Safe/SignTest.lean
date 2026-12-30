@@ -12,6 +12,11 @@ theorem words {g : BitVec 64} (hg : g.toNat + 48 < 2 ^ 64) {x : BitVec 32} (h : 
     ((g + (x.signExtend 64 <<< 2)) - g).toNat + 4 ≤ 48 ∨ False := by
   out_vc
 
+theorem last_of {a : BitVec 64} (ha : a.toNat + 16 < 2 ^ 64) {j : Nat} (hj : 0 < j) {n : BitVec 32} (h1 : ¬ n.toNat < 1)
+    (h2 : n.toNat ≤ 2147483647 + 2147483648 * min 1 (j - 2147483647)) (h3 : n.toNat < 16) {p : BitVec 64} (h : p = a + n.signExtend 64) :
+    ((p + 0xffffffffffffffff#64) - a).toNat + 1 ≤ 16 ∨ False := by
+  out_vc
+
 theorem one_more_no : ¬ ∀ (g : BitVec 64) (x : BitVec 32), x.toNat ≤ 12 → ((g + x.signExtend 64) - g).toNat + 1 ≤ 12 :=
   fun h => absurd (h 0#64 12#32 (by decide)) (by decide)
 
@@ -32,3 +37,4 @@ end A64Safe.SignTest
 
 #print axioms A64Safe.sign_small
 #print axioms A64Safe.SignTest.inside
+#print axioms A64Safe.SignTest.last_of

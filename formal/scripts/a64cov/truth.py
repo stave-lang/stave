@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, collections, csv, fnmatch, json, os, re, shutil, struct, subprocess, sys, traceback
+import argparse, collections, csv, fnmatch, hashlib, json, os, re, shutil, struct, subprocess, sys, traceback
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -11,17 +11,19 @@ ABOUT = '''What the machine code of a generated corpus really does. CORPUS holds
 Each function runs on 64 inputs that its contract allows. The object code runs unchanged under qemu-aarch64; each load, store, division, shift, call through a
 register, return and entry jumps to a check first. The same inputs run through the C text, built for this machine with the address and undefined sanitizer.
 Results in --out: truth.tsv, one row per function of each object; text.tsv, one row per function of each source; raw/ holds the lines of the runs.
-verdict bad = one of the 64 inputs reaches an error in the machine code; clean = none does; unsure = a wrong twin that did not end inside the limit, but the right one did not either; unrun = the code was not reached; fault = the run itself failed.
+verdict bad = one of the 64 inputs reaches an error in the machine code; clean = none does; unsure = a wrong twin that did not end inside the limit, but the right one did not either, or whose C text
+leaves an array on a line where the machine code still reads or writes something else, always the same place; unrun = the code was not reached; fault = the run itself failed.
 Error in the machine code: an access outside the memory of the contract, of the globals and of the own frame; an access to freed memory, a second free; a null pointer;
 a broken precondition of a library function; a changed return address; running past the end; a trap; a state that comes back (endless); a stack without end;
-a result that depends on the garbage in free registers, stack or fresh memory. These count alone. An index that leaves one array inside the frame or the data
+a result that depends on the garbage in free registers, stack or fresh memory; a returned pointer that breaks the key "ret" of the contract (kind result: null, out of the
+argument it has to lie in, too few elements behind it, no zero). These count alone. An index that leaves one array inside the frame or the data
 section, a division by 0, MIN / -1 and a shift not below the width count when the C text breaks the rule on the same input; without that they stand in the column machine_only.
 A wrong twin without an error gets other inputs, --rounds times in all. These rounds also give
 other contents to global variables that other files can write (basis +globals); an error that the right twin has with them too is only noted.
 clean is said of 64 inputs for each round, it is no proof.'''
 
 NIN = 64
-NAMES = ['ok', 'outside', 'freed', 'freed_twice', 'null', 'readonly', 'contract', 'bad_free', 'return_address', 'end', 'trap', 'signal', 'long', 'endless', 'stack', 'canary', 'jump', 'unwritten', 'ended']
+NAMES = ['ok', 'outside', 'freed', 'freed_twice', 'null', 'readonly', 'contract', 'bad_free', 'return_address', 'end', 'trap', 'signal', 'long', 'endless', 'stack', 'canary', 'jump', 'unwritten', 'ended', 'result']
 CODE = {n: k for k, n in enumerate(NAMES)}
 SCALAR = {'u8': (1, 0), 'u16': (2, 0), 'u32': (4, 0), 'u64': (8, 0), 'i8': (1, 1), 'i16': (2, 1), 'i32': (4, 1), 'i64': (8, 1), 'bool': (1, 0), 'void': (1, 0), 'char': (1, 0)}
 KNOWN = {'memcpy', 'memmove', 'memset', 'memcmp', 'memchr', 'strlen', 'strnlen', 'strcpy', 'strcat', 'strncpy', 'strcmp', 'strncmp', 'strchr', 'strrchr', 'malloc', 'calloc', 'free', 'realloc', 'abort', 'exit', '_exit', 'ext_fail',
@@ -115,6 +117,33 @@ def leaves():
     text = ''.join(f'extern char glob{k}[] __asm__("{n}");\n' for k, n in enumerate(names))
     rows = ', '.join(f'{{glob{names.index(n)} + {at}, {size}, {int(b)}, {int(f)}}}' for n, at, size, b, f in STATE['leaves'])
     return text + f'const struct leaf leaves[] = {{{rows or "{0}"}}};\nconst int nleaves = {len(STATE["leaves"])};\n'
+
+
+WHY = ['', 'is null', 'lies in none of the areas that it may point into', 'has too few elements behind it', 'has no zero inside its buffer']
+
+
+def returns(funs):
+    text, names = 'i64 truth_room(u64, int, int);\n', []
+    for i, (name, args, ret) in enumerate(funs):
+        if not isinstance(ret, dict) or 'ptr' not in ret or not {'in', 'count', 'len', 'size', 'zero', 'heap'} & set(ret):
+            names.append('0')
+            continue
+        unit = 8 if isinstance(ret['ptr'], dict) else {'f32': 4, 'f64': 8}.get(ret['ptr']) or SCALAR[ret['ptr']][0]
+
+        def number(k):
+            size, sgn = SCALAR[args[k]]
+            v = f'(i64)(x[{k}] << {64 - 8 * size}) >> {64 - 8 * size}' if sgn else f'(i64)(x[{k}] << {64 - 8 * size} >> {64 - 8 * size})'
+            return f'({v} < 0 ? 0 : {v})'
+        n = str(ret['count']) if 'count' in ret else number(ret['len']) if 'len' in ret else f'{ret["size"].get("mul", 1)} * {" * ".join(map(number, ret["size"]["args"]))} + {ret["size"].get("add", 0)}' if 'size' in ret else '0'
+        body = f'  if (!v) return {int(not ret.get("null"))};\n'
+        if 'in' in ret:
+            body += f'  if (v == x[{ret["in"]}] && {int(n == "0")}) return 0;\n'
+        body += f'  i64 n = truth_room(v, {int(bool(ret.get("heap")))}, {ret.get("in", -1)});\n  if (n < 0) return 2;\n  if (n < ({n}) * {unit}) return 3;\n'
+        if ret.get('zero'):
+            body += f'  for (i64 i = 0; i + {unit} <= n; i += {unit}) if (!*(u{8 * unit} *)(v + i)) return 0;\n  return 4;\n'
+        text += f'static int result{i}(u64 v, const u64 *x) {{\n  (void)x;\n{body}  return 0;\n}}\n'
+        names.append(f'result{i}')
+    return text + f'int truth_ret(int id, u64 v, const u64 *x) {{\n  static int (*const how[])(u64, const u64 *) = {{{", ".join(names) or "0"}}};\n  return how[id] ? how[id](v, x) : 0;\n}}\n'
 
 
 def open_globals(path):
@@ -424,7 +453,7 @@ __asm__(".section .text.tramp,\\"ax\\",@progbits\\n.globl tramp\\n.balign 4\\ntr
 '''
     more += '\n'.join(stub(u) for u in und if u not in KNOWN and u != '_GLOBAL_OFFSET_TABLE_')
     with open(os.path.join(d, 'table.c'), 'w') as f:
-        f.write(table(funs, lambda n: n) + more)
+        f.write(table(funs, lambda n: n) + returns(funs) + more)
     sh([*AARCH, '-c', os.path.join(d, 'table.c'), '-o', os.path.join(d, 'table.o')])
     exe = os.path.join(d, 'run')
     sh(['ld.lld', '-O0', '-static', '-nostdlib', '--noinhibit-exec', '-z', 'norelro', '-e', '_start', '-Map', os.path.join(d, 'map'), '-o', exe, obj, b.a64, os.path.join(d, 'table.o')])
@@ -650,8 +679,10 @@ def judge(name, a, text, names, local=False):
         if local and r and i in good and (r['code'] not in ('ok', 'ended', 'long', 'skipped', 'stack') or r.get('same') == 'differ'):
             only['own_call_form'] = r.get('at') or (name, 0, '', 0)
             continue
-        if not r or r['code'] in ('ok', 'ended', 'long', 'skipped', 'stack'):
-            if r and r['code'] in ('ok', 'ended') and r['same'] == 'differ':
+        if r and r['code'] == 'result':
+            out.append((9, i, 'result', None, f'the result {WHY[r["near"]]}', 'run'))
+        if not r or r['code'] in ('ok', 'ended', 'long', 'skipped', 'stack', 'result'):
+            if r and r['code'] in ('ok', 'ended', 'result') and r['same'] == 'differ':
                 sure = any(e['kind'] == 'uninitialized' for e in text[i]['errors'])
                 out.append((0, i, 'unwritten', r['unwritten'], 'the result depends on garbage' + ('' if sure else ', the C text does not show it'), 'run'))
             continue
@@ -697,6 +728,15 @@ def judge(name, a, text, names, local=False):
                 (out if not direct(at[3]) else spread.setdefault(line, [])).append((1, i, 'crosses', at, f'{"write" if dir_ & 2 else "read"} in {name_}, {near:+d} from {names.get(nearobj, "-")}', 'run+line'))
     for l in spread.values():
         out += l[:1]
+    for at, objs in touched.items():
+        line = int(at[2].rsplit(':', 1)[1]) if ':' in at[2] else -1
+        for o, (mask, near, nearobj, dir_, size) in objs.items():
+            if o in (1, 2) and saves(at[3]):
+                continue
+            for i in inputs_of(mask):
+                l = [e for e in text[i]['errors'] if e['kind'] in BOUNDS and e['line'] == line and e.get('dir', 3) & dir_]
+                if l and names.get(o, '') not in {e['name'] for e in l if e['name']}:
+                    only.setdefault('neighbour', at)
     out.sort(key=lambda x: (x[0], x[1]))
     return out, only, good, bounds
 
@@ -774,7 +814,10 @@ def one_source(job):
                 inner = [e for i in tbad for e in text[n][i]['errors'] if e['kind'] == 'out-of-bounds-index' and not any(x['kind'] != 'out-of-bounds-index' for x in text[n][i]['errors'])]
                 if inner:
                     notes.insert(0, 'an index leaves an array inside one object')
-                rows.append([base, n, 'clean', '', '', '', '', 'run', f'{tk[0]}:{tk[1]}', m_only, '; '.join(notes)])
+                unsure = 'neighbour' in only
+                if unsure:
+                    notes.insert(0, 'the C text leaves its array on this line, the machine code still reaches something else there')
+                rows.append([base, n, 'unsure' if unsure else 'clean', '', '', '', '', 'run', f'{tk[0]}:{tk[1]}', m_only, '; '.join(notes)])
         said = {n for n, _, _ in spec}
         for n in defs:
             if n not in said:
@@ -850,6 +893,27 @@ def gather(a, names, done, mark):
     return rows, texts
 
 
+def stamp(corpus):
+    h = hashlib.sha256(table.__module__.encode())
+    for p in [os.path.join(HERE, f) for f in sorted(os.listdir(HERE)) if re.fullmatch(r'(?:truth(?:_a64|_run|_x86)?|ptr_truth|ptr_make)\.(?:py|c|h)', f)] + [os.path.join(corpus, 'functions.json')]:
+        with open(p, 'rb') as f:
+            h.update(f.read())
+    return h.hexdigest()
+
+
+def fresh(done, now):
+    path, old = os.path.join(done, 'STAMP'), ''
+    if os.path.exists(path):
+        with open(path) as f:
+            old = f.read()
+    if old != now:
+        for f in os.listdir(done):
+            if f.endswith('.json'):
+                os.remove(os.path.join(done, f))
+        with open(path, 'w') as f:
+            f.write(now)
+
+
 def main():
     ap = argparse.ArgumentParser(description=ABOUT, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('corpus')
@@ -858,7 +922,7 @@ def main():
     ap.add_argument('--only', help='patterns for the names of the C files, with commas between them')
     ap.add_argument('--objects', help='pattern for the names of the objects')
     ap.add_argument('--rounds', type=int, default=8, help='64 other inputs for wrong twins without an error and their right twins, until one shows it or the rounds are used; from round 2 on a quarter of them with other contents of the global variables')
-    ap.add_argument('--again', action='store_true', help='run a source again that has a result')
+    ap.add_argument('--again', action='store_true', help='run a source again that has a result; results of another version of these programs or of another contract file are dropped anyway')
     a = ap.parse_args()
     fs, manifest = load(a.corpus)
     src_of = {m['object']: os.path.basename(m.get('src') or m['object'].split('.')[0] + '.c') for m in manifest}
@@ -874,6 +938,7 @@ def main():
     b = Build(a.out)
     done = os.path.join(a.out, 'done')
     os.makedirs(done, exist_ok=True)
+    fresh(done, stamp(a.corpus))
     jobs = []
     for s, objs in sorted(bysrc.items()):
         if a.only and not any(fnmatch.fnmatch(s, p) for p in a.only.split(',')):
@@ -889,7 +954,7 @@ def main():
     rows, texts = gather(a, sorted(bysrc), done, '')
     kind = {m['function']: m.get('twin', 'ok') for m in manifest}
     for seed in range(1, a.rounds):
-        hit = {r[1] for r in rows if r[2] == 'bad'} | {t[1] for t in texts if t[2] == 'bad'}
+        hit = {r[1] for r in rows if r[2] == 'bad' and r[3] != 'result'} | {t[1] for t in texts if t[2] == 'bad'}
         quiet = {n for n, k in kind.items() if k not in ('ok', 'right') and n not in hit}
         more = []
         for s, objs in sorted(bysrc.items()):
@@ -906,7 +971,11 @@ def main():
         for old, new, name in ((rows, again, lambda r: (r[0], r[1])), (texts, said, lambda r: (r[0], r[1]))):
             at = {name(r): r for r in old}
             for r in new:
-                if r[2] != 'bad' or r[6].startswith('called by ') or name(r) not in at or at[name(r)][2] not in ('clean', 'unrun', 'unsure'):
+                old = at.get(name(r))
+                if old and len(r) == len(HEAD) and (r[2] == 'unsure' and old[2] == 'clean' or r[2] == 'bad' and r[3] != 'result' and old[3] == 'result' and not r[6].startswith('called by ') and not r[7].endswith('+globals')):
+                    old[:] = r
+                    continue
+                if r[2] != 'bad' or r[6].startswith('called by ') or not old or old[2] not in ('clean', 'unrun', 'unsure'):
                     if len(r) == len(HEAD) and name(r) in at and at[name(r)][8].startswith('clean') and r[8]:
                         at[name(r)][8] = r[8]
                     continue

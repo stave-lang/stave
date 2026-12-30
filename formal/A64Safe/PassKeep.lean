@@ -429,9 +429,9 @@ theorem lens_gives (h : (ofLens name ws rd wr ls).GivenAt ⟨as, ps, zs, gs, M�
   · rfl
   · exact hk x fun b hb => hx b ((lens_hold hrw _ ls ho h.1).2.2 hw b hb)
 
-theorem gets_lens {img : Mem} {o : OFn} {bs : List SBlk} {bs' : List Blk} {t : State} {entry : BitVec 64} {I : Nat → List Val → Prop}
+theorem gets_lens {img : Mem} {o : OFn} {bs : List SBlk} {bs' : List Blk} {t : State} {entry : BitVec 64} {I : Nat → List Val → Prop} {ans : List Answer}
     (hH : (ofLens name ws rd wr ls).GivenAt ⟨as, ps, zs, gs, M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true) (hp : Pre img entry o.u.sig.depth t)
-    (hM : Lends img o.u.sig.depth t M) (hs : Safe o bs t (as ++ gs.map Val.x) M []) (hb : bs.map SBlk.strip = bs') (hf : o.free = false) (hr : o.u.sig.fret = false)
+    (hM : Lends img o.u.sig.depth t M) (hs : Safe o bs t (as ++ gs.map Val.x) M ans) (hb : bs.map SBlk.strip = bs') (hf : o.free = false) (hr : o.u.sig.fret = false)
     (hk : bs'.all (fun b => b.moves.all noStore) = true ∨ (wr = true ∧ bs'.all (fun b => b.moves.all noAsk) = true ∧
       (∀ h vs, I h vs → BlkP (bufsOf as gs ls) I (blockAt bs' h) vs) ∧ I 0 (as ++ gs.map Val.x))) :
     ∃ j u r M', runN j t = some u ∧ ResAt u o.u.sig.ret r ∧ Came img o.u.sig.keep M M' t u ∧ (ofLens name ws rd wr ls).Gives ⟨as, ps, zs, gs, M⟩ (zx o.u.sig.ret r) M' := by

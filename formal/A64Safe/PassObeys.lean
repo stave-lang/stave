@@ -90,8 +90,18 @@ def Bare (s : State) : Prop := ∀ i t, runN i s = some t → t.mem topB = none
 
 theorem Bare.on {s t : State} {i : Nat} (h : Bare s) (hi : runN i s = some t) : Bare t := fun j u hj => h (i + j) u (by rw [runN_of hi]; exact hj)
 
-def Gets (img : Mem) (entry : BitVec 64) (d : Nat) (c : Contract) (rw : Width) (keep : List Nat) (gs : List (BitVec 64)) : Prop :=
-  ∀ (t : State) (as : List Val) (ps : List (BitVec 64)) (zs : List Nat) (M : Mem), Bare t → Pre img entry d t → as.map Val.wd = c.args → ArgsAt t as → Lends img d t M →
+def Tries (b : Bool) (s : State) : Prop := b = true → ExclEnds s
+
+theorem Tries.on {b : Bool} {s t : State} {i : Nat} (h : Tries b s) (hi : runN i s = some t) : Tries b t := fun hb => by
+  obtain ⟨n, hn⟩ := h hb
+  exact ⟨n, fun j u h1 h2 => by have := hn (i + j) u (by rw [runN_of hi]; exact h1) h2; omega⟩
+
+theorem Tries.less {a b : Bool} {s : State} (h : Tries b s) (hab : (!a || b) = true) : Tries a s := fun ha => h (by rw [ha] at hab; exact hab)
+
+theorem no_tries {s : State} : Tries false s := fun h => nomatch h
+
+def Gets (img : Mem) (entry : BitVec 64) (d : Nat) (c : Contract) (rw : Width) (keep : List Nat) (gs : List (BitVec 64)) (tries : Bool := false) : Prop :=
+  ∀ (t : State) (as : List Val) (ps : List (BitVec 64)) (zs : List Nat) (M : Mem), Bare t → Tries tries t → Pre img entry d t → as.map Val.wd = c.args → ArgsAt t as → Lends img d t M →
     c.GivenAt ⟨as, ps, zs, gs, M⟩ → ∃ j u r M', runN j t = some u ∧ ResAt u rw r ∧ Came img keep M M' t u ∧ c.Gives ⟨as, ps, zs, gs, M⟩ (zx rw r) M'
 
 theorem back_old (K : Keys) (rw : Width) (r : Ret) (s : Size) : K.back rw r ≠ .fresh s := by
@@ -120,8 +130,8 @@ structure Quiet (K : Shelf) (M : Mem) : Prop where
   stays : ∀ a, K.stays a
   has : ∀ a, K.lasting a → (M a).isSome = true
 
-theorem own_obeys (hG : Gets img entry d c rw keep gs) (hD : Made c rw D) (hp : Pre img base (room + below) s0) (hM : Lends img (room + below) s0 M0)
-    (hd : d ≤ below) (hl : room + below < 2 ^ 64) (he : entry.toNat % 4 = 0) (hk : ∀ r, r ∈ D.held → r ∈ keep) (hT : Bare s0)
+theorem own_obeys {b : Bool} (hG : Gets img entry d c rw keep gs b) (hD : Made c rw D) (hp : Pre img base (room + below) s0) (hM : Lends img (room + below) s0 M0)
+    (hd : d ≤ below) (hl : room + below < 2 ^ 64) (he : entry.toNat % 4 = 0) (hk : ∀ r, r ∈ D.held → r ∈ keep) (hT : Bare s0) (hx : Tries b s0)
     (hg : ∀ b, b ∈ globs gs c.parts → ∀ y : BitVec 64, (y - b.1).toNat < b.2 → (M0 y).isSome = true)
     {K : Shelf} (hK : Quiet K M0) : Obeys img entry room s0 K D := by
   intro _ i t hp0 hrun hpc hown hr hn
@@ -186,7 +196,7 @@ theorem own_obeys (hG : Gets img entry d c rw keep gs) (hD : Made c rw D) (hp : 
       · exact .inr h1.1
   have hpre := hst.pre hp hd hl he hpc
   have hlend := hst.lends hp hV hd hl
-  obtain ⟨j, u, r, M', h1, h2, h3, h4⟩ := hG t as _ _ _ hbare hpre (by rw [← hD.args]; exact vals_wd t D.args 0)
+  obtain ⟨j, u, r, M', h1, h2, h3, h4⟩ := hG t as _ _ _ hbare (hx.on hrun) hpre (by rw [← hD.args]; exact vals_wd t D.args 0)
     (fun j v hj => by
       have := vals_at t D.args 0 j v hj (by rw [hD.args, Nat.zero_add]; exact hD.few)
       rw [Nat.zero_add] at this

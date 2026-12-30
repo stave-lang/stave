@@ -380,6 +380,29 @@ def storeChk (c : Cfg) (os : List (Root × Int × Int)) (i : Nat) (A : St) : Boo
 def Within (R : Roots) (o : Root × Int × Int) (x : Touch) : Prop :=
   ∃ k : Int, o.2.1 ≤ k ∧ k + x.len ≤ o.2.2 ∧ x.a = BitVec.ofInt 64 (R o.1 + k)
 
+def From (R : Roots) (o : Root × Int × Int) (v : BitVec 64) : Prop :=
+  ∃ k : Int, o.2.1 ≤ k ∧ k ≤ o.2.2 ∧ v = BitVec.ofInt 64 (R o.1 + k)
+
+theorem from_ok {R : Roots} {o : Root × Int × Int} {a : AV} {v : BitVec 64} (ha : a.Has R v) (hr : o.1 = a.root) (h1 : o.2.1 ≤ a.lo) (h2 : a.hi ≤ o.2.2) : From R o v := by
+  obtain ⟨k, b1, b2, _, b4⟩ := ha
+  refine ⟨k, by omega, by omega, ?_⟩
+  rw [hr]
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ofInt]
+  have := v.isLt
+  omega
+
+theorem within_ok {R : Roots} {os : List (Root × Int × Int)} {y : Acc} {x : Touch} (hy : y.Of R x) (h : fromA os y = true) : ∃ o, o ∈ os ∧ o.1 = y.a.root ∧ Within R o x := by
+  obtain ⟨o, k1, k2⟩ := List.any_eq_true.mp h
+  have k2 := of_decide_eq_true k2
+  obtain ⟨⟨j, a1, a2, _, a4⟩, _, h8, _⟩ := hy
+  refine ⟨o, k1, k2.1, j, by omega, by omega, ?_⟩
+  rw [k2.1]
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ofInt]
+  have := x.a.isLt
+  omega
+
 theorem stored {c : Cfg} {inv : List (Nat × St)} {chk : Nat → St → Bool} {fuel : Nat} {os : List (Root × Int × Int)} (hc : check c inv chk fuel = true)
     (hk : ∀ i A, chk i A = true → storeChk c os i A = true) {W : World} (h : Starts c W) {t : State} (hg : Goes c W t) :
     ∀ x, x ∈ touches t → x.st = true → ∃ o, o ∈ os ∧ Within W.R o x := by

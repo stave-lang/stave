@@ -59,8 +59,11 @@ tar -cf - {name}.ir prog
 '''
 
 
+FRAME = re.compile(r'(?m)^(?:noncomputable )?(?:def|abbrev) (old_\w+)\.(?:unit|fn) :(?:(?!\n\S)[\s\S])*?\bsig := ⟨\[[^\]]*\], [^,⟩]+, (\d+)')
+
+
 def clean(a, pkg):
-    old = re.compile(re.escape(a.name) + r'(_\d+|_one\d+)?\.(lean|log|request|types\.request)|' + re.escape(a.name) + r'\.(ir|program|tsv|requests|sigs\.json|summary\.tsv|safety(_\d+|_one\d+)?\.(tsv|lean|log))')
+    old = re.compile(re.escape(a.name) + r'(_\d+|_one\d+)?\.(lean|log|request|types\.request)|' + re.escape(a.name) + r'\.(ir|program|tsv|requests|sigs\.json|summary\.tsv|cover\.tsv|safety(_\d+|_one\d+)?\.(tsv|lean|log))')
     gone = [os.path.join(a.out, f) for f in os.listdir(a.out) if old.fullmatch(f)]
     gone += [p for p in (os.path.join(pkg, f) for f in ('stave.toml', 'src/ops.stv', 'src/main.stv')) if os.path.exists(p)]
     for f in (*objects.files(a.object), *a.more, a.sigs):
@@ -355,10 +358,34 @@ def library():
 
 
 def weak_text(names):
-    return f'rests on the body of {", ".join(names)} in the given objects; the symbol is weak, so another object can replace it at link time'
+    return f'rests on the body of {", ".join(names)} in the given objects; another object can replace it: the symbol is weak, or the call goes through the address table of a shared library'
 
 
-def safety_step(a, order, refused, where, more, loose={}, second=lambda table: ([], []), third=lambda table: (table, []), starts=()):
+def depths(a):
+    out = {}
+    for top in os.listdir(a.out):
+        if not top.startswith(a.name + '.'):
+            continue
+        top = os.path.join(a.out, top)
+        for p in [top] if os.path.isfile(top) else (os.path.join(d, f) for d, _, l in os.walk(top) for f in l):
+            if p.endswith('.lean'):
+                with open(p, errors='replace') as f:
+                    for m in FRAME.finditer(f.read()):
+                        out[m[1]] = max(out.get(m[1], 0), int(m[2]))
+    return out
+
+
+def rooms(a, table):
+    deep = None
+    for t in table:
+        if t[3] in ('proved', safety.ONE_ARRAY) and t[4] and t[2] != verdict.PART and not any(x.startswith('stack:') for x in verdict.names_of(t[5])):
+            deep = depths(a) if deep is None else deep
+            size = deep.get(safety.old_name(t[0]), '?')
+            if size:
+                t[5] += f'; {size} bytes of stack below the entry are mapped [assume stack:{size}]'
+
+
+def safety_step(a, order, refused, where, more, loose={}, second=lambda table: ([], []), third=lambda table: (table, []), starts=(), under=lambda n: ()):
     job = safety.Safety(a, order, os.path.join(BIN, 'a64safe'), library(), run_lean)
     job.search()
     keys = None if a.no_lean else job.check()
@@ -371,9 +398,10 @@ def safety_step(a, order, refused, where, more, loose={}, second=lambda table: (
     settled, late = second([t for t in table if t[0] not in closed])
     done = {t[0] for t in settled if t[2] == 'all' and t[3] == 'proved'}
     table, slow = third(verdict.without(table, closed | done) + settled)
-    table += [[n, '', 'weak', 'hint', '', weak_text(l)] for n, l in loose.items() if n not in failed_safe]
+    rooms(a, table)
+    table += [[n, '', 'weak', 'hint', '', f'{weak_text(l)} [assume {" ".join("weak:" + x for x in l)}]'] for n, l in loose.items()]
     table += [[n, '', 'border', 'hint', '', text] for n, text in starts]
-    verdict.through(table)
+    verdict.through(table, under)
     for t in table:
         t[5] += known.files.tell(verdict.names_of(t[5]))
         t.append(where(t[0], int(t[1].removeprefix('+'), 16) if t[1] else 0))
@@ -584,7 +612,10 @@ def main():
         f.write(''.join(l + '\n' for l in objects.request(order)))
     with open(os.path.join(a.out, a.name + '.sigs.json'), 'w') as f:
         json.dump({'functions': [{'name': d.name, 'object': os.path.basename(d.path), 'args': list(args), 'ret': ret} for d, args, ret in program.said.values()]}, f, indent=1)
-    every, loose = list(dict.fromkeys([*wanted, *order, *refused])), program.loose(order)
+    who = {**{n: order[n][0] for n in order}, **wanted}
+    whole, above = verdict.graph(program, who)
+    under = verdict.beneath(above)
+    every, loose = list(dict.fromkeys([*wanted, *order, *refused])), {n: l for n, l in program.loose(whole, under).items() if n in who}
     sizes = {n: order[n][0].size for n in order}
     lines, broken, left = [], [], False
 
@@ -608,11 +639,10 @@ def main():
         left = any(unjoined(row[n]) for n in wanted)
         lines += joined_summary(row, every, sizes)
     if a.safety or a.only_safety:
-        who = {**{n: order[n][0] for n in order}, **wanted}
         table, bad = safety_step(a, order, refused, where, lambda failed: outside.run(a, program, who, failed, os.path.join(BIN, 'a64outside'), library, run_lean), loose,
                                  lambda table: extra.settle(a, program, who, table, os.path.join(BIN, 'a64outside'), library(), run_lean),
                                  lambda table: own.settle(a, program, who, table, os.path.join(BIN, 'a64pass'), library(), run_lean),
-                                 ((n, text) for n, d in who.items() if d and (text := border.told(program.objects[d.path].debug, d.section, d.value))))
+                                 ((n, text) for n, d in who.items() if d and (text := border.told(program.objects[d.path].debug, d.section, d.value))), under)
         broken += bad
         more, groups = safety.summary(table, every, sizes)
         cover = cover_table(a, program, wanted, table, where, loose)

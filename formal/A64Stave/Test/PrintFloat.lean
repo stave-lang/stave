@@ -1,3 +1,4 @@
+import A64Stave.Corpus
 import A64Stave.Print
 
 set_option autoImplicit false
@@ -80,5 +81,10 @@ def array (off : E) : Except String String :=
 #guard lit64 0x7fefffffffffffff == "1.7976931348623157e308f64" && lit64 0x41efffffffe00000 == "4294967295.0f64"
 #guard lit64 (0x7ff * 2 ^ 52) == "(1.0f64 / 0.0f64)" && lit64 (0xfff * 2 ^ 52) == "(-1.0f64 / 0.0f64)"
 #guard lit64 0x7ff0000000000001 == "u64x2.splat(9218868437227405313u64).bitcast::<f64x2>().extract::<0>()"
+
+def scaled (names : String) : List (String × Option Nat) :=
+  (A64Stave.Corpus.liftAll ["fn flt d 1 d 0 %page:8:0 %page:9:1 %ldrd:1:8:0 %ldrd:2:9:1 1f420400 d65f03c0 =3fe8dd2f1a9fbe77 =3ff3c083126e978d" ++ names]).map fun (n, r) => (n, r.toOption.map (·.code))
+
+#guard scaled "" == [("flt", some 6)] && scaled " &?table:fixed:.rodata.cst8" == [("flt", some 6)]
 
 end A64Stave.Test.PrintFloat

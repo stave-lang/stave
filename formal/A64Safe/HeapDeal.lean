@@ -419,6 +419,13 @@ theorem deal_h (hf : Fixed E1) {hs : List (Note × Keep)} {n pc g up : Nat} {as 
       cases hb : D.back with
       | any => rfl
       | same i => rfl
+      | between w s s' =>
+        rw [hb] at h4 mem
+        have h4 : (fitS vs s && fitS vs s') = true := h4.1
+        rw [Bool.and_eq_true] at h4
+        show (s.ok M z vs && s'.ok M z vs) = true
+        rw [Bool.and_eq_true]
+        exact ⟨(sizeN_ok hk.str (fun r hr => mem r (List.mem_append_left _ hr)) h4.1).1, (sizeN_ok hk.str (fun r hr => mem r (List.mem_append_right _ hr)) h4.2).1⟩
       | is w s | upTo w s | signed w s | inside i s | into i s | fresh s =>
         rw [hb] at h4 mem
         exact (sizeN_ok hk.str mem h4.1).1
@@ -526,6 +533,7 @@ theorem deal_h (hf : Fixed E1) {hs : List (Note × Keep)} {n pc g up : Nat} {as 
       | same i => exact plain fun s h => by rw [hb] at h; cases h
       | is w s => exact plain fun s h => by rw [hb] at h; cases h
       | upTo w s => exact plain fun s h => by rw [hb] at h; cases h
+      | between w s s' => exact plain fun s h => by rw [hb] at h; cases h
       | signed w s => exact plain fun s h => by rw [hb] at h; cases h
       | inside i s => exact plain fun s h => by rw [hb] at h; cases h
       | into i s => exact plain fun s h => by rw [hb] at h; cases h
@@ -568,6 +576,7 @@ theorem deal_h (hf : Fixed E1) {hs : List (Note × Keep)} {n pc g up : Nat} {as 
         | same i => rfl
         | is w s => rfl
         | upTo w s => rfl
+        | between w s s' => rfl
         | signed w s => rfl
         | inside i s => rfl
         | into i s => rfl

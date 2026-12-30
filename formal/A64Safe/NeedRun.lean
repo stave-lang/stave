@@ -196,8 +196,17 @@ def retText : Ret → String
 def asksReal (l : List Part) : Bool :=
   l.any fun p => match p.base with | .glob _ => false | _ => !(isLit0 p.rd && isLit0 p.wr)
 
+def globText (l : List Part) : List String :=
+  l.zipIdx.filterMap fun (p, k) => match p.base with
+    | .glob m => some s!"p{k}=g{m}: {p.rd.text} bytes of the object that may be read and written"
+    | _ => none
+
+def globNote (r : Req) : String :=
+  let names := (r.names ++ r.fixedNames ++ (if r.words.isEmpty then [] else ["guard:fixed"]) ++ if r.globs.isEmpty then [] else ["globals"]).eraseDups
+  if names.isEmpty then "" else s!"; [assume {" ".intercalate names}]"
+
 def Work.text (w : Work) (f : Found) : String :=
-  "; ".intercalate (([needText f] ++ (if asksReal w.p.parts then ["a pointer is null only where it needs 0 bytes"] else []) ++ w.p.cond.map condText ++ (w.p.apart.map fun (q : Nat × Nat) => s!"p{q.1} written, apart from p{q.2}") ++ [retText w.p.ret]).filter (· != ""))
+  "; ".intercalate (([needText f] ++ globText w.p.parts ++ (if asksReal w.p.parts then ["a pointer is null only where it needs 0 bytes"] else []) ++ w.p.cond.map condText ++ (w.p.apart.map fun (q : Nat × Nat) => s!"p{q.1} written, apart from p{q.2}") ++ [retText w.p.ret]).filter (· != ""))
 
 structure Agree where
   signs : List (Option Tm) := []
@@ -302,7 +311,7 @@ def answer (out : String) (secs : Nat) (sigs : Signs) (r : Req) : IO Answer1 := 
         let why := if ag.why.isEmpty && !rooted then ["the proof of the comparison is missing"] else ag.why
         return { verdict := if secs == 0 then "open" else "proved", thm := if rooted then r.name ++ ".rooted" else thm, roots := if rooted then "agrees" else "needs", need := text w,
                  detail := (if tight then s!"one byte less is too little at the input of {r.name}.tight, not shown for other inputs" else s!"the need may be too large: {", ".intercalate far}") ++
-                   (if why.isEmpty then "" else s!"; not in the signature: {", ".intercalate why}"), rests := cpuNote l }
+                   (if why.isEmpty then "" else s!"; not in the signature: {", ".intercalate why}"), rests := cpuNote l ++ globNote r }
 
 def Answer1.under (a : Answer1) (who : Who) : Answer1 :=
   match who.open_ with

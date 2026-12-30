@@ -7,9 +7,9 @@ NODE = {'ptr': 'u64', 'count': 2, 'type': 'struct node', 'link': [8], 'null': Tr
 BUF = {'ptr': 'u64', 'count': 2, 'type': 'struct buf', 'fields': [{'at': 0, 'ptr': 'u8', 'len_at': 8, 'len_type': 'u32', 'mul': 1}]}
 GRID = {'ptr': 'f32', 'size': {'args': [1, 2], 'mul': 1, 'add': 0}}
 SIG = {'sum': [A, 'u32'], 'list': [NODE], 'free_list': [NODE | {'heap': True}], 'word': [{'ptr': 'u8', 'zero': True}], 'copy': [{'ptr': 'u8', 'zero': True}], 'buf': [BUF], 'div': ['u32', 'u32'], 'shift': ['u32', 'u32'],
-       'call': [{'fn': ['u32'], 'ret': 'u32'}, 'u32'], 'read_ok': [], 'many': ['u32', '...'], 'text': [{'ptr': 'u8', 'len': 1}, 'u32', 'i32'], 'mean': [{'ptr': 'f64', 'len': 1}, 'u32'], 'grid': [GRID, 'u32', 'u32'], 'loop_endless': [{'ptr': 'u8', 'len': 1}, 'u32']}
-RET = {'free_list': 'void', 'text': 'i32', 'mean': 'f64', 'grid': 'f32'}
-KINDS = ['freed_twice', 'outside', 'null', 'freed', 'div0', 'shift', 'contract', 'unwritten', 'endless', 'crosses', 'stack']
+       'call': [{'fn': ['u32'], 'ret': 'u32'}, 'u32'], 'read_ok': [], 'many': ['u32', '...'], 'text': [{'ptr': 'u8', 'len': 1}, 'u32', 'i32'], 'mean': [{'ptr': 'f64', 'len': 1}, 'u32'], 'grid': [GRID, 'u32', 'u32'], 'loop_endless': [{'ptr': 'u8', 'len': 1}, 'u32'], 'row': [{'ptr': 'u32', 'count': 16}, 'u32'], 'found': [A, 'u32', 'u32']}
+RET = {'free_list': 'void', 'text': 'i32', 'mean': 'f64', 'grid': 'f32', 'row': {'ptr': 'u32', 'in': 0, 'count': 4}, 'found': {'ptr': 'u32', 'in': 0}}
+KINDS = ['freed_twice', 'outside', 'null', 'freed', 'div0', 'shift', 'contract', 'unwritten', 'endless', 'crosses', 'stack', 'result', 'unsure']
 
 
 def main():
@@ -22,7 +22,7 @@ def main():
     with open(os.path.join(c, 'src', 'try.c'), 'w') as f:
         f.write(text)
     fs, rows = [], []
-    for n in dict.fromkeys(re.findall(r'^(?:u32|i32|void|double|float) (\w+)\([^;]*\{', text, re.M)):
+    for n in dict.fromkeys(re.findall(r'^(?:u32|i32|void|double|float) \*?(\w+)\([^;]*\{', text, re.M)):
         kind = next((k for k in KINDS if n.endswith('_' + k)), 'ok')
         stem = n[:-len(kind) - 1]
         for level in ('O0', 'O2', 'Os'):
@@ -41,7 +41,7 @@ def main():
     for o, n, _, kind in rows:
         r = got[o, n]
         have = r['kind'] or ('stack' if 'stack:' in r['note'] else r['verdict'])
-        if have != ('clean' if kind == 'ok' else kind) and not (kind == 'crosses' and have == 'outside') and not (n == 'heap_freed_twice' and '.O0' not in o and have == 'clean'):
+        if have != ('clean' if kind == 'ok' else kind) and not (kind == 'crosses' and have == 'outside') and not (n == 'heap_freed_twice' and '.O0' not in o and have == 'clean') and not (kind == 'unsure' and '.O0' not in o and have == 'clean'):
             wrong += 1
             print('wanted', kind, 'got', *(r[k] for k in ('object', 'function', 'verdict', 'kind', 'place', 'input', 'c_text', 'machine_only', 'note')), sep=' | ')
     print(f'{len(rows)} functions, {wrong} not as wanted')

@@ -13,21 +13,24 @@ CORPUS holds functions.json, manifest.tsv and obj/. Each object goes alone throu
 joined with the truth (truth.py), and --out gets cover.tsv (one row per function), wrong.tsv (one row per wrong function without an accepted input), table.txt and one folder per object. A run that was stopped goes on where it was.
 Two numbers decide. Correct functions proved: the truth calls the function clean, every place in it is proved, Lean accepted the theorem, and the row rests only on names of the closed table in cover_rules.py.
 Wrong functions proved safe: the truth calls it bad and the row says proved; must be none, they are listed by name. Beside them: wrong functions with an accepted input of the kind that the truth saw, and the other wrong ones with the place where the proof failed.
-Nothing else enters a numerator: no row that rests on another name, no input of another kind, no input that breaks the signature, no false alarm.
-A function whose truth is not known (no row, no run, no end for either twin, a planted error that neither the text nor the machine code showed in any function of that twin) is in no numerator and in no denominator and is listed by name.
+Nothing else enters a numerator: no row that rests on another name, no input of another kind, no input that breaks the signature or that cannot be compared with it, no false alarm.
+Correct are three groups, each with a number of its own: right twins; functions of a wrong twin whose text, with all that it calls, is that of the right one; wrong twins whose C text goes wrong and whose machine code does not, because the compiler removed the error (listed by name).
+A function whose truth is not known (no row, no run, no end for either twin, a planted error that no run showed in this function, or that shows only in another function of the object) is in no numerator and in no denominator and is listed by name.
+"Proved, no part of proved": the truth calls the function bad, and "proved" does not speak about this kind of error, for example a returned pointer that breaks the contract, or a misaligned access. Such a function is not correct; it has a number of its own.
 A table NAME.cover.tsv that chain.py writes is taken as it is; when there is none the verdict is made from NAME.safety.tsv by the same rule, and a function for which
 only "outside" is proved is not covered, because that row says nothing about divisions, shifts and the end.
 false alarm = input on a function that the truth calls clean and that is a right twin. An input on a wrong twin that the truth calls clean is listed apart: the inputs of
 the truth may have missed it. shift cut = the only finding is a shift whose amount the machine cuts itself. machine only = the machine code does it and the C text is right (a word read before a bit field is stored).
 The verdict speaks about errors that every binary shows. For the part about kinds of undefined behaviour only ub_table.py counts.
---no-lean: nothing is proved; answers that wait for Lean are called waiting. --join: one table over the --out folders of several parts.
-Exit 1 when a wrong function was proved safe or a false alarm was found.'''
+--no-lean: nothing is proved; answers that wait for Lean are called waiting. --join: one table over the --out folders of several parts; a part that is not whole (--only, --sample, --no-lean, an object without an answer) is named, and no function may come twice.
+Exit 1 when a wrong function was proved safe or a right function got an input, also when only a run of the model shows it.'''
 
-HEAD = ['part', 'object', 'function', 'family', 'twin', 'role', 'compiler', 'level', 'flag', 'counted', 'covered', 'verdict', 'basis', 'class', 'kind', 'address', 'theorem', 'assumes', 'cause', 'failed', 'half', 'system', 'truth', 'truth_kind', 'truth_place', 'truth_basis', 'c_text', 'result', 'place', 'arguments', 'seconds', 'detail']
+HEAD = ['part', 'object', 'function', 'family', 'twin', 'role', 'compiler', 'level', 'flag', 'counted', 'covered', 'verdict', 'basis', 'class', 'kind', 'address', 'theorem', 'assumes', 'cause', 'failed', 'half', 'system', 'side', 'truth', 'truth_kind', 'truth_place', 'truth_basis', 'c_text', 'result', 'place', 'arguments', 'seconds', 'detail']
 WRONG = ['part', 'object', 'function', 'compiler', 'level', 'flag', 'result', 'truth_kind', 'truth_place', 'failed', 'half', 'assumes', 'cause']
-FORM = 'rows 2'
+FORM = 'rows 3'
 WAITS = 'not checked by Lean'
-LOOK = ['proved absent', 'false alarm', 'false alarm in a run', 'input, truth clean', 'found, other kind', 'found, input against the signature', 'proved, not counted', 'proved, error of the caller']
+BESIDE = 'proved, no part of proved'
+LOOK = ['proved absent', BESIDE, 'false alarm', 'false alarm in a run', 'input, truth clean', 'found, other kind', 'found, input against the signature', 'found, input not compared', 'proved, not counted', 'proved, error of the caller', 'only the checks are proved']
 SURE = {'proved', 'hint', 'absent'}
 CLASS = {'div0': 'hides', 'min_div': 'hides', 'shift': 'hides', 'unwritten': 'unwritten', 'end': 'endless', 'contract': 'contract', 'freed': 'heap', 'freed_twice': 'heap'}
 
@@ -107,6 +110,18 @@ def waiting(out):
     return [list(k) for k in sorted({(r[0], r[2], r[1].split(',')[0]) for r in found if len(r) > 4 and r[3] == 'input' and r[4]})]
 
 
+def library(formal):
+    root = os.path.join(formal, '.lake', 'build', 'lib', 'lean')
+    parts = sorted(os.path.join(d, f) for d, _, l in os.walk(root) for f in l if f.endswith('.olean.hash'))
+    if not parts:
+        raise SystemExit(f'{root}: no built library, first: cd formal; lake build A64Safe A64Stave')
+    h = hashlib.sha256()
+    for p in [*parts, *(q for q in [os.path.join(formal, 'lean-toolchain')] if os.path.exists(q))]:
+        with open(p, 'rb') as f:
+            h.update(os.path.relpath(p, formal).encode() + b'\0' + f.read() + b'\0')
+    return h.digest()
+
+
 class Tool:
     def __init__(self, a):
         self.a, FORMAL = a, a.formal
@@ -122,6 +137,7 @@ class Tool:
                 raise SystemExit(f'{p}: not built, first: cd formal; lake build a64lift a64safe a64outside a64var a64need a64pass A64Safe A64Stave')
             with open(p, 'rb') as x:
                 h.update(hashlib.sha256(x.read()).digest())
+        h.update(library(FORMAL))
         h.update(repr((FORM, a.no_lean, a.tries, a.block_limit, a.lean_limit)).encode())
         for p in a.given:
             with open(p, 'rb') as x:
@@ -144,13 +160,16 @@ class Tool:
         if os.path.exists(end):
             with open(end) as f:
                 old = json.load(f)
-            if old['key'] == key:
+            if old['key'] == key and all(os.path.exists(os.path.join(out, f'c.{k}.tsv')) for k in old['rows']):
                 return base, old, True
         os.makedirs(out, exist_ok=True)
         with open(os.path.join(out, 'sigs.json'), 'w') as f:
             json.dump({'functions': sigs}, f)
         cmd = [sys.executable, os.path.join(self.a.formal, 'A64Stave', 'chain.py'), obj, *(['--all'] if whole else names), '--sigs', os.path.join(out, 'sigs.json'), '--only-safety', '--out', out, '--name', 'c',
                '--jobs', '1', '--threads', '1', '--block-limit', str(self.a.block_limit), '--lean-limit', str(self.a.lean_limit), '--tries', str(self.a.tries)] + (['--no-lean'] if self.a.no_lean else []) + root + (['--given', *self.a.given] if self.a.given else [])
+        for f in ('done.json', 'c.cover.tsv', 'c.safety.tsv'):
+            if os.path.exists(os.path.join(out, f)):
+                os.remove(os.path.join(out, f))
         t, why = time.time(), ''
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors='replace', start_new_session=True)
         try:
@@ -200,19 +219,36 @@ def unknown(m, t):
     if not t:
         return 'no row in the truth'
     if t['verdict'] not in ('clean', 'bad'):
-        return t['verdict']
-    if m.get('group') and t['verdict'] == 'bad' and not kinds_of(m, t) & rules.SEEN:
-        return 'an error of a kind that only ub_table.py counts'
-    planted = m['touch'] == 'own' if m.get('touch') is not None else m['twin'] not in ('ok', 'right', '') and m['role'] == 'main'
-    if planted and m['role'] != 'clone' and not m.get('shown') and t['verdict'] == 'clean' and t['c_text'].split(':')[0] in ('clean', 'fault', ''):
-        return 'neither the text nor the machine code showed the planted error'
-    return ''
+        return t['verdict'] + (': ' + t['note'].split(';')[0] if t.get('note') else '')
+    return m['lost'] if t['verdict'] == 'clean' else ''
 
 
-def show(manifest, truth):
-    shown = {(m['object'], m['inst'], m['twin']) for m in manifest if truth.get((m['object'], m['function']), {}).get('verdict') == 'bad'}
+def show(manifest, truth, alike=lambda m: False):
+    bad = collections.defaultdict(set)
     for m in manifest:
-        m['shown'] = (m['object'], m['inst'], m['twin']) in shown
+        if truth.get((m['object'], m['function']), {}).get('verdict') == 'bad':
+            bad[m['object'], m['inst'], m['twin']].add(m['function'])
+    seen = rules.went_wrong(t for t in truth.values() if t)
+    for m in manifest:
+        t = truth.get((m['object'], m['function'])) or {}
+        text = t.get('c_text', '').split(':')[0]
+        leads = m['role'] != 'clone' and (m['touch'] == 'below' if m.get('touch') else m['role'] == 'main')
+        removed = rules.gone(m, seen) if m.get('group') else text not in ('clean', 'fault', '')
+        m['side'], m['lost'] = rules.side(m['twin'], alike(m), leads, removed, bool(bad[m['object'], m['inst'], m['twin']] - {m['function']}))
+
+
+def texts(corpus):
+    kept = {}
+
+    def alike(m):
+        path = os.path.join(corpus, 'src', os.path.basename(m.get('src') or m['object'].split('.')[0] + '.c'))
+        if path not in kept:
+            kept[path] = set()
+            if os.path.exists(path):
+                with open(path) as f:
+                    kept[path] = rules.alike(f.read())
+        return m['function'].split('.')[0] in kept[path]
+    return alike
 
 
 def kinds_of(m, t):
@@ -239,17 +275,19 @@ def judge(x, m, t):
                 return 'found, other kind'
             if x.get('arguments'):
                 return 'found, input against the signature'
+            if not x.get('fit'):
+                return 'found, input not compared'
             return 'found' if x['covered'] == 'yes' else 'found, not counted'
         if x['kind'] == 'shift':
             return 'shift cut'
         if cut(x, t):
             return 'machine only'
-        if m['twin'] not in ('ok', 'right', ''):
+        if m['side'] == 'erased':
             return 'input, truth clean'
         return 'false alarm' if sure else 'false alarm in a run'
     if x['verdict'] == 'proved':
         if x['covered'] == 'yes':
-            return 'proved absent' if bad else 'proved'
+            return 'proved' if not bad else BESIDE if rules.apart(kinds_of(m, t), m.get('group')) else 'proved absent'
         return 'proved, not counted'
     if bad:
         return 'not proved safe' if x.get('failed') or x.get('half') else 'nothing'
@@ -319,6 +357,9 @@ def settle(found, own, args={}):
             x.update(covered='no', cause='it rests on a function of the same object that is not proved: ' + ', '.join(sorted(left)))
 
 
+SIDES = [('right', 'right twins alone'), ('same', 'functions of a wrong twin with the text of the right one'), ('erased', 'wrong twins whose error the compiler removed')]
+
+
 def labels(r):
     return {rules.label(x) for x in r['assumes'].split(',')} - {''}
 
@@ -331,8 +372,8 @@ def line(name, l):
     c = collections.Counter(r['result'] for r in l if r['truth'] == 'bad')
     good, bad = [r for r in l if r['truth'] == 'clean'], sum(c.values())
     k = sum(r['result'] == 'proved' for r in good)
-    rest = bad - c['proved absent'] - c['found'] - c['nothing']
-    return f'  {name:<26} correct proved {share(k, len(good)):<22} wrong {bad}: PROVED SAFE {c["proved absent"]}, right input {c["found"]}, not proved safe {rest}, nothing {c["nothing"]}; all {share(k + c["found"], len(good) + bad)}'
+    rest = bad - c['proved absent'] - c['found'] - c['nothing'] - c[BESIDE]
+    return f'  {name:<26} correct proved {share(k, len(good)):<22} wrong {bad}: PROVED SAFE {c["proved absent"]}, {BESIDE} {c[BESIDE]}, right input {c["found"]}, not proved safe {rest}, nothing {c["nothing"]}; all {share(k + c["found"], len(good) + bad)}'
 
 
 def report(rows, a, started, late):
@@ -341,23 +382,34 @@ def report(rows, a, started, late):
     lost = [r for r in rows if r['result'] == 'no truth']
     good, bad = [r for r in known if r['truth'] == 'clean'], [r for r in known if r['truth'] == 'bad']
     c, w = collections.Counter(r['result'] for r in good), collections.Counter(r['result'] for r in bad)
-    out.append(f'Part {a.part}{", sample" if a.sample else ""}: {len(rows)} functions, {len(lost)} of them without a known truth (in no number below){", WITHOUT LEAN: nothing is proved and nothing counts" if a.no_lean else ""}')
+    out.append(f'Part {a.part}{", sample" if a.sample else ""}: {len(rows)} functions, {len(lost)} of them without a known truth (in no number below; the tool says proved for {sum(r["verdict"] == "proved" for r in lost)}){", WITHOUT LEAN: nothing is proved and nothing counts" if a.no_lean else ""}')
+    out += [f'NOT WHOLE: {x}' for x in getattr(a, 'marks', [])]
     out.append(f'correct functions proved: {share(c["proved"], len(good))}')
+    for k, text in SIDES:
+        l = [r for r in good if r['side'] == k]
+        if l or k == 'right':
+            out.append(f'  {text}: {share(sum(r["result"] == "proved" for r in l), len(l))}')
     out.append(f'  without {", ".join(rules.SYSTEM)}, also in the functions that they call: {share(sum(r["result"] == "proved" and not r.get("system") for r in good), len(good))}')
     under = sum(r['result'] == 'proved' and any(x.startswith('given:') for x in r['assumes'].split(',')) for r in good)
     if under:
         out.append(f'  {under} of them rest on the stated contract of a foreign function (given:NAME); without these: {share(c["proved"] - under, len(good))}')
     out.append(f'wrong functions PROVED SAFE (must be none): {w["proved absent"]}')
     out += [f'  {r["object"]} {r["function"]} | truth {r["truth_kind"]} {r["truth_place"]} | rests on {r["assumes"] or "nothing named"}' for r in bad if r['result'] == 'proved absent']
+    out.append(f'wrong functions that are proved, with an error of a kind that is no part of "proved": {w[BESIDE]}')
+    out += [f'  {r["object"]} {r["function"]} | truth {r["truth_kind"]} {r["truth_place"]}' for r in bad if r['result'] == BESIDE]
+    beside = getattr(a, 'beside', [])
+    if beside:
+        out.append(f'in checked builds at the other levels, in no number: PROVED SAFE {sum(r["result"] == "FALSE_PROOF" for r in beside)}, FALSE ALARM {sum(r["result"] == "FALSE_ALARM" for r in beside)}')
+        out += [f'  {r["result"]} {r["object"]} {r["function"]} | truth {r["truth"] or "clean"}' for r in beside]
     out.append(f'wrong functions with a proved input of the right kind: {share(w["found"], len(bad))}, at the place of the truth {sum(r["place"] == "same" for r in bad if r["result"] == "found")}, '
                f'arguments compared with the signature {sum(r["result"] == "found" and r["arguments_seen"] for r in bad)}')
     fails = [r for r in bad if r['result'] == 'not proved safe']
     out.append(f'wrong functions not proved safe: {len(fails)}, a proof failed at the place of the error in {sum(hits(r) for r in fails)}, some kind alone is proved in {sum(bool(r["half"]) for r in fails)}; without any answer {w["nothing"]}; '
-               f'seen in a run only {w["found in a run"]}; input of another kind {w["found, other kind"]}; input against the signature {w["found, input against the signature"]}; input that does not count {w["found, not counted"]}; '
+               f'seen in a run only {w["found in a run"]}; input of another kind {w["found, other kind"]}; input against the signature {w["found, input against the signature"]}; input that cannot be compared with the signature {w["found, input not compared"]}; input that does not count {w["found, not counted"]}; '
                f'proved under a name that does not count {w["proved, not counted"]}; clone with the error in the caller {w["proved, error of the caller"]}; places in wrong.tsv')
     out.append(f'all functions together: {share(c["proved"] + w["found"], len(known))}')
     out.append(f'correct functions without a proof: FALSE ALARM {c["false alarm"]}, false alarm in a run {c["false alarm in a run"]}, input on a wrong twin that the truth calls clean {c["input, truth clean"]}, shift cut by the machine {c["shift cut"]}, '
-               f'other machine only {c["machine only"]}, proved under a name that does not count {c["proved, not counted"]}, not covered {c["not covered"]}')
+               f'other machine only {c["machine only"]}, proved under a name that does not count {c["proved, not counted"]}, only the checks of the compiler are proved {c["only the checks are proved"]}, not covered {c["not covered"]}')
     if a.no_lean:
         out.append(f'answers that wait for Lean: proof of a correct function {c["proof waits for Lean"]}, input for a wrong one {w["input waits for Lean"]}, INPUT FOR A CORRECT ONE {c["input waits for Lean"]}, PROOF OF A WRONG ONE {w["proof waits for Lean"]}')
     counted = [r for r in known if r['counted'] == 'yes']
@@ -395,8 +447,10 @@ def report(rows, a, started, late):
             out.append(f'  {r["result"]}: {r["object"]} {r["function"]} {r["kind"]}{r["address"]} | truth {r["truth"]} {r["truth_kind"]} {r["truth_place"]} {r["truth_basis"]} | {r["arguments"]} {r["cause"]} | {r["detail"][:200]}')
         elif r['result'] == 'found' and r['place'] == 'other':
             out.append(f'  found at another place: {r["object"]} {r["function"]} {r["kind"]}{r["address"]} | truth {r["truth_kind"]} {r["truth_place"]}')
+    out.append('\nwrong twins whose error the compiler removed: the C text goes wrong, the machine code does not')
+    out += [f'  {r["object"]} {r["function"]}: C text {r["c_text"] or "bad"}, {r["result"]}' for r in good if r['side'] == 'erased']
     out.append('\nleft out, the truth is not known')
-    out += [f'  {r["object"]} {r["function"]}: {r["lost"]}; the tool says {r["verdict"]}' for r in lost]
+    out += [f'  {r["object"]} {r["function"]}: {r["lost"]}; the tool says {r["verdict"]}' for r in sorted(lost, key=lambda r: r['verdict'] != 'proved')]
     out.append(f'\n{time.time() - started:.0f} s; objects without an answer: {late}')
     return out, collections.Counter(r['result'] for r in rows)
 
@@ -412,27 +466,39 @@ def write(path, head, rows):
     os.replace(path + '.part', path)
 
 
-FROM_UB = {'proved': 'proved', 'shown': 'found', 'FALSE_PROOF': 'proved absent', 'FALSE_ALARM': 'false alarm', 'other': 'found, other kind', 'input_clean': 'input, truth clean', 'doubt': 'machine only'}
+FROM_UB = {'proved': 'proved', 'shown': 'found', 'FALSE_PROOF': 'proved absent', 'FALSE_ALARM': 'false alarm', 'other': 'found, other kind', 'input_clean': 'input, truth clean', 'doubt': 'machine only', 'apart': BESIDE, 'part': 'only the checks are proved',
+           'against': 'found, input against the signature', 'unsure': 'found, input not compared', 'no truth': 'no truth', 'no check': 'no truth'}
 
 
 def joined(dirs):
-    rows = []
+    rows, marks, beside = [], [], []
     for d in dirs:
-        ub = os.path.join(d, 'ub.tsv')
+        ub, made = os.path.join(d, 'ub.tsv'), dict(part='ub' if os.path.exists(os.path.join(d, 'ub.tsv')) else d, lacks=['its options are not known'])
+        if os.path.exists(os.path.join(d, 'run.json')):
+            with open(os.path.join(d, 'run.json')) as f:
+                made = json.load(f)
+        if made['lacks']:
+            marks.append(f'{made["part"]}: ' + ', '.join(made['lacks']))
         if os.path.exists(ub):
             for r in read(ub):
-                if r['beside'] == '1' or r['side'] == 'text':
+                if r['beside'] == '1':
+                    beside += [r] if r['result'] in ('FALSE_PROOF', 'FALSE_ALARM') else []
+                    continue
+                if r['side'] == 'text':
                     continue
                 truth = 'bad' if r['side'] == 'wrong' else 'clean'
                 said = FROM_UB.get(r['result']) or ('not covered' if truth == 'clean' else 'not proved safe' if r['verdict'] else 'nothing')
                 _, compiler, level = r['object'].removesuffix('.o').removesuffix('.chk').rsplit('.', 2)
-                rows.append(dict({h: '' for h in HEAD}, part='ub ' + r['build'], compiler=compiler, level=level, flag='-', twin=r['twin'], role=r['role'], object=r['object'], function=r['function'], family=r['family'], verdict=r['verdict'], truth=truth, truth_kind=r['truth'],
-                                 result=said, cause=r['cause'], assumes=r['names'], system=r.get('system', ''), counted='yes' if said in ('proved', 'found') else 'no'))
+                rows.append(dict({h: '' for h in HEAD}, part=f'{made["part"]} {r["build"]}', compiler=compiler, level=level, flag='-', twin=r['twin'], role=r['role'], object=r['object'], function=r['function'], family=r['family'], verdict=r['verdict'], truth=truth, truth_kind=r['truth'],
+                                 side=r['side'], result=said, cause=r['cause'], assumes=r['names'], system=r.get('system', ''), counted='yes' if said in ('proved', 'found') else 'no'))
         else:
             rows += read(os.path.join(d, 'cover.tsv'))
+    twice = [k for k, n in collections.Counter((r['part'], r['object'], r['function']) for r in rows).items() if n > 1]
+    if twice:
+        raise SystemExit(f'{len(twice)} functions come twice, for example {" ".join(twice[0])}: the same part must not be joined two times')
     for r in rows:
-        r.update(arguments_seen=r['arguments'] == 'fit', lost='see the table of its part')
-    return rows
+        r.update(arguments_seen=r['arguments'] == 'fit', lost=r['cause'] if r['result'] == 'no truth' and r['cause'] else 'see the table of its part')
+    return rows, marks, beside
 
 
 def settings():
@@ -475,14 +541,18 @@ def end(rows, a, started, late):
         f.write('\n'.join(text) + '\n')
     print('\n'.join(text[:text.index('\nby part')]))
     print('table', os.path.join(a.out, 'table.txt'))
-    raise SystemExit(1 if c['proved absent'] or c['false alarm'] else 0)
+    raise SystemExit(1 if c['proved absent'] or c['false alarm'] or c['false alarm in a run'] or getattr(a, 'beside', []) else 0)
 
 
 def main():
     a, started = settings(), time.time()
     if a.join:
         a.sample = a.no_lean = None
-        end(joined(a.join), a, started, 0)
+        rows, a.marks, a.beside = joined(a.join)
+        end(rows, a, started, 0)
+    for f in ('cover.tsv', 'wrong.tsv', 'table.txt', 'run.json'):
+        if os.path.exists(os.path.join(a.out, f)):
+            os.remove(os.path.join(a.out, f))
     manifest = read(os.path.join(a.corpus, 'manifest.tsv'))
     with open(os.path.join(a.corpus, 'functions.json')) as f:
         fs = json.load(f)['functions']
@@ -501,7 +571,7 @@ def main():
         truth = {(t['object'], t['function']): t for t in read(p)}
     else:
         print(f'{p}: no truth, no function is counted', file=sys.stderr)
-    show(manifest, truth)
+    show(manifest, truth, texts(a.corpus))
     names = collections.defaultdict(list)
     for m in manifest:
         names[m['object']].append(m['function'])
@@ -525,11 +595,14 @@ def main():
         if x['cause'] == 'no row' and r['why']:
             x['cause'] = plain(r['why'])
         fit = rules.breaks(args.get(k), x['detail']) if x['verdict'] == 'input' else None
-        x['arguments'] = fit or ''
+        x['arguments'], x['fit'] = fit or '', fit == ''
         x['result'] = judge(x, m, t)
         x['arguments'] = fit or ('fit' if fit == '' else '')
-        rows.append({**{h: m.get(h, '') for h in ('object', 'function', 'family', 'twin', 'role', 'compiler', 'level', 'flag')}, **x, 'part': a.part, 'truth': t['verdict'] if t else 'none', **{'truth_' + h: t[h] if t else '' for h in ('kind', 'place', 'basis')},
+        rows.append({**{h: m.get(h, '') for h in ('object', 'function', 'family', 'twin', 'role', 'compiler', 'level', 'flag')}, **x, 'part': a.part, 'side': 'wrong' if t and t['verdict'] == 'bad' else '' if unknown(m, t) else m['side'], 'truth': t['verdict'] if t else 'none', **{'truth_' + h: t[h] if t else '' for h in ('kind', 'place', 'basis')},
                      'c_text': t['c_text'] if t else '', 'counted': 'yes' if x['result'] in ('proved', 'found') else 'no', 'place': where(x, m, t), 'arguments_seen': fit == '', 'lost': unknown(m, t), 'seconds': r['seconds']})
+    lacks = [f'--only {a.only}'] * bool(a.only) + [f'--sample {a.sample}'] * bool(a.sample) + ['--no-lean'] * a.no_lean + [f'{late} objects without an answer'] * bool(late) + ['no truth'] * (not truth)
+    with open(os.path.join(a.out, 'run.json'), 'w') as f:
+        json.dump(dict(part=a.part, lacks=lacks), f)
     write(os.path.join(a.out, 'cover.tsv'), HEAD, rows)
     write(os.path.join(a.out, 'wrong.tsv'), WRONG, [r for r in rows if r['truth'] == 'bad' and r['counted'] != 'yes'])
     end(rows, a, started, late)

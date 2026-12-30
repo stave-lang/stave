@@ -38,7 +38,7 @@ structure Kinds where
   align : Nat := 0
   store : Option (List (Root × Int × Int)) := none
   conv : Bool := false
-  live : Option (List Nat × Bool) := none
+  live : Option (Nat × List Nat × List (Root × Int × Int) × Bool) := none
   deriving Repr, Inhabited
 
 def slotConv : Slot → Bool
@@ -47,7 +47,7 @@ def slotConv : Slot → Bool
 
 def kindChk (c : Cfg) (K : Kinds) (i : Nat) (A : St) : Bool :=
   (K.stack == 0 || stackChk K.stack A) && (K.align == 0 || alignChk c K.align i A) &&
-    (match K.store with | none => true | some os => storeChk c os i A) && (match K.live with | none => true | some (L, p) => aliveChk c L p i A) && (!K.conv || (match c.code[i]? with | some sl => !slotConv sl | none => false))
+    (match K.store with | none => true | some os => storeChk c os i A) && (match K.live with | none => true | some (D, L, os, p) => aliveChk c D L os p i A) && (!K.conv || (match c.code[i]? with | some sl => !slotConv sl | none => false))
 
 theorem kind_stack {c : Cfg} {K : Kinds} {i : Nat} {A : St} (h : kindChk c K i A = true) (hs : K.stack ≠ 0) : stackChk K.stack A = true := by
   unfold kindChk at h
@@ -66,24 +66,24 @@ theorem kind_store {c : Cfg} {K : Kinds} {i : Nat} {A : St} {os : List (Root × 
   rw [hs] at this
   exact this
 
-theorem kind_live {c : Cfg} {K : Kinds} {i : Nat} {A : St} {L : List Nat} {p : Bool} (h : kindChk c K i A = true) (hs : K.live = some (L, p)) : aliveChk c L p i A = true := by
+theorem kind_live {c : Cfg} {K : Kinds} {i : Nat} {A : St} {D : Nat} {L : List Nat} {os : List (Root × Int × Int)} {p : Bool} (h : kindChk c K i A = true) (hs : K.live = some (D, L, os, p)) : aliveChk c D L os p i A = true := by
   unfold kindChk at h
   simp only [Bool.and_eq_true] at h
   have := h.1.2
   rw [hs] at this
   exact this
 
-def heapChk (c : Cfg) (ms : List (Nat × Maker)) (i : Nat) (A : St) (a : HA) : Bool := heapOk c ms i A a && readChk c i A a
+def heapChk (c : Cfg) (ms : List (Nat × Maker)) (os : List (Root × Int × Int)) (i : Nat) (A : St) (a : HA) : Bool := heapOk c ms i A a && readChk c os i A a
 
-theorem heap_chk {c : Cfg} {ms : List (Nat × Maker)} (i : Nat) (A : St) (a : HA) (h : heapChk c ms i A a = true) : heapOk c ms i A a = true ∧ readChk c i A a = true :=
+theorem heap_chk {c : Cfg} {ms : List (Nat × Maker)} {os : List (Root × Int × Int)} (i : Nat) (A : St) (a : HA) (h : heapChk c ms os i A a = true) : heapOk c ms i A a = true ∧ readChk c os i A a = true :=
   Bool.and_eq_true _ _ ▸ h
 
-def heapOne (c : Cfg) (r : Nat) (ms : List (Nat × Maker)) (fuel : Nat) (p : Nat × Nat) : Bool :=
-  checkG (bounded c r p.1 p.2) (([], none) : HA) [] (heapChk (bounded c r p.1 p.2) ms) (nextAH (bounded c r p.1 p.2) ms) (fun a b => a == b) fuel
+def heapOne (c : Cfg) (r : Nat) (ms : List (Nat × Maker)) (os : List (Root × Int × Int)) (fuel : Nat) (p : Nat × Nat) : Bool :=
+  checkG (bounded c r p.1 p.2) (([], none) : HA) [] (heapChk (bounded c r p.1 p.2) ms os) (nextAH (bounded c r p.1 p.2) ms) (fun a b => a == b) fuel
 
-theorem heap_split {c : Cfg} {r : Nat} {ms : List (Nat × Maker)} {fuel : Nat} {ps : List (Nat × Nat)} (h0 : covers 0 ps = true) (h1 : allOf (heapOne c r ms fuel) ps = true)
+theorem heap_split {c : Cfg} {r : Nat} {ms : List (Nat × Maker)} {os : List (Root × Int × Int)} {fuel : Nat} {ps : List (Nat × Nat)} (h0 : covers 0 ps = true) (h1 : allOf (heapOne c r ms os fuel) ps = true)
     (hms : ms.all (fun q => decide (q.1 < 4294967296) && isCall (c.code[q.1]?.getD (.tail 0))) = true) {W : World} (h : Starts c W) {t : State} {g : Hp} (hg : GoesG c W Hp.all (nextH W.base ms) t g) :
-    ∀ x, x ∈ touches t → x.st = false → Apart W c x.a ∨ ∀ j, j < x.len → g.wr (x.a + BitVec.ofNat 64 j) = true := by
+    ∀ x, x ∈ touches t → x.st = false → Apart W c os x ∨ ∀ j, j < x.len → g.wr (x.a + BitVec.ofNat 64 j) = true := by
   obtain ⟨p, a1, a2⟩ := covers_ok h0 (Nat.zero_le _) (Nat.mod_lt (gpr W.s0 r).toNat (by decide))
   have k := List.all_eq_true.mp h1 p a1
   have hg' : GoesG (bounded c r p.1 p.2) W Hp.all (nextH W.base ms) t g := by

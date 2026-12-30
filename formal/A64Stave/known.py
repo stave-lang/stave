@@ -1,11 +1,10 @@
 import re
 
-import given, objects
+import formats, given, objects
 
 WIDE = {1: 'w', 2: 'w', 4: 'w', 8: 'x'}
 ATOMIC = re.compile(r'__aarch64_(cas|swp|ldadd|ldclr|ldeor|ldset)([1248])_(relax|acq|rel|acq_rel|sync)')
-SLOT = re.compile(r'%[-+ #0]*(\*|\d+)?(\.(\*|\d+))?(hh|h|ll|l|z|j|t)?([a-zA-Z%])')
-FORMATS = {'snprintf': (2, 'a=xxx{};w0:a1:f0;r2:t2:z{};apart=0-1;tidy')}
+PRINTS = {'snprintf': 3}
 files = given.Given()
 
 
@@ -14,54 +13,44 @@ def load(paths):
     objects.LIFT.Lent.said = list(files.holds.items())
 
 
-def texts(words):
-    blobs = [bytes.fromhex(w[1:]) for w in words if w.startswith('*')]
-    for w in words:
-        if w.startswith('@') and ':' in w:
-            _, b, off = (int(x) for x in w[1:].split(':'))
-            if b < len(blobs) and 0 in blobs[b][off:]:
-                yield blobs[b][off:].split(b'\0')[0].decode('latin-1')
+def printer(name, seen, first, back):
+    more = formats.spans(seen, first)
+    apart = ','.join(f'0-{i + 1}' for i in range(1 + len(more)))
+    return ';'.join([f'{name}|a=xxx{seen[0].words}', f'w0:a1:f{formats.fill(seen, first, "a1")}', 'r2:t2:z', *more, f'apart={apart}', *back, 'tidy'])
 
 
-def pointed(text, first):
-    out, at = [], first
-    for m in SLOT.finditer(text):
-        kind = m[5]
-        if kind == '%':
-            continue
-        if '*' in (m[1], m[3]) or kind not in 'diuoxXcspfFeEgGaA':
-            return None
-        if kind in 'fFeEgGaA':
-            continue
-        if kind == 's':
-            out.append(at)
-        at += 1
-    return tuple(out) if at <= 8 else None
+def printers(name, words, call, jumps):
+    c = files.names.get(name)
+    at, first = c.slots if c else (PRINTS[name] - 1, PRINTS[name])
+    sites = {i: formats.asked(l, first) for i, l in formats.texts(words, call, at, jumps).items()}
+    if None in sites.values():
+        return {}
+    if c:
+        return {i: f'{given.MARK}{name}|' + c.form.format(l[0].words, ''.join(f';{s}' for s in formats.spans(l, first))) for i, l in sites.items()}
+    back = formats.answer(sites.values(), first) if sites and formats.alone(words, call, jumps) else []
+    return {i: printer(name, l, first, back) for i, l in sites.items()}
 
 
-def filled(name, k, spec, words):
-    seen = list(texts(words))
-    found = {pointed(t, k + 1) for t in seen if '%' in t} or {()}
-    if not seen or None in found or len(found) > 1:
-        return ''
-    at, = found
-    last = max(at, default=k)
-    return f'{name}|' + spec.format('x' * (last - k), ''.join(f';r{i}:t{i}:z' for i in at))
-
-
-def said(name, words):
-    if name in FORMATS:
-        return filled(name, *FORMATS[name], words) or name
+def said(name):
     m = ATOMIC.fullmatch(name)
     if m:
         v, n = WIDE[int(m[2])], m[2]
         return f'{name}|a={v}{v}x;w2:{n};tidy' if m[1] == 'cas' else f'{name}|a={v}x;w1:{n};tidy'
     c = files.names.get(name)
-    if c is None:
-        return name
-    if c.slots is None:
-        return f'{given.MARK}{name}|{c.form}'
-    return filled(given.MARK + name, c.slots[1] - 1, c.form, words) or name
+    return f'{given.MARK}{name}|{c.form}' if c and c.slots is None else name
+
+
+def told(calls, words, jumps):
+    out, more, words = [], [], list(words)
+    for k, (name, own) in enumerate(calls):
+        sites = printers(name, words, k, jumps) if not own and (name in PRINTS or name in files.names and files.names[name].slots) else {}
+        specs = sorted(set(sites.values())) or [name if own else said(name)]
+        out.append(specs[0])
+        for spec in specs[1:]:
+            for i in (i for i, s in sites.items() if s == spec):
+                words[i] = words[i].replace(str(k), str(len(calls) + len(more)))
+            more.append(spec)
+    return out + more, words
 
 
 def pointers(args):

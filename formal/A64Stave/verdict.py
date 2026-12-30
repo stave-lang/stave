@@ -1,6 +1,6 @@
 import os, re, struct
 
-import objects, outside, regions, safety, variadic
+import border, objects, outside, regions, safety, variadic
 
 HEAD = ['function', 'object', 'symbol', 'covered', 'verdict', 'basis', 'class', 'kind', 'address', 'theorem', 'assumes', 'open', 'cause', 'detail', 'source', 'silent']
 CLASS = {'outside': 'stops', 'access': 'stops', 'null': 'stops', 'brk': 'stops', 'trap': 'stops', 'unwritten': 'unwritten', 'freed': 'heap', 'freed_twice': 'heap',
@@ -12,6 +12,7 @@ LIBRARY = set('memcpy memmove memset memcmp memchr strlen strnlen strcpy strncpy
 SILENT = ('const_write', 'falls', 'stack', 'dangling', 'heap_unwritten', 'format', 'align', 'float_int')
 CUTS = ('shift', 'align', 'float_int')
 NAMED = set('types:debug types:sigs types:clone len:debug len:sigs buffers globals fields links objects:apart one_thread no_pac floats_ok fpcr0 border:debug border:source source:given isa:wide aligned:atomic excl_ends len:ptrdiff top_byte guard:fixed got:fixed tls:block'.split())
+NEVER = {'border:base', 'globals:section'}
 NAMED_OF = ('need', 'words')
 STANDARD = set('memcpy memmove memset memcmp memchr strlen strnlen strcpy strncpy strcat strncat strcmp strncmp strchr strrchr strstr malloc calloc realloc aligned_alloc reallocarray free abort exit '
                'printf fprintf sprintf snprintf vsnprintf puts __stack_chk_fail'.split())
@@ -24,17 +25,23 @@ GIVEN, POINTER = 'given:', 'pointer:'
 STATED, POINTED = 'covered under the stated contract of a foreign function', 'proved under the stated contract of a function that a pointer leads to'
 BY_ALL = ('all', 'whole', 'model', 'outside', 'unwritten', 'access', 'frame', 'callee', 'div0', 'min_div', 'shift', 'end', 'brk')
 SETTLED = ('proved', 'absent')
+LANES = 'shift of a vector by a register'
+PASSED = '; by its own callees'
 PART = 'need'
 TAG = re.compile(r';? ?\[assume ([^\]]*)\]')
 OTHER = re.compile(r'(?:reaches|that) \S+ (?:\+0x[0-9a-f]+ )?(\w+)')
 CUT = 'the machine cuts a shift amount, and the words do not say whether the C text masks it'
 ODD = 'the machine gives a result, and the words do not say whether the C text allows it'
 TEXTS = [(re.compile(r'assumes a CPU without pointer authentication'), 'no_pac'), (re.compile(r'valid pointer slots holding mapped buffers'), 'fields'),
-         (re.compile(r'is a whole section of|no symbol gives the size of'), 'globals'), (re.compile(r'FloatsOk'), 'floats_ok')]
+         (re.compile(r'is a whole section of|no symbol gives the size of'), 'globals:section'), (re.compile(r'FloatsOk'), 'floats_ok')]
 INVENTED = re.compile(r'invented answer|assumes of [^:;]+: it returns')
 STRANGE = re.compile(r'assumes of ([^:;]+): it returns')
 AIMED = {'the function that a pointer leads to': 'pointer'}
 LENT = re.compile(r'assumes of ([^:;]+): mapped for the whole length')
+
+
+def own_part(detail):
+    return re.sub(re.escape(PASSED) + r' \[assume [^\]]*\]', '', detail)
 
 
 def names_of(detail):
@@ -70,8 +77,30 @@ def marks(words):
     return out
 
 
+def real(w):
+    if w >> 24 & 0x5f in (0x1e, 0x1f):
+        return True
+    if w >> 31 or w >> 25 & 7 != 7:
+        return False
+    odd, upper, op = w >> 10 & 1, w >> 21 & 1, w >> 12 & 31
+    if w >> 24 & 1:
+        return bool(not w >> 23 & 1 and w >> 19 & 15 and w >> 11 & 31 in (0x1c, 0x1f)) if odd else op & 15 in ((1, 3, 5, 7, 8, 9, 12) if w >> 29 & 1 else (0, 1, 4, 5, 9, 15))
+    if odd:
+        return w >> 14 & 3 == 3 or not upper and w >> 22 & 1 == 1 and w >> 14 & 3 == 0
+    kind = w >> 17 & 31 if w >> 10 & 3 == 2 else 0
+    return kind in (0b10000, 0b11100) and (12 <= op < 16 or op > 21) or kind == 0b11000 and 12 <= op < 16
+
+
 def floats(words):
-    return any(re.fullmatch(r'[0-9a-f]{1,8}', s) and int(s, 16) >> 24 & 0x5f == 0x1e for s in words)
+    return any(re.fullmatch(r'[0-9a-f]{1,8}', s) and real(int(s, 16)) for s in words)
+
+
+def lanes(words):
+    return [f'+0x{4 * k:x}' for k, s in enumerate(words) if re.fullmatch(r'[0-9a-f]{1,8}', s) and (int(s, 16) & 0x9f20fc00 == 0x0e204400 or int(s, 16) & 0xdf20fc00 == 0x5e204400)]
+
+
+def settles(t):
+    return t[2] in BY_ALL and not (t[2] == 'shift' and t[3] not in SETTLED and LANES in t[5])
 
 
 def place(t):
@@ -83,7 +112,7 @@ def bordered(t, good):
 
 
 def without(table, done):
-    return [t for t in table if not (t[0] in done and t[3] == 'unknown' and t[2] in BY_ALL)]
+    return [t for t in table if not (t[0] in done and t[3] == 'unknown' and settles(t))]
 
 
 def closed(table):
@@ -103,21 +132,21 @@ def proof_of(rows, words):
     full = [t for t in good if t[2] == 'all'] or [t for t in good if t[2] == 'whole'] + under * any(t[2] == 'whole' for t in good)
     if full:
         beside = [t for t in rows if t[3] == 'proved' and t[2] not in (*BY_ALL, PART)]
-        return full + beside, [t for t in rows if t[2] not in BY_ALL and t[3] not in SETTLED and not bordered(t, good)]
+        return full + beside, [t for t in rows if not settles(t) and t[3] not in SETTLED and not bordered(t, good)]
     left = [t for t in rows if t[3] not in SETTLED and not bordered(t, good)]
     if any(t[2] == 'model' for t in rows) and {'outside', 'end'} <= {t[2] for t in good}:
         have = {(t[1].split(',')[0], t[2]) for t in good}
         left = [t for t in left if t[2] != 'model']
         left += [[rows[0][0], at, kind, 'unknown', '', 'no row about this instruction', ''] for at, kind in marks(words) if (at, kind) not in have and ('', kind) not in have]
-    elif {t[2] for t in good if t[2] in BY_ALL} <= {'outside', 'access'}:
+    elif not any(t[2:5] == ['none', 'proved', 'strict'] for t in good) and {t[2] for t in good if t[2] in BY_ALL} <= {'outside', 'access'}:
         left.append([rows[0][0], '', 'end', 'unknown', '', 'no row about divisions, shifts, the own frame and the end of the run', ''])
     return good, left
 
 
 def named(n):
     head, _, rest = n.partition(':')
-    if n in NAMED:
-        return True
+    if n in NAMED or n in NEVER:
+        return n in NAMED
     if head in NAMED_OF:
         return bool(rest)
     if head == GIVEN[:-1]:
@@ -159,19 +188,53 @@ def pointed(names, fine):
     return out
 
 
-def through(table):
-    said = {}
-    for t in table:
-        said.setdefault(t[0], set()).update(names_of(t[5]))
+def pile(names):
+    said = sorted(x[6:] for x in names if x.startswith('stack:'))
+    odd = [x for x in said if not x.isdecimal()]
+    return odd[0] if odd else max(map(int, said), default=0)
 
-    def passed(names):
-        return {x for n in names if n.startswith('callee:') for x in said.get(n[7:], ()) if x.startswith((GIVEN, POINTER))} - set(names)
-    while more := {n: x for n, l in said.items() if (x := passed(l))}:
-        for n, x in more.items():
-            said[n] |= x
+
+def handed(own, under, names=None):
+    deep = {}
+
+    def stack(n, above):
+        if n in above:
+            return '?'
+        if n not in deep:
+            said = [stack(x[7:], {*above, n}) for x in own[n] if x.startswith('callee:') and x[7:] in own]
+            odd = [x for x in [pile(own[n]), *said] if isinstance(x, str)]
+            deep[n] = odd[0] if odd else pile(own[n]) + max(said, default=0)
+        return deep[n]
+
+    def below(n):
+        out, todo = set(), [n]
+        while todo:
+            c = todo.pop()
+            if c not in out:
+                out.add(c)
+                todo += [*under(c), *(x[7:] for x in own.get(c, ()) if x.startswith('callee:'))]
+        return out - {n}
+    out = {}
+    for n in own if names is None else names:
+        got = {x for c in below(n) for x in own.get(c, ()) if x.partition(':')[0] not in (PART, 'stack', *NAMED_ARG)}
+        size = stack(n, set())
+        out[n] = {x for x in own[n] | got if not x.startswith('stack:')} | ({f'stack:{size}'} if size else set())
+    return out
+
+
+def rested(rows):
+    return {x for t in rows if t[3] in ('proved', safety.ONE_ARRAY) and t[4] or t[2] in ('border', 'weak') and t[3] == 'hint' for x in names_of(own_part(t[5]))}
+
+
+def through(table, under=lambda n: ()):
+    rows = {}
     for t in table:
-        if more := passed(names_of(t[5])):
-            t[5] += f'; by its own callees [assume {" ".join(sorted(more))}]'
+        rows.setdefault(t[0], []).append(t)
+    own = {n: rested(l) for n, l in rows.items()}
+    full = handed(own, under)
+    for t in table:
+        if t[3] in ('proved', safety.ONE_ARRAY) and t[4] and t[2] != PART and (more := full[t[0]] - own[t[0]]):
+            t[5] += f'{PASSED} [assume {" ".join(sorted(more))}]'
 
 
 def forbidden(t, args):
@@ -228,7 +291,7 @@ def judge(rows, words):
 
 def spots(rows):
     good = [t for t in rows if t[3] == 'proved' and t[4]]
-    return [t for t in rows if t[3] not in (*SETTLED, 'hint') and t[2] not in (*BY_ALL, *SILENT, PART) and not bordered(t, good)]
+    return [t for t in rows if t[3] not in (*SETTLED, 'hint') and not settles(t) and t[2] not in (*SILENT, PART) and not bordered(t, good)]
 
 
 def beneath(above):
@@ -258,11 +321,33 @@ def sick(under, rows_of):
 
 
 def origin(program, d, args):
-    given = bool(program.types.rows.get(d.name)) or objects.place(d) in program.types.given
+    fit, rows = getattr(program.types, 'fit', None), program.types.rows.get(d.name)
+    given = bool(any(fit(d)) if fit else rows) or objects.place(d) in program.types.given
     out = ['types:sigs' if given else 'types:clone' if objects.CLONE.fullmatch(d.name) else 'types:debug'] if args is not None else []
     if any(isinstance(t, dict) and 'ptr' in t for t in args or []):
         out.append('len:sigs' if given else 'len:debug')
+    if out and objects.place(d) in getattr(program, 'shrunk', ()):
+        out.append('types:clone')
     return out
+
+
+def vague(program, d):
+    o = program.objects[d.path]
+    debug = getattr(o, 'debug', None)
+    frame = getattr(debug, 'frames', {}).get((d.section, d.value))
+    code = o.elf.data(d.section, d.value, d.size)
+    if frame is not None and frame.vars:
+        border.tokens(debug, d.section, d.value, code)
+        return border.unsure(debug, d.section, d.value)
+    return border.busy(code, getattr(o.elf, 'jumps', {}).get((d.section, d.value), {}))
+
+
+def lends(program, d, rows):
+    return border.hands(getattr(program.objects[d.path], 'debug', None), d.section, d.value) and not any(t[2:4] == ['whole', 'proved'] and t[4] for t in rows)
+
+
+def about(program, d, words, args):
+    return {*origin(program, d, args), *(f'weak:{w}' for w in objects.weakly(program, d)), *(['fpcr0'] if floats(words) else []), *(['border:base'] if vague(program, d) else [])}
 
 
 def unread(args):
@@ -319,7 +404,7 @@ def other_types(program, d):
     if not said or said[0].name == d.name or not isinstance(rows, list):
         return False
     base = os.path.basename(d.path)
-    mine = [r for r in rows if r[0] == base] or rows
+    mine = [r for r in rows if r[0] == base] or [r for r in rows if r[0] is None]
     return any(list(r[1]) != list(said[1] or []) or r[2] != said[2] for r in mine)
 
 
@@ -343,6 +428,15 @@ def callers(program, todo):
     return out
 
 
+def graph(program, names):
+    whole = {n: d for n, d in names.items() if d is not None}
+    for o in program.objects.values():
+        for ds in o.at.values():
+            for d in ds:
+                whole.setdefault(program.key(d), d)
+    return whole, callers(program, list(whole.items()))
+
+
 def table(program, paths, names, rows_of, where, loose):
     if paths is None:
         todo = [(n, d) for n, d in names.items() if d is not None]
@@ -354,28 +448,30 @@ def table(program, paths, names, rows_of, where, loose):
             continue
         words, args = raw(program, d), program.said.get(objects.place(d), (d, None, None))[1]
         rows = [forbidden(t, args) for t in rows_of.get(n, [])]
+        rows += [[n, at, 'shift', 'unknown', '', f'{LANES}: nothing says that each amount is below the width', ''] for at in lanes(words) if rows and not any(t[2] == 'shift' and t[1].split(',')[0] == at for t in rows)]
         j = judge(rows, words)
-        a = {x for t in [*j.get('used', []), *(regions.used(args, rows) if j['verdict'] == 'proved' else [])] for x in names_of(t[5])}
+        a = {x for t in [*j.get('used', []), *(regions.used(args, rows) if j['verdict'] == 'proved' else [])] for x in names_of(own_part(t[5]))}
         odd = [*regions.left(args, rows, a), *unread(regions.rest(args))]
         if j['verdict'] == 'proved' and odd:
             j.update(covered='no', verdict='unknown', cause=f'the signature says {", ".join(odd)}, which the search does not read')
         if j['verdict'] == 'proved' and (why := against(a, args)):
             j.update(covered='no', verdict='unknown', cause=why)
         if j['verdict'] in ('proved', safety.ONE_ARRAY):
-            a |= {x for t in rows_of.get(n, []) if t[2:4] == ['border', 'hint'] for x in names_of(t[5])}
-            a |= {*origin(program, d, args), *(f'weak:{w}' for w in loose.get(n, ())), *(['fpcr0'] if floats(words) else [])}
+            a |= {x for t in rows_of.get(n, []) if t[2] in ('border', 'weak') and t[3] == 'hint' for x in names_of(t[5])}
+            a |= {*about(program, d, words, args), *(f'weak:{w}' for w in loose.get(n, ())), *(['border:base'] if lends(program, d, rows) else [])}
         found[n], used[n] = (j, args, sorted(x[7:] for x in a if x.startswith('callee:'))), a
-    whole = dict(todo)
-    for o in program.objects.values():
-        for ds in o.at.values():
-            for d in ds:
-                whole.setdefault(program.key(d), d)
-    why, above = rests(found), callers(program, list(whole.items()))
-    under = beneath(above)
+    whole, above = graph(program, dict(todo))
+    why, under = rests(found), beneath(above)
     for n, l in variadic.calls(program, whole, above, rows_of, {n for n, (j, _, _) in found.items() if j['verdict'] == 'proved'}).items():
         used[n] |= {variadic.NAME + c for c, _ in l}
         if why_not := next((w for _, w in l if w), ''):
             found[n][0].update(covered='no', verdict='unknown', cause=why_not)
+    held = [n for n, (j, _, _) in found.items() if j['verdict'] in ('proved', safety.ONE_ARRAY)]
+    below = {c for n in held for c in under(n) if c not in held}
+    used.update(handed({**{c: rested(rows_of.get(c, [])) | about(program, whole[c], raw(program, whole[c]), program.said.get(objects.place(whole[c]), (0, None))[1]) for c in below}, **{n: used[n] for n in held}}, under, held))
+    for n in held:
+        if found[n][0]['verdict'] == 'proved' and (late := against(used[n], found[n][1])):
+            found[n][0].update(covered='no', verdict='unknown', cause=late)
     lost = {n: w for n, (j, _, _) in found.items() if j['verdict'] == 'proved' and (w := why(n, []) or sick(under(n), rows_of))}
     for n, (j, _, _) in found.items():
         if j['verdict'] == 'proved' and n not in lost:

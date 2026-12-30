@@ -65,8 +65,16 @@ def store4 (o : Nat) : Move := .store (4 * o) .w (.bin .add (.var .x 0) (.lit (4
 #guard !fillOne [⟨[store4 0, store4 2], .ret (.lit 0)⟩] [[.x]] [.x] (.lit 12)
 #guard !fillOne [⟨[store4 0, .load 40 ⟨.w, false, .w⟩ (.bin .add (.var .x 0) (.lit 8)), store4 1, store4 2], .ret (.lit 0)⟩] [[.x]] [.x] (.lit 12)
 #guard !fillOne [⟨[store4 0, .load 40 ⟨.w, false, .w⟩ (.var .x 1), store4 1, store4 2], .ret (.lit 0)⟩] [[.x, .x]] [.x, .x] (.lit 12)
+#guard fillOne [⟨[store4 0, .free (k := true), .free (k := false), store4 1, store4 2], .ret (.lit 0)⟩] [[.x]] [.x] (.lit 12)
+#guard !fillOne [⟨[store4 0, .free (k := true), .free (k := false), store4 2], .ret (.lit 0)⟩] [[.x]] [.x] (.lit 12)
+#guard !fillOne [⟨[.free (k := false), .store 0 .w (.var .x 1) .w (.lit 0), store4 1, store4 2], .ret (.lit 0)⟩] [[.x]] [.x] (.lit 12)
+#guard !fillOne [⟨[store4 0, .free (k := false), .load 40 ⟨.w, false, .w⟩ (.var .x 1), store4 1, store4 2], .ret (.lit 0)⟩] [[.x]] [.x] (.lit 12)
 #guard !fillOne [⟨[store4 0], .ite (.cmp .eq .w (.var .w 1) (.lit 0)) (.ret (.lit 0)) (.jump 1 [(.x, .var .x 0)])⟩, ⟨[store4 1, store4 2], .ret (.lit 0)⟩]
   [[.x, .w], [.x]] [.x, .w] (.lit 12)
+
+#guard fillOne [⟨[store4 0, .free (k := false), .store 4 .x (.bin .add (.var .x 0) (.lit 4)) .x (.var .x 1)], .ret (.lit 0)⟩] [[.x]] [.x] (.lit 12)
+#guard !fillOne [⟨[store4 0, .free (k := false), store4 2], .ret (.lit 0)⟩] [[.x]] [.x] (.lit 12)
+#guard !fillOne [⟨[.load 0 ⟨.w, false, .w⟩ (.var .x 0), .free (k := true), store4 0, store4 1], .ret (.lit 0)⟩] [[.x]] [.x] (.lit 8)
 
 def fillN (from_ : Nat) (bound : E) : List Blk :=
   [⟨[], .ite (.cmp .ult .w (.lit from_) bound) (.jump 1 [(.x, .var .x 0), (.w, .var .w 1), (.w, .lit from_)]) (.ret (.lit 0))⟩,

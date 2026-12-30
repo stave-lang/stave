@@ -13,13 +13,28 @@ structure Acc where
   st : Bool
   a : BitVec 64
   n : Nat
+  src : Option Nat := none
 
 def Acc.Has (q : Acc) (a : BitVec 64) : Prop := ∃ i : Nat, i < q.n ∧ a = q.a + BitVec.ofNat 64 i
 
 def Fair (D : Nat) (s0 : State) (W : BitVec 64 → Prop) (l : List Acc) : Prop :=
   ∀ q, q ∈ l → ∀ a, q.Has a → if q.st then Fr D s0 a else Arg s0 a ∨ Fr D s0 a ∧ W a
 
-def After (W : BitVec 64 → Prop) (l : List Acc) (a : BitVec 64) : Prop := W a ∨ ∃ q, q ∈ l ∧ q.st = true ∧ q.Has a
+def Put (W : BitVec 64 → Prop) (P : Nat → Prop) (e : BitVec 64) (n : Nat) (a : BitVec 64) : Prop :=
+  (∃ i : Nat, i < n ∧ a = e + BitVec.ofNat 64 i ∧ P i) ∨ W a ∧ ¬ ∃ i : Nat, i < n ∧ a = e + BitVec.ofNat 64 i
+
+def srcOf (R : Regs) : Option Nat → Nat → Prop
+  | some r => R r
+  | none => fun _ => False
+
+def After (R : Regs) (W : BitVec 64 → Prop) : List Acc → BitVec 64 → Prop
+  | [] => W
+  | q :: l => After R (if q.st then Put W (srcOf R q.src) q.a q.n else W) l
+
+structure Act where
+  acc : List Acc
+  asks : List (Nat × Nat)
+  gets : List Nat
 
 def effOk {α : Type} : Except FaultKind (BitVec 64 × α) → Option (BitVec 64)
   | .ok (e, _) => some e
@@ -32,20 +47,32 @@ def mild : Instr → Bool
   | _ => false
 
 def touchI (s : State) : Instr → Option (List Acc)
-  | .ldr mw _ m => (effOk (evalAddr s mw m)).map fun e => [⟨false, e, mw.bytes⟩]
-  | .str mw _ m => (effOk (evalAddr s mw m)).map fun e => [⟨true, e, mw.bytes⟩]
-  | .ldp w _ _ m => (effOk (evalPairAddr s w m)).map fun e => [⟨false, e, bytesOf w⟩, ⟨false, e + BitVec.ofNat 64 (bytesOf w), bytesOf w⟩]
-  | .stp w _ _ m => (effOk (evalPairAddr s w m)).map fun e => [⟨true, e, bytesOf w⟩, ⟨true, e + BitVec.ofNat 64 (bytesOf w), bytesOf w⟩]
+  | .ldr mw _ m => (effOk (evalAddr s mw m)).map fun e => [⟨false, e, mw.bytes, none⟩]
+  | .str mw r m => (effOk (evalAddr s mw m)).map fun e => [⟨true, e, mw.bytes, some r.toNat⟩]
+  | .ldp w _ _ m => (effOk (evalPairAddr s w m)).map fun e => [⟨false, e, bytesOf w, none⟩, ⟨false, e + BitVec.ofNat 64 (bytesOf w), bytesOf w, none⟩]
+  | .stp w r1 r2 m => (effOk (evalPairAddr s w m)).map fun e => [⟨true, e, bytesOf w, some r1.toNat⟩, ⟨true, e + BitVec.ofNat 64 (bytesOf w), bytesOf w, some r2.toNat⟩]
   | j => if mild j then some [] else none
 
 def touchW (s : State) (w : BitVec 32) : Option (List Acc) :=
   match decode w with
   | some j => touchI s j
   | none => match decodeDM w, decodeV w with
-    | none, some (.st rs q rn off) => some [⟨true, s.readGprSp rn .x + off, 8 * (rs.flatMap fun r => halves q (vreg s r)).length⟩]
+    | none, some (.st rs q rn off) => some [⟨true, s.readGprSp rn .x + off, 8 * (rs.flatMap fun r => halves q (vreg s r)).length, none⟩]
     | _, _ => none
 
-def touch (s : State) : Option (List Acc) := (s.readU32 s.pc).bind (touchW s)
+def asksW (w : BitVec 32) : List (Nat × Nat) :=
+  match decode w with
+  | some j => asks j
+  | none => match decodeDM w, decodeV w with
+    | none, some (.st _ _ rn _) => [(rn.toNat, 8)]
+    | _, _ => []
+
+def getsW (w : BitVec 32) : List Nat :=
+  match decode w with
+  | some j => gets j
+  | none => []
+
+def touch (s : State) : Option Act := (s.readU32 s.pc).bind fun w => (touchW s w).map fun l => ⟨l, asksW w, getsW w⟩
 
 theorem u32_some {s : State} {a : BitVec 64} (h : ∀ i : Nat, i < 4 → (s.mem (a + BitVec.ofNat 64 i)).isSome = true) : ∃ v, s.readU32 a = some v := by
   have h0 := h 0 (by decide)
@@ -92,7 +119,7 @@ theorem byte_hi (u : BitVec 64) (i : Nat) : byteOf (u >>> 32) i = byteOf u (4 + 
 def base (A : St) (b : Reg) : Option V :=
   if b = 31#5 then (if A.sp % 16 = 0 then some (.lin false 0 0 1 A.sp) else none) else some (rdV A b)
 
-theorem base_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : State} (h : Good D E W A s) {b : Reg} {v : V} (hb : base A b = some v) :
+theorem base_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {R : Regs} {A : St} {s : State} (h : Good D E W R A s) {b : Reg} {v : V} (hb : base A b = some v) :
     v.Has E (s.readGprSp b .x) ∧ (b == Reg.sp && !isAligned (s.readGprSp b .x) 16) = false := by
   unfold base at hb
   split at hb
@@ -147,7 +174,7 @@ def WbOk (E : Env) : Option (Reg × V) → Option (Reg × BitVec 64) → Prop
   | some (b, x), some (c, v) => b = c ∧ x.Has E v
   | _, _ => False
 
-theorem addrV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : State} (h : Good D E W A s) {mw : MemWidth} {m : AddrMode} {v : V} {wb : Option (Reg × V)}
+theorem addrV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {R : Regs} {A : St} {s : State} (h : Good D E W R A s) {mw : MemWidth} {m : AddrMode} {v : V} {wb : Option (Reg × V)}
     (ha : addrV A mw m = some (v, wb)) : ∃ e wb', evalAddr s mw m = .ok (e, wb') ∧ v.Has E e ∧ WbOk E wb wb' := by
   cases m <;> simp only [addrV, Option.map_eq_some_iff] at ha <;> obtain ⟨x, h1, h2⟩ := ha <;> cases h2 <;> obtain ⟨h3, h4⟩ := base_ok h h1 <;>
     unfold evalAddr <;> simp only [Bool.true_and, h4, Bool.false_eq_true, ite_false]
@@ -159,7 +186,7 @@ theorem addrV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : Stat
     rw [Ub.readX_eq]
     exact extV_ok (rdV_ok h _) _ _
 
-theorem pairV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : State} (h : Good D E W A s) {w : Width} {m : PairAddrMode} {v : V} {wb : Option (Reg × V)}
+theorem pairV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {R : Regs} {A : St} {s : State} (h : Good D E W R A s) {w : Width} {m : PairAddrMode} {v : V} {wb : Option (Reg × V)}
     (ha : pairV A w m = some (v, wb)) : ∃ e wb', evalPairAddr s w m = .ok (e, wb') ∧ v.Has E e ∧ WbOk E wb wb' := by
   cases m <;> simp only [pairV, Option.map_eq_some_iff] at ha <;> obtain ⟨x, h1, h2⟩ := ha <;> cases h2 <;> obtain ⟨h3, h4⟩ := base_ok h h1 <;>
     unfold evalPairAddr <;> simp only [h4, Bool.false_eq_true, ite_false]
@@ -171,8 +198,8 @@ def St.wb (A : St) : Option (Reg × V) → Option St
   | none => some A
   | some (b, v) => A.setS b v
 
-theorem wb_good {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A B : St} {s : State} (h : Good D E W A s) {a : Option (Reg × V)} {b : Option (Reg × BitVec 64)}
-    (hw : WbOk E a b) (hb : A.wb a = some B) : Good D E W B (applyWb s b) ∧ B.t = A.t ∧ B.cells = A.cells := by
+theorem wb_good {D : Nat} {E : Env} {W : BitVec 64 → Prop} {R : Regs} {A B : St} {s : State} (h : Good D E W R A s) {a : Option (Reg × V)} {b : Option (Reg × BitVec 64)}
+    (hw : WbOk E a b) (hb : A.wb a = some B) (hr : ∀ p, a = some p → ∀ i, R p.1.toNat i) : Good D E W R B (applyWb s b) ∧ B.t = A.t ∧ B.cells = A.cells := by
   cases a with
   | none => cases b with
     | none => cases hb; exact ⟨h, rfl, rfl⟩
@@ -185,7 +212,7 @@ theorem wb_good {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A B : St} {s : Sta
       obtain ⟨h1, h2⟩ := hw
       have h1 : a1 = b1 := h1
       subst h1
-      refine ⟨setS_good h h2 hb, ?_⟩
+      refine ⟨setS_good h h2 hb (hr _ rfl), ?_⟩
       unfold St.wb St.setS at hb
       simp only [] at hb
       split at hb
@@ -242,10 +269,17 @@ theorem cellAt_ok {A : St} {o : Int} {c : Cell} (h : cellAt A o = some c) : c �
   have k := List.find?_some h
   exact ⟨List.mem_of_find?_eq_some h, of_decide_eq_true k⟩
 
+def Cell.held (t : Int) (c : Cell) : Bool := decide (c.n ≤ 7 ∧ (c.n : Int) ≤ t)
+
+theorem held_wr {D : Nat} {E : Env} {W : BitVec 64 → Prop} {t : Int} {s : State} {c : Cell} (hE : E.Ok D t) (q : Sits D E W s c) (h : c.held t = true) :
+    ∀ i : Nat, i < 4 → W (E.pl (c.off + i)) := by
+  obtain ⟨h1, h2⟩ := of_decide_eq_true h
+  exact q.wr h1 (by have := count_le hE; omega)
+
 def frameV (A : St) (o : Int) : MemWidth → Option V
-  | .w => (cellAt A o).map (half A.t)
+  | .w => (cellAt A o).bind fun c => if c.held A.t then some (half A.t c) else none
   | .x => match cellAt A o, cellAt A (o + 4) with
-    | some c, some c' => some (if c.h = false ∧ c'.h = true ∧ c.v = c'.v ∧ c.v.clean = true then c.v else .junk)
+    | some c, some c' => if (c.held A.t && c'.held A.t) = false then none else some (if c.h = false ∧ c'.h = true ∧ c.v = c'.v ∧ c.v.clean = true then c.v else .junk)
     | _, _ => none
   | _ => none
 
@@ -279,14 +313,18 @@ theorem sits_read {D : Nat} {E : Env} {W : BitVec 64 → Prop} {t : Int} {s : St
       exact low_ok hE (num_has E _)
     · trivial
 
-theorem frameV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : State} (h : Good D E W A s) {o : Int} {mw : MemWidth} {x : V} (hx : frameV A o mw = some x) :
+theorem frameV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {R : Regs} {A : St} {s : State} (h : Good D E W R A s) {o : Int} {mw : MemWidth} {x : V} (hx : frameV A o mw = some x) :
     (∃ y, readMem s mw (E.pl o) = some y ∧ x.Has E y) ∧ ∀ i : Nat, i < mw.bytes → Fr D E.s0 (E.pl o + BitVec.ofNat 64 i) ∧ W (E.pl o + BitVec.ofNat 64 i) := by
   cases mw with
   | b => cases hx
   | h => cases hx
   | w =>
-    simp only [frameV, Option.map_eq_some_iff] at hx
-    obtain ⟨c, h1, rfl⟩ := hx
+    simp only [frameV, Option.bind_eq_some_iff] at hx
+    obtain ⟨c, h1, hx⟩ := hx
+    split at hx
+    case isFalse => cases hx
+    next hh =>
+    cases hx
     obtain ⟨h2, rfl⟩ := cellAt_ok h1
     have q := h.cell c h2
     refine ⟨sits_read h.env q, fun i hi => ?_⟩
@@ -294,11 +332,15 @@ theorem frameV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : Sta
     have := q.lo
     have := q.hi
     rw [pl_add]
-    exact ⟨pl_fr (by omega) (by omega), q.wr i hi⟩
+    exact ⟨pl_fr (by omega) (by omega), held_wr h.env q hh i hi⟩
   | x =>
     simp only [frameV] at hx
     split at hx
     · next c c' h1 h2 =>
+      split at hx
+      · cases hx
+      next hh =>
+      rw [Bool.not_eq_false, Bool.and_eq_true] at hh
       cases hx
       obtain ⟨h3, h4⟩ := cellAt_ok h1
       obtain ⟨h5, h6⟩ := cellAt_ok h2
@@ -313,10 +355,10 @@ theorem frameV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : Sta
         rw [pl_add]
         refine ⟨pl_fr (by omega) (by omega), ?_⟩
         by_cases hk : i < 4
-        · have := q.wr i hk
+        · have := held_wr h.env q hh.1 i hk
           rw [h4] at this
           exact this
-        · have := q'.wr (i - 4) (by omega)
+        · have := held_wr h.env q' hh.2 (i - 4) (by omega)
           rw [h6, show o + 4 + ((i - 4 : Nat) : Int) = o + (i : Int) by omega] at this
           exact this
       refine ⟨?_, hall⟩
@@ -358,9 +400,9 @@ theorem arg_far {E : Env} {D : Nat} {t : Int} (hE : E.Ok D t) {a : BitVec 64} (h
   rw [BitVec.toNat_add, BitVec.toNat_ofInt, BitVec.toNat_ofNat] at h9
   omega
 
-theorem loadV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : State} (hL : Lent E.s0) (h : Good D E W A s) {v x : V} {mw : MemWidth} {e : BitVec 64}
+theorem loadV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {R : Regs} {A : St} {s : State} (hL : Lent E.s0) (h : Good D E W R A s) {v x : V} {mw : MemWidth} {e : BitVec 64}
     (hx : loadV A v mw = some x) (hv : v.Has E e) :
-    (∃ y, readMem s mw e = some y ∧ x.Has E y) ∧ ∀ a, (Acc.mk false e mw.bytes).Has a → Arg E.s0 a ∨ Fr D E.s0 a ∧ W a := by
+    (∃ y, readMem s mw e = some y ∧ x.Has E y) ∧ ∀ a, (Acc.mk false e mw.bytes none).Has a → Arg E.s0 a ∨ Fr D E.s0 a ∧ W a := by
   unfold loadV at hx
   split at hx
   · next a b c z =>
@@ -405,27 +447,25 @@ theorem loadV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : Stat
       · cases hx
   · cases hx
 
-def St.put (A : St) (o : Int) (mw : MemWidth) (x : V) : St :=
+def St.put (A : St) (o : Int) (mw : MemWidth) (x : V) (n : Nat) : St :=
   match mw with
-  | .x => { A with cells := ⟨o, x, false⟩ :: ⟨o + 4, x, true⟩ :: A.cells.filter fun c => decide (c.off ≠ o ∧ c.off ≠ o + 4) }
-  | _ => { A with cells := ⟨o, x, false⟩ :: A.cells.filter fun c => decide (c.off ≠ o) }
+  | .x => { A with cells := ⟨o, x, false, n⟩ :: ⟨o + 4, x, true, if n = 0 then 0 else 8⟩ :: A.cells.filter fun c => decide (c.off ≠ o ∧ c.off ≠ o + 4) }
+  | _ => { A with cells := ⟨o, x, false, n⟩ :: A.cells.filter fun c => decide (c.off ≠ o) }
 
 theorem write_v (s : State) (mw : MemWidth) (a v : BitVec 64) : (writeMem s mw a v).vregs = s.vregs := by
   have h1 (s : State) (a : BitVec 64) (v : BitVec 8) : (s.writeByte a v).vregs = s.vregs := rfl
   cases mw <;> simp only [writeMem, State.writeU8, State.writeU16, State.writeU32, State.writeU64, h1]
 
-theorem put_good {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : State} (h : Good D E W A s) {o : Int} {mw : MemWidth} {x : V} {u : BitVec 64} (hx : x.Has E u)
-    (hm : mw = .w ∨ mw = .x) (h1 : -(D : Int) ≤ o) (h2 : o + mw.bytes ≤ 0) (h3 : o % 4 = 0) :
-    Good D E (After W [⟨true, E.pl o, mw.bytes⟩]) (A.put o mw x) (writeMem s mw (E.pl o) u) ∧ (∀ a, (Acc.mk true (E.pl o) mw.bytes).Has a → Fr D E.s0 a) ∧
+theorem put_good {D : Nat} {E : Env} {W : BitVec 64 → Prop} {R : Regs} {A : St} {s : State} (h : Good D E W R A s) {o : Int} {mw : MemWidth} {x : V} {u : BitVec 64} (hx : x.Has E u)
+    {n : Nat} {P : Nat → Prop} (hn : Knows E.n n P) (hm : mw = .w ∨ mw = .x) (h1 : -(D : Int) ≤ o) (h2 : o + mw.bytes ≤ 0) (h3 : o % 4 = 0) :
+    Good D E (Put W P (E.pl o) mw.bytes) R (A.put o mw x n) (writeMem s mw (E.pl o) u) ∧ (∀ i : Nat, i < mw.bytes → Fr D E.s0 (E.pl o + BitVec.ofNat 64 i)) ∧
       checkMapped s (E.pl o) mw.bytes = true := by
   have hb : 4 ≤ mw.bytes ∧ mw.bytes ≤ 8 := by rcases hm with rfl | rfl <;> decide
-  have hfr : ∀ a, (Acc.mk true (E.pl o) mw.bytes).Has a → Fr D E.s0 a := by
-    rintro a ⟨i, hi, rfl⟩
-    have hi : i < mw.bytes := hi
-    show Fr D E.s0 (E.pl o + BitVec.ofNat 64 i)
+  have hfr : ∀ i : Nat, i < mw.bytes → Fr D E.s0 (E.pl o + BitVec.ofNat 64 i) := by
+    intro i hi
     rw [pl_add]
     exact pl_fr (by omega) (by omega)
-  have hmap : ∀ i : Nat, i < mw.bytes → (s.mem (E.pl o + BitVec.ofNat 64 i)).isSome = true := fun i hi => h.map _ (hfr _ ⟨i, hi, rfl⟩)
+  have hmap : ∀ i : Nat, i < mw.bytes → (s.mem (E.pl o + BitVec.ofNat 64 i)).isSome = true := fun i hi => h.map _ (hfr i hi)
   have hr := writeMem_rest s mw (E.pl o) u
   have hmem := writeMem_all s mw (E.pl o) u
   have hroom := h.env.room
@@ -434,19 +474,24 @@ theorem put_good {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : Stat
     have := pl_near h.env (o := o + i) (p := o) (by omega) (by omega) h1 (by omega)
     have e : (E.pl (o + i) - E.pl o).toNat = i := by omega
     rw [hmem, Ub.wr_near (by omega), e]
-  have old (c : Cell) (hc : c ∈ A.cells) (hn : c.off + 4 ≤ o ∨ o + mw.bytes ≤ c.off) : Sits D E (After W [⟨true, E.pl o, mw.bytes⟩]) (writeMem s mw (E.pl o) u) c := by
+  have old (c : Cell) (hc : c ∈ A.cells) (hn : c.off + 4 ≤ o ∨ o + mw.bytes ≤ c.off) : Sits D E (Put W P (E.pl o) mw.bytes) (writeMem s mw (E.pl o) u) c := by
     have q := h.cell c hc
-    refine ⟨q.lo, q.hi, q.al, ?_, fun i hi => .inl (q.wr i hi)⟩
-    obtain ⟨y, k1, k2⟩ := q.val
-    refine ⟨y, k1, fun i hi => ?_⟩
     have l1 := q.lo
     have l2 := q.hi
-    have := pl_near h.env (o := c.off + i) (p := o) (by omega) (by omega) h1 (by omega)
-    rw [hmem, Ub.wr_far (by omega)]
-    exact k2 i hi
-  have fresh (i : Nat) (hi : i < mw.bytes) : After W [⟨true, E.pl o, mw.bytes⟩] (E.pl (o + i)) :=
-    .inr ⟨_, List.mem_singleton.mpr rfl, rfl, i, hi, by show _ = E.pl o + _; rw [pl_add]⟩
-  refine ⟨⟨?_, fun r hr' => ?_, ?_, fun c hc => ?_, ?_, fun a ha => ?_, fun a ha => ?_, ?_⟩, hfr, mapped_ok s _ _ hmap⟩
+    refine ⟨q.lo, q.hi, q.al, ?_, fun k1 k2 i hi => .inr ⟨q.wr k1 k2 i hi, ?_⟩⟩
+    · obtain ⟨y, k1, k2⟩ := q.val
+      refine ⟨y, k1, fun i hi => ?_⟩
+      have := pl_near h.env (o := c.off + i) (p := o) (by omega) (by omega) h1 (by omega)
+      rw [hmem, Ub.wr_far (by omega)]
+      exact k2 i hi
+    · rintro ⟨j, hj, e⟩
+      have a1 := pl_near h.env (o := c.off + i) (p := o) (by omega) (by omega) h1 (by omega)
+      have a2 := pl_near h.env (o := o + j) (p := o) (by omega) (by omega) h1 (by omega)
+      rw [pl_add] at e
+      rw [e] at a1
+      omega
+  have fresh (i : Nat) (hi : i < mw.bytes) (hp : P i) : Put W P (E.pl o) mw.bytes (E.pl (o + i)) := .inl ⟨i, hi, (pl_add E o i).symm, hp⟩
+  refine ⟨⟨?_, fun r hr' => ?_, ?_, fun c hc => ?_, ?_, fun a ha => ?_, fun a ha => ?_, ?_, ?_, h.zr⟩, hfr, mapped_ok s _ _ hmap⟩
   · unfold St.put
     split <;> exact h.env
   · rw [hr.2.2.2]
@@ -457,23 +502,29 @@ theorem put_good {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : Stat
     split <;> exact h.sp
   · rcases hm with rfl | rfl
     · rcases List.mem_cons.mp hc with rfl | hc
-      · refine ⟨h1, h2, h3, ⟨u, hx, fun i hi => near i hi⟩, fun i hi => fresh i hi⟩
+      · exact ⟨h1, h2, h3, ⟨u, hx, fun i hi => near i hi⟩, fun k1 k2 i hi => fresh i hi (hn.low k1 k2 i hi)⟩
       · obtain ⟨k1, k2⟩ := List.mem_filter.mp hc
         have k2 := of_decide_eq_true k2
         have := (h.cell c k1).al
         exact old c k1 (by show _ ∨ o + 4 ≤ _; omega)
     · have h2 : o + 8 ≤ 0 := h2
       rcases List.mem_cons.mp hc with rfl | hc
-      · refine ⟨h1, by show o + 4 ≤ 0; omega, h3, ⟨u, hx, fun i hi => near i (Nat.lt_of_lt_of_le hi (by decide))⟩, fun i hi => fresh i (Nat.lt_of_lt_of_le hi (by decide))⟩
+      · exact ⟨h1, by show o + 4 ≤ 0; omega, h3, ⟨u, hx, fun i hi => near i (Nat.lt_of_lt_of_le hi (by decide))⟩,
+          fun k1 k2 i hi => fresh i (Nat.lt_of_lt_of_le hi (by decide)) (hn.low k1 k2 i hi)⟩
       · rcases List.mem_cons.mp hc with rfl | hc
-        · refine ⟨by show _ ≤ o + 4; omega, by show o + 4 + 4 ≤ 0; omega, by show (o + 4) % 4 = 0; omega, ⟨u, hx, fun i hi => ?_⟩, fun i hi => ?_⟩
+        · refine ⟨by show _ ≤ o + 4; omega, by show o + 4 + 4 ≤ 0; omega, by show (o + 4) % 4 = 0; omega, ⟨u, hx, fun i hi => ?_⟩, fun k1 _ i hi => ?_⟩
           · have := near (4 + i) (by show 4 + i < 8; omega)
             show _ = some (byteOf u (4 + i))
             rw [← this]
             show (writeMem s .x (E.pl o) u).mem (E.pl (o + 4 + i)) = _
             rw [show o + 4 + (i : Int) = o + ((4 + i : Nat) : Int) by omega]
-          · have := fresh (4 + i) (by show 4 + i < 8; omega)
-            show After W _ (E.pl (o + 4 + i))
+          · have k1 : (if n = 0 then 0 else 8) ≤ 7 := k1
+            have e : n = 0 := by
+              split at k1
+              · assumption
+              · omega
+            have := fresh (4 + i) (by show 4 + i < 8; omega) (hn.full e (4 + i) (by omega))
+            show Put W P _ _ (E.pl (o + 4 + i))
             rw [show o + 4 + (i : Int) = o + ((4 + i : Nat) : Int) by omega]
             exact this
         · obtain ⟨k1, k2⟩ := List.mem_filter.mp hc
@@ -487,15 +538,19 @@ theorem put_good {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A : St} {s : Stat
     apply Ub.wr_far
     apply Classical.byContradiction
     intro hk
-    exact ha (hfr a ⟨(a - E.pl o).toNat, by show _ < mw.bytes; omega, add_of_sub a (E.pl o)⟩)
+    refine ha ?_
+    rw [show a = E.pl o + BitVec.ofNat 64 (a - E.pl o).toNat from add_of_sub a (E.pl o)]
+    exact hfr _ (by omega)
   · rw [hmem, wr_isSome hmap]
     exact h.map a ha
   · rw [write_v]
     exact h.vr
+  · unfold St.put
+    split <;> exact h.kn
 
-def storeV (D : Nat) (A : St) (v : V) (mw : MemWidth) (x : V) : Option St :=
+def storeV (D : Nat) (A : St) (v : V) (mw : MemWidth) (x : V) (n : Nat) : Option St :=
   match isSp v with
-  | some z => if (mw = .w ∨ mw = .x) ∧ -(D : Int) ≤ z ∧ z + mw.bytes ≤ 0 ∧ z % 4 = 0 then some (A.put z mw x) else none
+  | some z => if (mw = .w ∨ mw = .x) ∧ -(D : Int) ≤ z ∧ z + mw.bytes ≤ 0 ∧ z % 4 = 0 then some (A.put z mw x n) else none
   | none => none
 
 theorem isSp_ok {v : V} {z : Int} (h : isSp v = some z) : v = .lin false 0 0 1 z := by
@@ -509,9 +564,9 @@ theorem isSp_ok {v : V} {z : Int} (h : isSp v = some z) : v = .lin false 0 0 1 z
     · cases h
   · cases h
 
-theorem storeV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A B : St} {s : State} (h : Good D E W A s) {v x : V} {mw : MemWidth} {e u : BitVec 64}
-    (hb : storeV D A v mw x = some B) (hv : v.Has E e) (hx : x.Has E u) :
-    Good D E (After W [⟨true, e, mw.bytes⟩]) B (writeMem s mw e u) ∧ (∀ a, (Acc.mk true e mw.bytes).Has a → Fr D E.s0 a) ∧ checkMapped s e mw.bytes = true ∧ B.t = A.t := by
+theorem storeV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {R : Regs} {A B : St} {s : State} (h : Good D E W R A s) {v x : V} {mw : MemWidth} {e u : BitVec 64}
+    {n : Nat} {P : Nat → Prop} (hn : Knows E.n n P) (hb : storeV D A v mw x n = some B) (hv : v.Has E e) (hx : x.Has E u) :
+    Good D E (Put W P e mw.bytes) R B (writeMem s mw e u) ∧ (∀ i : Nat, i < mw.bytes → Fr D E.s0 (e + BitVec.ofNat 64 i)) ∧ checkMapped s e mw.bytes = true ∧ B.t = A.t := by
   unfold storeV at hb
   split at hb
   · next z hz =>
@@ -522,7 +577,7 @@ theorem storeV_ok {D : Nat} {E : Env} {W : BitVec 64 → Prop} {A B : St} {s : S
       subst this
       have := pl_has hv
       subst this
-      obtain ⟨h1, h2, h3⟩ := put_good h hx k.1 k.2.1 k.2.2.1 k.2.2.2
+      obtain ⟨h1, h2, h3⟩ := put_good h hx hn k.1 k.2.1 k.2.2.1 k.2.2.2
       exact ⟨h1, h2, h3, by unfold St.put; split <;> rfl⟩
     · cases hb
   · cases hb

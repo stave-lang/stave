@@ -338,6 +338,7 @@ def sumRow (r0 : Req) : String × List String := Id.run do
   match planO (askOf r []) with
   | .error e => return idle s!"not lifted: {e.text}"
   | .ok l =>
+    if l.o.u.size > deepest then return (s!"{head}\tall\tunknown\t\tthe own frame area has {l.o.u.size} bytes, and the search for a proof goes up to {deepest}\n", []) else
     ((do
       let (r, l, seen) ← settle (r.areas.length + 1) r l (← drive l (allArgsL r l) lvls 6 160)
       if seen.bad.isSome then return idle "a run of the model leaves the buffers"
@@ -352,7 +353,7 @@ def sumRow (r0 : Req) : String × List String := Id.run do
       let t ← tour l bs args lvls 12 160
       let kept := keptOf l
       let wild := l.blocks.any fun b => b.moves.any fun m => match m with | .ask _ g => g ≥ regBase | _ => false
-      let named := contractNames kept ++ r.unknown.map (fun n => "callee:" ++ n) ++ byPointer r l
+      let named := contractNames kept ++ r.unknown.map (fun n => "callee:" ++ n) ++ byPointer r l ++ r.names
       let pac := cpuNote l ++ if named.isEmpty then "" else s!"; [assume {" ".intercalate named}]"
       let loose := r.unknown ++ if wild then ["the function that a pointer leads to"] else []
       let mark := (if kept.isEmpty then "" else s!"; rests on the contract of {", ".intercalate kept}") ++ if loose.isEmpty then "" else s!"; assumes of {", ".intercalate loose}: it returns, keeps x19-x30, sp, d8-d15, the caller's frame and the code, and leaves everything mapped, so a use after free does not show"
@@ -360,11 +361,11 @@ def sumRow (r0 : Req) : String × List String := Id.run do
       let lent := if ptrs.isEmpty then "" else s!"; assumes of {", ".intercalate ptrs}: mapped for the whole length, not past the end of the address space, apart from the function's frame and code" ++ sizeText r
       let fnote := if r.strangers.isEmpty && !(fieldSpecsOf r.args).isEmpty then "; assumes valid pointer slots holding mapped buffers apart from writes" else ""
       match t.broke with
-      | ((y, pc), c, _) :: _ =>
+      | ((y, pc), c, seed) :: _ =>
         let (kind, _) := reasonOf y
         if kind == "callee" then return idle s!"a run of the model reaches a trap or an unknown callee at {hx (4 * pc)}"
         if kind == "frame" && l.blocks.any fun b => tested b.body then return idle "a run of the model reaches an orr on an address of the own frame whose value is too large for it"
-        let vague := unsettled r l kind
+        let vague := if ← dim r l c seed then dimmed else unsettled r l kind
         return (s!"{head}{hx (4 * pc)}\t{if kind == "frame" then "outside" else kind}\t{if vague == "" then "input" else "unknown"}\t\t{if vague == "" then "seen in a run of the model, no theorem" else "a run of the model comes here"}; arguments {countText args r.args.length c}{vague}{mark}{pac}\n", [])
       | [] =>
       if !noTls l.o.u.code then return idle "a variable of a thread; the rows outside and whole speak about it"

@@ -45,6 +45,7 @@ inductive Back where
   | same (i : Nat)
   | is (w : Width) (s : Size)
   | upTo (w : Width) (s : Size)
+  | between (w : Width) (a b : Size)
   | signed (w : Width) (s : Size)
   | inside (i : Nat) (s : Size)
   | into (i : Nat) (s : Size)
@@ -71,6 +72,7 @@ def Span.strs (p : Span) : List Nat :=
 
 def Back.strs : Back → List Nat
   | .is _ s | .upTo _ s | .signed _ s | .inside _ s | .into _ s | .fresh s => s.strs
+  | .between _ a b => a.strs ++ b.strs
   | _ => []
 
 structure Deal where
@@ -244,6 +246,7 @@ def Deal.freesOk (hp : HeapB) (vs : List Got) (D : Deal) : Bool :=
 
 def Back.ok (M z : Mem) (vs : List Got) : Back → Bool
   | .is _ s | .upTo _ s | .signed _ s | .inside _ s | .into _ s | .fresh s => s.ok M z vs
+  | .between _ a b => a.ok M z vs && b.ok M z vs
   | _ => true
 
 def Deal.needOk (M z : Mem) (vs : List Got) (D : Deal) : Bool :=
@@ -277,6 +280,7 @@ def Back.said (M z : Mem) (vs : List Got) (r : BitVec 64) : Back → Bool
     | .own _ _ => true
   | .is w s => (of64 w r).toNat == s.ev M z vs 0
   | .upTo w s => Nat.ble (of64 w r).toNat (s.ev M z vs 0)
+  | .between w a b => Nat.ble (a.ev M z vs 0) (of64 w r).toNat && Nat.ble (of64 w r).toNat (b.ev M z vs 0)
   | .signed w s => decide (-1 ≤ (of64 w r).toInt) && decide ((of64 w r).toInt ≤ (s.ev M z vs 0 : Int))
   | .inside i s => r == 0#64 || match argAt vs i with
     | .val (.x v) => Nat.blt (r - v).toNat (s.ev M z vs 0)
@@ -308,8 +312,12 @@ def Span.write (M z : Mem) (vs : List Got) (r : BitVec 64) (p : Span) : Option (
     | _ => none
   else none
 
+def Back.whole (r : BitVec 64) : Back → BitVec 64
+  | .is .w _ | .upTo .w _ | .between .w _ _ | .signed .w _ => (r.setWidth 32).signExtend 64
+  | _ => r
+
 def Deal.writes (D : Deal) (M z : Mem) (vs : List Got) (r : BitVec 64) : List (Got × Nat × Nat) :=
-  D.spans.filterMap fun p => p.write M z vs r
+  D.spans.filterMap fun p => p.write M z vs (D.back.whole r)
 
 def lentHit (x : BitVec 64) : Got × Nat × Nat → Bool
   | (.val (.x a), k, _) => Nat.blt (x - a).toNat k
