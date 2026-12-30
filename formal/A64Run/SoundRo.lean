@@ -108,25 +108,25 @@ theorem instr_ok_ro {rbase : Nat → BitVec 64} (hu : RoSetup img base callee rb
     refine branch_ok_ro (b := s.readGpr rt w' == 0#64) hk h hr hpc (fun g hg => ?_) hs
     simp only [Option.map_eq_some_iff] at hg
     obtain ⟨a, ha, rfl⟩ := hg
-    rw [rdE_ok hcore.regs ha, beq_zx]
+    rw [near_ok hu.world hcore.regs ha]
     rfl
   case cbnz w' rt imm =>
     refine branch_ok_ro (b := s.readGpr rt w' != 0#64) hk h hr hpc (fun g hg => ?_) hs
     simp only [Option.map_eq_some_iff] at hg
     obtain ⟨a, ha, rfl⟩ := hg
-    rw [rdE_ok hcore.regs ha, bne, beq_zx]
+    rw [bne, near_ok hu.world hcore.regs ha]
     rfl
   case tbz rt b imm =>
     refine branch_ok_ro (b := !(s.readGpr rt .x).getLsbD b.toNat) hk h hr hpc (fun g hg => ?_) hs
     simp only [Option.map_eq_some_iff] at hg
     obtain ⟨a, ha, rfl⟩ := hg
     show (!(a.ev ρ _).getLsbD b.toNat) = _
-    rw [bit_ok hcore.regs ha]
+    rw [near_bit_ok hu.world hcore.regs ha]
   case tbnz rt b imm =>
     refine branch_ok_ro (b := (s.readGpr rt .x).getLsbD b.toNat) hk h hr hpc (fun g hg => ?_) hs
     simp only [Option.map_eq_some_iff] at hg
     obtain ⟨a, ha, rfl⟩ := hg
-    exact bit_ok hcore.regs ha
+    exact near_bit_ok hu.world hcore.regs ha
   case pac kd =>
     cases kd
     case bti t | paciasp | autiasp =>

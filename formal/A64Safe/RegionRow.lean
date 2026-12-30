@@ -79,6 +79,8 @@ structure Piece where
   fs : List Fact
   B : Lent.Lens
   z : List Nat
+  brim : Option (Nat × Nat × Nat × Nat)
+  regs : List Reg
 
 def stepOf (g : Reg) : Nat := match g.s with
   | .times _ => if g.z == 1 then 1 else 0
@@ -113,10 +115,32 @@ def piecesOf (w : Wish) (ws : List Width) : List Piece :=
     let fs := w.regs.flatMap fun g => match g.s with
       | .upto k => Region.gapF g.j k :: if g.z == 1 then [] else [Region.stepF g.j k (Nat.log2 g.z)]
       | _ => []
-    ⟨pick, rs, fs, lens ++ globs.map fun (j, n) => (E.var .x j, E.lit n), strides w.regs⟩
+    ⟨pick, rs, fs, lens ++ globs.map fun (j, n) => (E.var .x j, E.lit n), strides w.regs, none, w.regs⟩
   match w.regs.findSome? fun g => match g.s with | .cases k l => some (k, l) | _ => none with
   | some (k, l) => l.map fun (lo, hi, n) => one (some (k, lo, hi, n))
   | none => [one none]
+
+def brims (w : Wish) (ws : List Width) : List (List Piece) :=
+  let taken := w.regs.flatMap fun g => match g.s with
+    | .upto e => [g.j, e]
+    | _ => [g.j]
+  let free := (w.r.args.zipIdx.filter fun (a, k) => a.size == 0 && !a.fl && !taken.contains k && !w.veiled.contains k).map (·.2)
+  match piecesOf w ws with
+  | [q] => if q.pick.isSome then [] else w.regs.zipIdx.flatMap fun (g, at_) => match g.s with
+    | .upto e => if g.z != 1 then [] else free.map fun k =>
+      let near := w.regs.set at_ { g with s := .times k }
+      let within (b : Rng) : List Rng := q.rs.zipIdx.map fun (r, i) => if i == k then meet r b else r
+      [{ q with
+          rs := within (0, Region.half)
+          fs := q.fs ++ [Region.runF g.j e, Region.brimF g.j e k]
+          B := q.B.set at_ (.var .x g.j, .bin .mul (.var (ws.getD k .x) k) (.lit 1))
+          z := strides near
+          brim := some (g.j, e, k, 0)
+          regs := near },
+        { q with rs := within (1, Region.half), fs := q.fs ++ [Region.runF g.j e, Region.pastF g.j e k], brim := some (g.j, e, k, 1) }] ++
+        if ws[k]? == some .w then [] else [{ q with rs := within (Region.half + 1, 2 ^ 64 - 1), fs := q.fs ++ [Region.runF g.j e], brim := some (g.j, e, k, 2) }]
+    | _ => []
+  | _ => []
 
 def paces (p : Lent.Plan) (z : List Nat) (ws : List Width) : List (Width × Lin) :=
   let g := p.ws.length
@@ -125,7 +149,40 @@ def paces (p : Lent.Plan) (z : List Nat) (ws : List Width) : List (Width × Lin)
     | _ => none
   steps.flatMap fun (j, k) => ws.zipIdx.filterMap fun (w, i) => if g ≤ i && w == .x then some (.x, ⟨0, [(j, 2 ^ 64 - 2 ^ (64 - k)), (i, 2 ^ (64 - k))]⟩) else none
 
-def hunt (qs : List Q) (ps : List Prog) (ws : List (List Width)) (lits : List Nat) (pre : Ask) (g : Nat) (extra : List (List (Width × Lin))) : Cfg :=
+def brinks (regs : List Reg) (g : Nat) (F : List (Option Lin)) (ws : List Width) : List (Width × Lin) :=
+  let own := ws.zipIdx.drop g
+  let lines := regs.flatMap fun r => match r.s with
+    | .upto e =>
+      let from_ (i : Nat) (ok : Nat × Nat → Bool) : Option Bool := ((F[i]?).join).map fun L => L.l.any ok
+      let on := own.filter fun (w, i) => w == .x && from_ i (fun q => (q.1 == r.j || q.1 == e) && q.2 == 1) == some true
+      let off := own.filter fun (_, i) => from_ i (fun q => q.1 == r.j || q.1 == e) != some true
+      on.flatMap fun (_, i) =>
+        let up := (Lin.atom e).sub (.atom i)
+        let down := (Lin.atom i).sub (.atom r.j)
+        up :: down :: off.flatMap fun (w, j) => up.sub ((Lin.atom j).scale r.z) :: if w == .w then [down.sub (.atom j)] else []
+    | _ => []
+  ((lines.take 14).flatMap fun L => [(Width.x, L.norm .x), (Width.x, (L.scale minus1).norm .x)]).eraseDups
+
+def hops (c : Cfg) : Abs → Nat → Q → List Nat
+  | _, _, .ret _ => []
+  | A, n, .bind w r k => hops c (A.bind c.M n w r) (n + 1) k
+  | A, n, .ite g t f =>
+    (match grasp c.M A g true with | some A => hops c A n t | none => []) ++
+      (match grasp c.M A g false with | some A => hops c A n f | none => [])
+  | _, _, .jump h _ => [h]
+  | A, n, .callT w g as k => hops c (A.push n w (callE c.M A w g as)) (n + 1) k
+  | A, n, .callP _ w _ _ k => hops c (A.push n w ⟨none, full w⟩) (n + 1) k
+  | A, n, .load _ w _ _ k => hops c (A.push n w ⟨none, full w⟩) (n + 1) k
+  | A, n, .store _ w size o _ k => hops c (A.write c.M w size o) n k
+  | A, n, .loadN _ h _ _ k => hops c (A.push n .w (smallE h)) (n + 1) k
+  | A, n, .storeN _ h size o _ k => hops c (A.writeB c.M (nBytes h) size o) n k
+  | A, n, .note _ _ k => hops c A n k
+
+def reached (c : Cfg) (qs : List Q) : List Nat :=
+  let next := (c.ps.zip c.invs).zipIdx.map fun ((ws, I), h) => hops c (open_ ws I) ws.length (body qs h)
+  c.ps.foldl (fun on _ => (on ++ on.flatMap fun h => next.getD h []).eraseDups) [0]
+
+def hunt (qs : List Q) (ps : List Prog) (ws : List (List Width)) (lits : List Nat) (pre : Ask) (g : Nat) (extra : List (List (Width × Lin))) (regs : List Reg) : Cfg :=
   let ks := (lits.flatMap fun n => [n - 1, n, n + 1]).eraseDups ++ [2 ^ 31 - 1, 2 ^ 32 - 2, 2 ^ 32 - 1, 2 ^ 63 - 1, 2 ^ 64 - 2]
   let whole := ws.map fun w => some (⟨w.map full, [], 0, []⟩ : Find.Head)
   let wide := (ps.flatMap Find.shifts).eraseDups.filter fun k => 1 ≤ k && k ≤ 6
@@ -142,16 +199,18 @@ def hunt (qs : List Q) (ps : List Prog) (ws : List (List Width)) (lits : List Na
   let stops := ws.zipIdx.map fun (ps, i) => (Find.ends M ps.length (open_ ps ⟨ps.map full, [], 0, [], []⟩) ps.length (body qs i)).eraseDups
   let more := (Ties.all ws arcs' os).zipIdx.map fun (t, i) => t ++ Ties.held arcs' i ((os.getD i []).map (Width.x, ·) ++ stops.getD i [])
   let more := (more.zip (Ties.origins g ws arcs' more)).map fun (a, b) => (a ++ b).eraseDups
-  let more := more.zipIdx.map fun (t, i) => t ++ extra.getD i []
+  let F := if regs.isEmpty then [] else Ties.forms g ws arcs'
+  let more := more.zipIdx.map fun (t, i) => t ++ extra.getD i [] ++ if i == 0 || regs.isEmpty then [] else brinks regs g (F.getD i []) (ws.getD i [])
   let ks := ks ++ ((stops.flatten.flatMap Find.turn).eraseDups.take 12 |>.flatMap fun n => [n - 1, n, n + 1])
   let hs := Find.settle os M [] ws qs ks 90 0 start false more
   let c := Find.cfgOf M [] ws hs
-  let invs := (c.invs.zip (hs.zip ws)).map fun (I, h, w) => if h.isNone then { I with fs := [absurd_], bs := w.map full } else I
+  let on := reached c qs
+  let invs := (c.invs.zip (hs.zip ws)).zipIdx.map fun ((I, h, w), i) => if h.isNone || !on.contains i then { I with fs := [absurd_], bs := w.map full } else I
   { c with sk := [], term := false, invs := invs, cut := 0, cells := [], room := [] }
 
-def search (p : Lent.Plan) (z : List Nat) (ps : List (List Width)) (a : Ask) (qs : List Q) : Cfg :=
+def search (p : Lent.Plan) (z : List Nat) (ps : List (List Width)) (a : Ask) (regs : List Reg) (qs : List Q) : Cfg :=
   let flat := qs.map All.flatQ
-  hunt qs flat ps ((flat.flatMap Find.lits).filter (· < 2 ^ 32)).eraseDups a p.ws.length (ps.map (paces p z))
+  hunt qs flat ps ((flat.flatMap Find.lits).filter (· < 2 ^ 32)).eraseDups a p.ws.length (ps.map (paces p z)) regs
 
 def thin (p : Lent.Plan) (z : List Nat) (bs : List Blk) (c : Cfg) (a : Ask) : Cfg :=
   let all : List (Nat × Fact) := c.invs.zipIdx.flatMap fun (I, h) => if h == 0 then [] else I.fs.eraseDups.map fun f => (h, f)
@@ -165,28 +224,29 @@ def thin (p : Lent.Plan) (z : List Nat) (bs : List Blk) (c : Cfg) (a : Ask) : Cf
   let c := Lent.withFacts c (first ++ l)
   { c with M := Lent.thinner (fun M => Region.ok p z bs { c with M := M } a) 8 ((c.M.length + 1) / 2) c.M (fuel / 4) }
 
-def rounds (p : Lent.Plan) (z : List Nat) (bs : List Blk) (ps : List (List Width)) (a : Ask) : Nat → Option (Lent.Plan × Cfg)
+def rounds (p : Lent.Plan) (z : List Nat) (bs : List Blk) (ps : List (List Width)) (a : Ask) (regs : List Reg) : Nat → Option (Lent.Plan × Cfg)
   | 0 => none
   | n + 1 =>
     let lay : Cfg := { M := [], sk := [], term := false, ps := ps, invs := [], cs := [] }
     let qs := Lent.Stride.quests p z bs lay
-    let c := search p z ps a qs
+    let c := search p z ps a regs qs
     if Region.ok p z bs c a then some (p, thin p z bs c a) else
     let p' := { p with hint := Lent.hints (Lent.walk p bs c (Lent.quests p bs lay)) }
-    if p'.hint == p.hint then none else rounds p' z bs ps a n
+    if p'.hint == p.hint then none else rounds p' z bs ps a regs n
 
-def seek (l : OLifted) (ws : List Width) (bs : List Blk) (regs : List Reg) (q : Piece) : Option (List Nat × Lent.Plan × Cfg) :=
+def seek (l : OLifted) (ws : List Width) (bs : List Blk) (rims : Bool) (q : Piece) : Option (List Nat × Lent.Plan × Cfg) :=
   let ps := (ws :: (l.o.u.heads.drop 1).map A64Run.Head.params).map (ws ++ ·)
-  let a := Region.pre ws q.rs q.fs (evenly regs)
+  let a := Region.pre ws q.rs q.fs (evenly q.regs)
   let lay : Cfg := { M := [], sk := [], term := false, ps := ps, invs := [], cs := [] }
+  let rim := if rims then q.regs.filter fun g => match g.s with | .upto _ => true | _ => false else []
   let one (z : List Nat) (cut : Nat) : Option (List Nat × Lent.Plan × Cfg) :=
     let p : Lent.Plan := { ws := ws, B := q.B, cut := cut }
-    let c := search p z ps a ((Lent.quests p bs lay).map Lent.plain)
-    (rounds { p with hint := Lent.hints (Lent.walk p bs c (Lent.quests p bs lay)) } z bs ps a 3).map fun (p, c) => (z, p, c)
+    let c := search p z ps a rim ((Lent.quests p bs lay).map Lent.plain)
+    (rounds { p with hint := Lent.hints (Lent.walk p bs c (Lent.quests p bs lay)) } z bs ps a rim 3).map fun (p, c) => (z, p, c)
   let n := min 4 (((Lent.quests { ws := ws, B := q.B } bs lay).map A64Safe.Find.sels).foldl max 0)
-  let close := regs.map stepOf
+  let close := q.regs.map stepOf
   let ways := [(q.z, 0), (close, 0)] ++ if n == 0 then [] else [(q.z, n), (close, n)]
-  ways.eraseDups.findSome? fun (z, k) => one z k
+  if rims && rim.isEmpty then none else ways.eraseDups.findSome? fun (z, k) => one z k
 
 def certify (o : OFn) (bs : List Blk) (ws : List Width) (edges : List Border.Edge) (q : Piece) : Except String All.Cert :=
   match (List.range bs.length).mapM fun h => sblock o h (blockAt bs h) with
@@ -264,18 +324,38 @@ def evens (z : List Nat) : String :=
 def into : String :=
   x.ws.zipIdx.foldr (fun (d, j) t => s!"(A64Safe.All.{if d == .w then "in_w" else "in_x"} (by have := {x.name j}.isLt; omega) {t})") "rfl"
 
-def factsS : String :=
-  ls id (x.w.regs.flatMap fun g => match g.s with
+def factsS (q : Piece) : String :=
+  ls id ((x.w.regs.flatMap fun g => match g.s with
     | .upto k => s!"A64Safe.Region.gapF {g.j} {k}" :: if g.z == 1 then [] else [s!"A64Safe.Region.stepF {g.j} {k} {Nat.log2 g.z}"]
-    | _ => [])
+    | _ => []) ++ match q.brim with
+    | some (i, e, k, n) => s!"A64Safe.Region.runF {i} {e}" :: if n == 0 then [s!"A64Safe.Region.brimF {i} {e} {k}"] else if n == 1 then [s!"A64Safe.Region.pastF {i} {e} {k}"] else []
+    | none => [])
 
-def heldS : String :=
-  (x.w.regs.flatMap fun g => match g.s with
+def heldS (q : Piece) : String :=
+  ((x.w.regs.flatMap fun g => match g.s with
     | .upto _ => s!"(A64Safe.Region.gap hu{g.j} hv{g.j})" :: if g.z == 1 then [] else [s!"(A64Safe.Region.step (by decide) hu{g.j} hz{g.j})"]
-    | _ => []).foldr (fun a t => s!"(A64Safe.Region.held_cons {a} {t})") "rfl"
+    | _ => []) ++ match q.brim with
+    | some (i, _, k, n) =>
+      let same := if x.ws.getD k .x == .w then s!"(A64Safe.Region.low_w {x.name k})" else "rfl"
+      s!"(A64Safe.Region.run hu{i} hv{i})" :: if n == 0 then [s!"(A64Safe.Region.brim {same} hu{i} hv{i} hk)"] else if n == 1 then [s!"(A64Safe.Region.past {same} hu{i} hk hj)"] else []
+    | none => []).foldr (fun a t => s!"(A64Safe.Region.held_cons {a} {t})") "rfl"
+
+def brimT (q : Piece) : String := match q.brim with
+  | some (i, e, k, _) => s!"1 * {x.name k}.toNat ≤ {x.name e}.toNat - {x.name i}.toNat"
+  | none => "True"
+
+def brimB (q : Piece) : String := match q.brim with
+  | some (_, _, k, n) => s!" (hk : {if n == 0 then "" else "¬ "}{x.brimT q})" ++ if n == 0 then "" else s!" (hj : {if n == 1 then "" else "¬ "}{x.name k}.toNat < 2 ^ 63)"
+  | none => ""
+
+def brimA (q : Piece) : String := match q.brim with
+  | some (_, _, _, n) => if n == 0 then " hk" else " hk hj"
+  | none => ""
+
+def ofPiece (q : Piece) : Words := { x with w := { x.w with regs := q.regs } }
 
 def entry (q : Piece) : String :=
-  s!"  have hi : A64Safe.inside {x.vals} {ls All.rngSrc q.rs} = true := {x.into}\n  have hf : A64Safe.held {x.vals} {x.factsS} = true := {x.heldS}\n"
+  s!"  have hi : A64Safe.inside {x.vals} {ls All.rngSrc q.rs} = true := {x.into}\n  have hf : A64Safe.held {x.vals} {x.factsS q} = true := {x.heldS q}\n"
 
 def meets : String := "(A64Safe.Region.enters rfl rfl rfl (by kernel_rfl) hi hf)"
 
@@ -291,9 +371,16 @@ def tables : String :=
 
 def certS (i : Nat) (q : Piece) (blocks : String) (p : Lent.Plan) (c : Cfg) : String :=
   s!"def {x.f}.lent{i} : A64Safe.Lent.Plan := {Lent.planSrc p}\n\ndef {x.f}.keeps{i} : A64Safe.Cfg :=\n  {All.cfgSrc c}\n\n" ++
-  s!"theorem {x.f}.lends{i} : A64Safe.Region.ok {x.f}.lent{i} {q.z} {blocks} {x.f}.keeps{i} (A64Safe.Region.pre {ls wS x.ws} {ls All.rngSrc q.rs} {x.factsS} {evenly x.w.regs}) = true := by kernel_rfl\n\n"
+  s!"theorem {x.f}.lends{i} : A64Safe.Region.ok {x.f}.lent{i} {q.z} {blocks} {x.f}.keeps{i} (A64Safe.Region.pre {ls wS x.ws} {ls All.rngSrc q.rs} {x.factsS q} {evenly x.w.regs}) = true := by kernel_rfl\n\n"
 
 def split (qs : List Piece) (call : Nat → String → String) : String :=
+  if let some (i, _, k, _) := (qs.head?.bind (·.brim)) then
+    let at_ := (x.w.regs.findIdx? (·.j == i)).getD 0
+    let cut := (List.range at_).foldl (fun t _ => s!"(A64Safe.Region.under fun hB => {t} hB)") "(A64Safe.Region.shorter hk)"
+    let far := if qs.length == 3 then s!"  · by_cases hj : {x.name k}.toNat < 2 ^ 63\n    · exact {call 1 ""}\n    · exact {call 2 ""}\n"
+      else s!"  · have hj : {x.name k}.toNat < 2 ^ 63 := by have := {x.name k}.isLt; omega\n    exact {call 1 ""}\n"
+    s!"  by_cases hk : {(qs.head?.map x.brimT).getD "True"}\n  · have hB := {cut} hB\n    exact {call 0 ""}\n" ++ far
+  else
   if qs.all (·.pick.isNone) then s!"  exact {call 0 ""}\n" else
     let arg := match qs.head?.bind (·.pick) with | some (k, _) => x.name k | none => "a0"
     let g := (x.w.regs.find? fun g => match g.s with | .cases .. => true | _ => false).getD ⟨0, 1, .lit 0⟩
@@ -308,7 +395,7 @@ def openB : String :=
 
 def shutB (pick : Option Nat) : String := s!" (M : Mem) (hM : Lends img {x.l.o.u.sig.depth} s M)\n    (hB : A64Safe.Covers {x.bufs pick} M)"
 
-def given (extra : String) (pick : Option Nat) : String := s!"img base callee data hl hd s hp{x.apps} ha{extra}{x.roomA pick} M hM hB"
+def given (extra : String) (pick : Option Nat) (last : String := "") : String := s!"img base callee data hl hd s hp{x.apps} ha{extra}{x.roomA pick}{last} M hM hB"
 
 def regions (qs : List (Piece × (Lent.Plan × Cfg) × All.Cert)) : String :=
   let f := x.f
@@ -318,21 +405,23 @@ def regions (qs : List (Piece × (Lent.Plan × Cfg) × All.Cert)) : String :=
   let fine := some_ s!"A64Safe.Fine {f}.fn {f}.blocks s {x.vals} M k"
   let safe := some_ s!"A64Safe.Safe {f}.fn {f}.marked s {x.vals} M"
   let hc (q : Piece) : String := if q.pick.isSome then " hc" else ""
+  let last (i : Nat) : String := ((qs[i]?).map fun q => brimA q.1).getD ""
   let part (i : Nat) (q : Piece) (p : Lent.Plan) (c : Cfg) (k : All.Cert) : String :=
+    let y := x.ofPiece q
     x.certS i q s!"{f}.blocks" p c ++
-    s!"theorem {f}.inside{i}{x.openB}{x.pickB q}{x.roomB (pickOf q)}{x.shutB (pickOf q)} (k : Nat) :\n    {fine} := by\n{x.entry q}" ++
-    s!"  kernel_exact A64Safe.{if asked then "fine_free" else "fine_plain"} {f}.checked (by kernel_rfl) (by kernel_rfl) ⟨data, hl, hd⟩ hp rfl ha hM (A64Safe.Region.stays_of (args := {x.vals}) {f}.lends{i} {x.evens q.z} rfl {x.lens}) (A64Safe.Region.starts {f}.lends{i} rfl {meets}) hB k\n\n" ++
+    s!"theorem {f}.inside{i}{x.openB}{x.pickB q}{x.roomB (pickOf q)}{x.brimB q}{y.shutB (pickOf q)} (k : Nat) :\n    {fine} := by\n{x.entry q}" ++
+    s!"  kernel_exact A64Safe.{if asked then "fine_free" else "fine_plain"} {f}.checked (by kernel_rfl) (by kernel_rfl) ⟨data, hl, hd⟩ hp rfl ha hM (A64Safe.Region.stays_of (args := {x.vals}) {f}.lends{i} {y.evens q.z} rfl {y.lens}) (A64Safe.Region.starts {f}.lends{i} rfl {meets}) hB k\n\n" ++
     s!"def {f}.care{i} : A64Safe.Cfg :=\n  {All.cfgSrc k.cfg}\n\n" ++
-    s!"theorem {f}.certified{i} : A64Safe.All.certOf {f}.fn {f}.marked ⟨[], [], []⟩ {f}.care{i} ⟨{ls All.rngSrc q.rs}, {x.factsS}⟩ = true := by kernel_rfl\n\n" ++
-    s!"theorem {f}.closed{i}{x.openB}{x.pickB q}{x.roomB (pickOf q)}{x.shutB (pickOf q)} :\n    {safe} := by\n{x.entry q}" ++
+    s!"theorem {f}.certified{i} : A64Safe.All.certOf {f}.fn {f}.marked ⟨[], [], []⟩ {f}.care{i} ⟨{ls All.rngSrc q.rs}, {x.factsS q}⟩ = true := by kernel_rfl\n\n" ++
+    s!"theorem {f}.closed{i}{x.openB}{x.pickB q}{x.roomB (pickOf q)}{x.brimB q}{y.shutB (pickOf q)} :\n    {safe} := by\n{x.entry q}" ++
     (if asked then
-      s!"  obtain ⟨ans, h1, h2, _⟩ := A64Safe.All.whole_ask {f}.certified{i} (by kernel_rfl) rfl (A64Safe.Region.meets_all hi hf) fun k => {f}.inside{i} {x.given (hc q) (pickOf q)} k\n  exact ⟨ans, h1, h2⟩\n\n"
-    else s!"  exact (A64Safe.All.whole_plain {f}.certified{i} (by kernel_rfl) rfl (A64Safe.Region.meets_all hi hf) fun k => {f}.inside{i} {x.given (hc q) (pickOf q)} k).1\n\n")
+      s!"  obtain ⟨ans, h1, h2, _⟩ := A64Safe.All.whole_ask {f}.certified{i} (by kernel_rfl) rfl (A64Safe.Region.meets_all hi hf) fun k => {f}.inside{i} {x.given (hc q) (pickOf q) (last i)} k\n  exact ⟨ans, h1, h2⟩\n\n"
+    else s!"  exact (A64Safe.All.whole_plain {f}.certified{i} (by kernel_rfl) rfl (A64Safe.Region.meets_all hi hf) fun k => {f}.inside{i} {x.given (hc q) (pickOf q) (last i)} k).1\n\n")
   let ps := qs.map (·.1)
   x.head ++ x.tables ++ s!"def {f}.marked : List A64Safe.SBlk :=\n  [{",\n   ".intercalate (ms.map All.sblkS)}]\n\n" ++
     String.join (qs.zipIdx.map fun ((q, (p, c), k), i) => part i q p c k) ++
-    s!"theorem {f}.regions{x.openB}{x.roomB none}{x.shutB none} (k : Nat) :\n    {fine} := by\n{x.split ps fun i h => s!"{f}.inside{i} {x.given h none} k"}\n#print axioms {f}.regions\n\n" ++
-    s!"theorem {f}.settled{x.openB}{x.roomB none}{x.shutB none} :\n    {safe} := by\n{x.split ps fun i h => s!"{f}.closed{i} {x.given h none}"}\n#print axioms {f}.settled\n\n"
+    s!"theorem {f}.regions{x.openB}{x.roomB none}{x.shutB none} (k : Nat) :\n    {fine} := by\n{x.split ps fun i h => s!"{f}.inside{i} {x.given h none (last i)} k"}\n#print axioms {f}.regions\n\n" ++
+    s!"theorem {f}.settled{x.openB}{x.roomB none}{x.shutB none} :\n    {safe} := by\n{x.split ps fun i h => s!"{f}.closed{i} {x.given h none (last i)}"}\n#print axioms {f}.settled\n\n"
 
 def veil (qs : List (Piece × (Lent.Plan × Cfg))) : String :=
   let f := x.f
@@ -385,7 +474,8 @@ def regions (line : String) : List String × String :=
     if !r.globs.isEmpty || !r.tabs.isEmpty then (more ++ [open_ "outside" "a buffer whose length is an end pointer or a table of cases, in a function that uses data of the program"], "") else
     if !(x.l.blocks.all plainB) then (more ++ [open_ "outside" "a buffer whose length is an end pointer or a table of cases, beside an own array"], "") else
     let ps := piecesOf x.w x.ws
-    match ps.mapM fun q => (seek x.l x.ws x.l.blocks x.w.regs q).map fun (z, c) => ({ q with z := z }, c) with
+    let whole (rims : Bool) (ps : List Piece) : Option (List (Piece × Lent.Plan × Cfg)) := ps.mapM fun q => (seek x.l x.ws x.l.blocks rims q).map fun (z, c) => ({ q with z := z }, c)
+    match whole false ps <|> (brims x.w x.ws).findSome? (whole false) <|> whole true ps with
     | none => (more ++ [open_ "outside" "no relation found that keeps the access inside"], "")
     | some qs =>
       match qs.mapM fun (q, c) => (certify x.l.o x.l.blocks x.ws r.edges q).map fun k => (q, c, k) with
@@ -412,7 +502,7 @@ def veil (line : String) : List String × String :=
       | .word w => byReg w
       | _ => false
     if !Veil.calm x.l.blocks || x.l.o.u.code.any asks || x.w.r.strangers.any fun n => !["abort", "exit", "_exit", "__stack_chk_fail", "malloc", "calloc", "free"].contains n then (open_ s!"a callee may read {hidden}, whose content the entry does not define", "") else
-    match (piecesOf x.w x.ws).mapM fun q => (seek x.l x.ws bs x.w.regs q).map fun (z, c) => ({ q with z := z }, c) with
+    match (piecesOf x.w x.ws).mapM fun q => (seek x.l x.ws bs false q).map fun (z, c) => ({ q with z := z }, c) with
     | none => (open_ s!"a load may read {hidden}, whose content the entry does not define", "")
     | some qs =>
       let seen := (x.w.regs.map fun g => s!"a{g.j}") ++ x.w.r.globs.zipIdx.map fun (_, m) => s!"g{m}"

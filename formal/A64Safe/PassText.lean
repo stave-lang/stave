@@ -1,7 +1,8 @@
 import A64Safe.OutRow
 import A64Safe.OutAllFind
-import A64Safe.PassNest
+import A64Safe.PassMix
 import A64Safe.OutSure
+import A64Safe.RegionRow
 
 set_option autoImplicit false
 
@@ -26,6 +27,13 @@ def baseSrc : Need.Base → String
   | .glob k => s!".glob {k}"
   | .at _ _ => ".arg 0"
 
+def gpAt (args : List OutRow.Arg) (i : Nat) : Nat := ((args.take i).filter (!·.fl)).length
+
+def toGp (args : List OutRow.Arg) : Need.Tm → Need.Tm
+  | .arg i => .arg (gpAt args i)
+  | .mul a b => .mul (toGp args a) (toGp args b)
+  | t => t
+
 def movesOf (l : OLifted) : List Move := l.blocks.flatMap (·.moves)
 
 def pulls : Prog → Bool
@@ -47,24 +55,28 @@ structure Shape where
   wr : Bool
   l : OLifted
 
-def shapeOf (name : String) (args : List OutRow.Arg) (globs : List Nat) (l : OLifted) : Except String Shape :=
+def shapeOf (name : String) (args : List OutRow.Arg) (globs : List Nat) (l : OLifted) (mixed : Bool := false) : Except String Shape :=
   let u := l.o.u
   if u.sig.fret then .error "a result in a floating point register" else
-  if args.any (·.fl) then .error "an argument in a floating point register" else
+  if !mixed && args.any (·.fl) then .error "an argument in a floating point register" else
   if args.any (·.text) then .error "a text without a length" else
   if args.any fun a => !a.fields.isEmpty then .error "a pointer that stands in a struct" else
-  if args.any fun a => a.size > 0 && (lenOf a).isNone then .error "a pointer without a length" else
-  if args.length > 8 then .error "more than eight arguments" else
-  if (List.range args.length).any fun i => u.sig.locs.getD i i != i then .error "an argument that is not in its own register" else
+  if args.any fun a => a.size > 0 && match a.cnt with | .lit _ => false | .arg j => !(args[j]?).any (fun b => !b.fl && b.size == 0) | .none => true then .error "a pointer without a length" else
+  if (args.filter (!·.fl)).length > 8 || (args.filter (·.fl)).length > 8 then .error "more than eight arguments" else
+  if args.zipIdx.any fun (a, i) => let k := u.sig.locs.getD i i; if a.fl then k < 64 else k != gpAt args i then .error "an argument that is not in its own register" else
   if !(movesOf l).all Move.back then .error "a callee that never returns" else
   if !(movesOf l).all noAsk then .error "unknown code or a callee that may change anything" else
   let wr := stores l
   .ok ⟨name, args, globs, loads l || !wr, wr, l⟩
 
 def Shape.lens (s : Shape) : List Lens :=
-  (s.args.zipIdx.filterMap fun (a, i) => if a.size > 0 then (lenOf a).map fun t => ⟨.arg i, t⟩ else none) ++ s.globs.zipIdx.map fun (n, m) => ⟨.glob m, .lit n⟩
+  (s.args.zipIdx.filterMap fun (a, i) => if a.size > 0 then (lenOf a).map fun t => ⟨.arg (gpAt s.args i), toGp s.args t⟩ else none) ++ s.globs.zipIdx.map fun (n, m) => ⟨.glob m, .lit n⟩
 
-def Shape.contract (s : Shape) : Need.Contract := ofLens s.name s.l.o.u.sig.args s.rd s.wr s.lens
+def Shape.mixed (s : Shape) : Bool := s.args.any (·.fl)
+
+def Shape.words (s : Shape) : List Width := ((s.l.o.u.sig.args.zip s.args).filter (!·.2.fl)).map (·.1)
+
+def Shape.contract (s : Shape) : Need.Contract := ofLens s.name s.words s.rd s.wr s.lens
 
 structure Tie where
   g : Nat
@@ -96,7 +108,7 @@ def triesIn (said : String) : Bool := (said.splitOn "(hx : ExclEnds s)").length 
 
 def tieSrc (hx : String) (t : Tie) : String :=
   let s := s!"(A64Safe.Pass.own_obeys ({t.name}.gets img (callee {t.g}){gsApp s!"q{t.g}_" t.globs.length} k{t.g}) {t.name}.made hp hM (by decide) (by decide) ({t.name}.aligned k{t.g}) (A64Safe.Pass.keeps_all (by kernel_rfl)) hT {hx} " ++
-    (if t.globs.isEmpty then "(A64Safe.Pass.no_globs rfl) (A64Safe.Pass.quiet_of (by kernel_rfl)))" else s!"(A64Safe.Pass.some_globs rfl c{t.g}) (A64Safe.Pass.quiet_of (by kernel_rfl)))")
+    (if t.globs.isEmpty then "(A64Safe.Pass.no_globs rfl) (A64Safe.Pass.quiet_of (by kernel_rfl)))" else s!"(A64Safe.Pass.some_globs (B := {ls (fun (n, m) => s!"(q{t.g}_{m}, {n})") t.globs.zipIdx}) (by kernel_rfl) c{t.g}) (A64Safe.Pass.quiet_of (by kernel_rfl)))")
   match t.sure.getLast? with
   | some k => s!"({t.name}.sworn{k} k{t.g} {s})"
   | none => s
@@ -121,7 +133,7 @@ def Shape.dealSrc (s : Shape) (D : Deal) (ts : List Tie) : String :=
   let gs := ls (fun m => s!"g{m}") (List.range ng)
   let lens := s.lens.map fun l => s!"⟨{baseSrc l.base}, {tmSrc l.len}⟩"
   let ties := String.join (ts.map fun t => if t.own then s!"{t.name}.linked img (callee {t.g}) ∧ " else s!"(∀ t M, Obeys img (callee {t.g}) {f}.fn.room t (shelf noBlocks {f}.fn t M []) ({f}.fn.u.dealOf {t.g})) ∧ ")
-  s!"def {f}.contract : A64Safe.Need.Contract := A64Safe.Pass.ofLens \"{f}\" {ls wS u.sig.args} {s.rd} {s.wr} [{", ".intercalate lens}]\n\n" ++
+  s!"def {f}.contract : A64Safe.Need.Contract := A64Safe.Pass.ofLens \"{f}\" {ls wS s.words} {s.rd} {s.wr} [{", ".intercalate lens}]\n\n" ++
   s!"def {f}.deal : A64Run.Deal := {D.record}\n\n" ++
   s!"theorem {f}.made : A64Safe.Pass.Made {f}.contract {wS u.sig.ret} {f}.deal := (A64Safe.Pass.made_of (D := \{ {f}.deal with keeps := [] }) (by kernel_rfl)).keeping {ls toString D.keeps}\n\n" ++
   s!"def {f}.linked (img : Mem) (entry : BitVec 64){gsBind "g" ng} : Prop :=\n  ∃ callee data : Nat → BitVec 64, entry.toNat % 4 = 0 ∧ Placed img entry {f}.fn.u.code callee data ∧ A64Run.Holds img {f}.fn.u.data data ∧\n    GMapOk {f}.fn {gs} data ∧ {ties}True\n\n" ++
@@ -148,13 +160,17 @@ def Shape.getsSrc (s : Shape) (said : String) (ts : List Tie) : String := Id.run
   out := out ++ s!"  obtain ⟨callee, data, _, hl, hd, hgmap, {String.join (ts.map fun t => s!"k{t.g}, ")}_⟩ := hk\n"
   out := out ++ s!"  intro t as0 ps zs M hT hx hp hw0 ha hM hH\n"
   for (a, j) in s.args.zipIdx do
-    out := out ++ s!"  obtain ⟨a{j}, as{j + 1}, rfl, hw{j + 1}⟩ := A64Safe.Pass.{if a.wd == .w then "cons_w" else "cons_x"} hw{j}\n"
-  out := out ++ s!"  obtain rfl := A64Safe.Pass.cons_nil hw{s.args.length}\n"
+    let k := gpAt s.args j
+    out := out ++ if a.fl then s!"  obtain ⟨a{j}, hf{j}⟩ : ∃ v : BitVec 64, ArgAt t {u.sig.locs.getD j j} (.x v) := ⟨_, rfl⟩\n"
+      else s!"  obtain ⟨a{j}, as{k + 1}, rfl, hw{k + 1}⟩ := A64Safe.Pass.{if a.wd == .w then "cons_w" else "cons_x"} hw{k}\n"
+  out := out ++ s!"  obtain rfl := A64Safe.Pass.cons_nil hw{s.words.length}\n"
   out := out ++ s!"  have hB : A64Safe.Covers {bufT} M := by kernel_exact A64Safe.Pass.lens_covers hH rfl rfl\n"
   out := out ++ s!"  have hr : ∀ b, b ∈ ({bufT} : A64Safe.Bufs) → b.1.toNat + b.2 < 2 ^ 64 := by kernel_exact A64Safe.Pass.lens_room hH rfl rfl\n"
   let tops := (xs.map fun (a, j) => s!"a{j}.toNat + {lenTx a} < 2 ^ 64") ++ s.globs.zipIdx.map fun (n, m) => s!"g{m}.toNat + {n} < 2 ^ 64"
   for (h, k) in rooms.zipIdx do out := out ++ s!"  have {h} : {tops.getD k "True"} := hr _ {mem k}\n"
   let hg := if ng == 0 then "" else " hgmap"
+  let at_ := if s.mixed then s!"(A64Safe.Pass.args_mix ha ⟨{String.join (s.args.zipIdx.map fun (a, j) => if a.fl then s!".inr hf{j}, " else ".inl rfl, ")}trivial⟩)" else "(A64Safe.Pass.args_at rfl ha)"
+  let us := ls id (s.args.zipIdx.map fun (a, j) => s!"{wS a.wd} a{j}")
   let nh := s.args.length + ng
   let init := String.join (List.replicate nh "⟨rfl, ") ++ "True.intro" ++ String.join (List.replicate nh "⟩")
   let rs := String.join (rooms.map (" " ++ ·))
@@ -163,7 +179,7 @@ def Shape.getsSrc (s : Shape) (said : String) (ts : List Tie) : String := Id.run
     let keep := if s.wr then s!"(I := {f}.inv{as}{gas}) (.inr ⟨rfl, by kernel_rfl, {f}.stays{as}{gas}{rs}, {inv}⟩)" else "(I := fun _ _ => True) (.inl (by kernel_rfl))"
     let told := ((((said.splitOn s!"theorem {f}.settled ").getD 1 "").splitOn " := by\n").headD "").splitOn s!"∃ ans, Heard {f}.fn.u base s ans ∧ "
     let hs := if told.length == 2 then "obtain ⟨_, _, hs⟩" else "have hs"
-    out := out ++ s!"  {hs} := {f}.settled img entry callee data hl hd t hp{as}{gas} (A64Safe.Pass.args_at rfl ha){rs}{hg} M hM hB\n"
+    out := out ++ s!"  {hs} := {f}.settled img entry callee data hl hd t hp{as}{gas} {at_}{rs}{hg} M hM hB\n"
     out := out ++ s!"  kernel_exact A64Safe.Pass.gets_lens (bs' := {f}.blocks) hH rfl rfl hp hM hs.1 (by kernel_rfl) (by kernel_rfl) rfl {keep}\n\n#print axioms {f}.gets\n\n"
   else
     let hi := ((said.splitOn "  have hi : ").getD 1 "").splitOn "\n" |>.headD ""
@@ -172,7 +188,7 @@ def Shape.getsSrc (s : Shape) (said : String) (ts : List Tie) : String := Id.run
     out := out ++ s!"  have hi : {hi}\n"
     let ck := if ng == 0 then s!"(ocheck_ok {f}.checked).2.2" else s!"{f}.checked"
     let fit := if ts.isEmpty then "hp hM" else "(A64Safe.Pass.pre_less hp (by decide)) (A64Safe.Pass.lends_less hM (by decide))"
-    out := out ++ s!"  kernel_exact {if own then "A64Safe.Excl.gets_tried" else "A64Safe.Pass.gets_nest"} (I := {f}.inv{as}{gas}) {if own then "(hx rfl) " else ""}hH rfl rfl {fit} {f}.certified (by kernel_rfl) rfl hi {ck} (by kernel_rfl)\n    hl hd hgmap rfl (A64Safe.Pass.args_at rfl ha) hs rfl ({f}.stays{as}{gas}{rs}) {inv} {keep} (by kernel_rfl)\n\n#print axioms {f}.gets\n\n"
+    out := out ++ s!"  kernel_exact {if own then "A64Safe.Excl.gets_tried" else if s.mixed then s!"A64Safe.Pass.gets_mixed (us := {us})" else "A64Safe.Pass.gets_nest"} (I := {f}.inv{as}{gas}) {if own then "(hx rfl) " else ""}hH rfl rfl {fit} {f}.certified (by kernel_rfl) rfl hi {ck} (by kernel_rfl)\n    hl hd hgmap rfl {at_} hs rfl ({f}.stays{as}{gas}{rs}) {inv} {keep} (by kernel_rfl)\n\n#print axioms {f}.gets\n\n"
   return out
 
 def ownSrc (f : String) (u : A64Run.Fn) (ts : List Tie) (byPtr : Bool) (said : String) : Option String :=
@@ -200,5 +216,99 @@ def ownSrc (f : String) (u : A64Run.Fn) (ts : List Tie) (byPtr : Bool) (said : S
         s!"  have hs : Strange img base callee {f}.fn M s := {st}\n  exact ⟨{f}.settled{names}, A64Safe.Fill.backed (by kernel_rfl) hw⟩\n\n#print axioms {f}.own\n\n"
     | _ => none
   | _ => none
+
+def special (s : String) : Bool := s.startsWith "B:" || s.startsWith "c" || s.startsWith "e"
+
+def formOf (s : String) : Option (String × Option OutRow.Arg × Option ArgForm) :=
+  if s.startsWith "B:" then
+    match s.splitOn ":" with
+    | [_, m, c, names, null] => do
+      let m ← m.toNat?
+      let c ← c.toNat?
+      let (z, cnt) ← if names == "-" then (if m == 0 then some (1, Count.lit c) else none) else
+        if c == 0 && m != 0 then names.toNat?.map fun k => (m, Count.arg k) else none
+      match null with
+        | "0" => some ("x", some { wd := .x, size := z, cnt := cnt }, none)
+        | "1" | "2" => some ("x", some { wd := .x, size := z }, some (.null cnt))
+        | _ => none
+    | _ => none
+  else if special s then match RegionRow.spanOf s with
+    | some (z, .upto k) => some ("x", some { wd := .x, size := z }, some (.upto k))
+    | some (z, .cases k l) => some ("x", some { wd := .x, size := z }, some (.cases k l))
+    | _ => none
+  else some (s, none, none)
+
+def formed (l : String) : Option Req :=
+  match (l.splitOn " ").filter (· ≠ "") with
+  | "fn" :: name :: ret :: argc :: rest =>
+    let n := (argc.toNat?).getD 0
+    if !(rest.take n).any special then OutRow.reqOf l else
+    if rest.any fun s => s.startsWith "~" || ["!malloc", "!calloc", "!free"].contains s then none else do
+      let ts ← (rest.take n).mapM formOf
+      let r ← OutRow.reqOf (" ".intercalate ("fn" :: name :: ret :: argc :: ts.map (·.1) ++ rest.drop n))
+      let forms := ts.zipIdx.filterMap fun ((_, _, f), i) => f.map (i, ·)
+      if forms.isEmpty then none else
+        some { r with args := r.args.zipIdx.map (fun (a, i) => ((ts[i]?).bind (·.2.1)).getD a), forms := forms, line := l }
+  | _ => none
+
+def onlyNull (r : Req) : Option (Nat × Count) := match r.forms with
+  | [(j, .null c)] => some (j, c)
+  | _ => none
+
+def filledIn (r : Req) : Req := match onlyNull r with
+  | some (j, c) => { r with args := r.args.zipIdx.map (fun (a, i) => if i == j then { a with cnt := c } else a), forms := [] }
+  | none => r
+
+def cutOnce (s a : String) : Option (String × String) := match s.splitOn a with
+  | [x, y] => some (x, y)
+  | _ => none
+
+def regOf (a : OutRow.Arg) (i : Nat) : Option RegionRow.Reg := match a.cnt with
+  | .none => none
+  | .lit n => some ⟨i, a.size, .lit n⟩
+  | .arg k => some ⟨i, a.size, .times k⟩
+
+def nullText (r : Req) (l : OLifted) (lean : String) : Option String := do
+  let (j, c) ← onlyNull r
+  let f := r.name
+  let u := l.o.u
+  let full := (filledIn r).args
+  if !r.globs.isEmpty || !r.tabs.isEmpty || !r.words.isEmpty || full.any (fun a => a.text || !a.fields.isEmpty || a.live) then none else
+  let ptrs := full.zipIdx.filter fun (a, _) => a.size > 0
+  let at_ := (ptrs.map (·.2)).idxOf j
+  let others := ptrs.filter fun (_, i) => i != j
+  let regs ← others.mapM fun (a, i) => regOf a i
+  let len := lenTx { (full.getD j default) with cnt := c }
+  let some_ := s!"(if a{j} = 0#64 then 0 else {len})"
+  let (first, rest) ← cutOnce lean s!"theorem {f}.settled "
+  let (said, _) ← cutOnce rest s!"\n\n#print axioms {f}.settled"
+  let (top, body) ← cutOnce said " := by\n"
+  let (binds, ty) ← cutOnce top " :\n    "
+  let as := String.join (full.zipIdx.map fun (_, i) => s!" a{i}")
+  let rooms := String.join ((List.range ptrs.length).map fun i => s!" hb{i}")
+  let given := s!" img base callee data hl hd s hp{as} ha{rooms} M hM hB hs"
+  if All.namesOf binds != given then none else
+  let (hi, how) ← cutOnce body "\n  exact "
+  let (use, mine) ← cutOnce how "(fun k => "
+  if use != s!"A64Safe.All.whole_ask {f}.certified (by kernel_rfl) rfl hi " || mine != s!"{f}.outside{given} k)" then none else
+  let (b0, b1) ← cutOnce binds s!"(hb{at_} : a{j}.toNat + {len} < 2 ^ 64)"
+  let (b1, b2) ← cutOnce b1 s!"(a{j}, {len})"
+  let x : RegionRow.Words := ⟨f, ⟨{ r with args := full.map fun a => { a with size := 0, cnt := .none } }, regs, []⟩, l, u.sig.args⟩
+  let q0 ← (RegionRow.piecesOf x.w x.ws).head?
+  let q : RegionRow.Piece := { q0 with pick := some (j, 0, 0, 0), rs := q0.rs.zipIdx.map fun (g, i) => if i == j then (0, 0) else g }
+  let (z, p, c) ← RegionRow.seek l x.ws l.blocks false q
+  let q := { q with z := z }
+  let hs := s!" (hs : Strange img base callee {f}.fn M s)"
+  let left := ls (fun (a, i) => s!"(a{i}, {lenTx a})") others
+  let app := String.join (others.map fun _ => " (by omega)")
+  some <| first ++ s!"theorem {f}.filled {said}\n\n#print axioms {f}.filled\n\n" ++ x.certS 0 q s!"{f}.blocks" p c ++
+    s!"theorem {f}.vacant{x.openB}{x.pickB q}{x.roomB none}{x.shutB none}{hs} (k : Nat) :\n    ∃ ans, Heard {f}.fn.u base s ans ∧ A64Safe.Fine {f}.fn {f}.blocks s {x.vals} M k ans := by\n{x.entry q}" ++
+    s!"  kernel_exact A64Safe.fine_ask {f}.checked (by kernel_rfl) ⟨data, hl, hd⟩ hp rfl ha hM (A64Safe.Region.stays_of (args := {x.vals}) {f}.lends0 {x.evens z} rfl {x.lens}) (A64Safe.Region.starts {f}.lends0 rfl {RegionRow.Words.meets}) hB hs k\n\n" ++
+    s!"theorem {f}.settled {b0}(hb{at_} : a{j}.toNat + {some_} < 2 ^ 64){b1}(a{j}, {some_}){b2} :\n    {ty} := by\n" ++
+    s!"  by_cases hz : a{j} = 0#64\n  · have hc : 0 ≤ a{j}.toNat ∧ a{j}.toNat ≤ 0 := by rw [hz]; decide\n  {hi}\n" ++
+    s!"    have hv : A64Safe.Covers ({left} : A64Safe.Bufs) M := fun b hb => hB b (List.mem_of_mem_eraseIdx (i := {at_}) hb)\n" ++
+    s!"    exact A64Safe.All.whole_ask {f}.certified (by kernel_rfl) rfl hi fun k => {f}.vacant img base callee data hl hd s hp{as} ha hc{app} M hM (by simpa only [Nat.one_mul] using hv) hs k\n" ++
+    s!"  · rw [if_neg hz] at hb{at_} hB\n    exact {f}.filled{given}\n\n#print axioms {f}.settled\n\n"
+
 
 end A64Safe.Pass

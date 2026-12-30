@@ -806,11 +806,11 @@ theorem regCall_ok (hh : Host img base callee u C room free sS K V) {M mj : Mem}
 theorem atom_step (hK : K.Laws) {base : BitVec 64} {M mj : Mem} (hw : World u (onMem sS mj)) (hl : Lent img sS.sp u.sig.depth M mj) (free : Loose) (W : State → BitVec 64 → Prop) (hp0 : HeapB)
     {pc : Nat} {st st' : St} {l : List Move} {ρ : Env} {m : Mem} {s : State} (hr : Rel u (onMem sS mj) ρ st m s) {a : Atom}
     (h : movesA u.zone pc st a = some (st', l)) (hst : Spots img sS.pc st') (hpc : s.pc = pcOf base pc) (hx : ∀ t, execAtom s a = some t → runN 1 s = some t)
-    (htry : a.tries = true → ∃ w, s.readU32 s.pc = some w ∧ triesAt w = true) :
+    (htry : a.tries = true → ∃ w, s.readU32 s.pc = some w ∧ triesAt w = true) (hdr : a.drops = true → ∃ w, s.readU32 s.pc = some w ∧ dropsAt w = true) :
     ∃ as0 : List Answer, Fits (Ahead s) l as0 ∧ ((∃ ρ' M' mj' s' m' hp', (∀ t, runs l ⟨st.n, ρ, M, as0 ++ t, m, hp0⟩ = .ok ⟨st'.n, ρ', M', t, m', hp'⟩) ∧ ((∃ i, 1 ≤ i ∧ runN i s = some s') ∧ Trace u base s as0 s') ∧
       Rel u (onMem sS mj') ρ' st' m' s' ∧ Lent img sS.sp u.sig.depth M' mj' ∧ Pace K sS (W s') free M mj hp0 M' mj' hp' ∧ s'.pc = pcOf base (pc + 1)) ∨
       (Heard u base s as0 ∧ ∀ t, ∃ e, runs l ⟨st.n, ρ, M, as0 ++ t, m, hp0⟩ = .error e ∧ Stuck u base s e)) := by
-  rcases movesA_ok hw hl ⟨false, false⟩ hr h hst with ⟨s', as0, h1, h2, h3, h4, ρ', M', mj', m', h5, h6, h7, h8⟩ | h1
+  rcases movesA_ok hw hl ⟨false, false⟩ hr h hst hdr with ⟨s', as0, h1, h2, h3, h4, ρ', M', mj', m', h5, h6, h7, h8⟩ | h1
   · have hr1 := hx _ h1
     refine ⟨as0, fits_mono (fun h => ⟨0, s, rfl, h.1, htry h.2⟩) h3, .inl ⟨ρ', M', mj', advance s', m', hp0, fun t => h5 t hp0, ⟨⟨1, Nat.le_refl _, hr1⟩, ?_⟩, h6.pc _, h7, (h8 _).pace hK free, ?_⟩⟩
     · rcases h4 with rfl | ⟨b, rfl, hb⟩
@@ -979,7 +979,7 @@ theorem step_okG (hh : Host img base callee u C room free sS K V) {data : Nat �
         · rename_i a ha
           obtain ⟨h, hst'⟩ := Option.filter_eq_some_iff.1 h
           exact atom_step hh.laws hw hl free V hp0 hr h (spots_of hu.entry hpl hst') hpc (fun s' h1 => next1_atom hal hload hd' ha h1)
-            fun h => ⟨w, hload, tries_word hd' ha h⟩
+            (fun h => ⟨w, hload, tries_word hd' ha h⟩) fun h => ⟨w, hload, drops_word hd' ha h⟩
         split at h
         · rename_i hpac
           cases h
@@ -1037,7 +1037,7 @@ theorem step_okG (hh : Host img base callee u C room free sS K V) {data : Nat �
                 rw [Bool.and_eq_true, Option.isNone_iff_eq_none, Option.isNone_iff_eq_none] at hn
                 obtain ⟨h, hst'⟩ := Option.filter_eq_some_iff.1 h
                 exact atom_step hh.laws hw hl free V hp0 hr h (spots_of hu.entry hpl hst') hpc (fun s' h1 => next1_relaxed hal hload hd' hdm hv hn.1 hn.2 ha h1)
-                  fun h => ⟨w, hload, tries_lax hd' ha h⟩
+                  (fun h => ⟨w, hload, tries_lax hd' ha h⟩) fun h => ⟨w, hload, drops_lax hd' ha h⟩
               · cases ha
             split at h
             · rename_i d ha

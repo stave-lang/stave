@@ -6,6 +6,9 @@ import extra, objects, outside, reads, safety, verdict
 TOOL = 'a64pass'
 BOTH = {'outside', 'whole'}
 SURE = re.compile(r'(?m)^def (old_\w+)\.sure(\d+) :')
+SWORN = re.compile(r'\b(old_\w+)\.(?:sworn|vouched)(\d+)\b')
+CALL = re.compile(r'\bcall at \+(\d+): ')
+PARTS = re.compile(r'(no complete theorem: )\S+ \S* (\S+) unknown \S* (.*)', re.S)
 WRITES = re.compile(r'wr := true(?!, fill := some \(\.lit 0\))|A64Run\.Known\.')
 CALLEE = re.compile(r'(?m)^theorem (old_\w+\.settled)\b')
 UNSET = re.compile(r'reads ((?:[xv]\d+, )*[xv]\d+) on a path')
@@ -60,8 +63,9 @@ def groups(calls, names):
 def unbacked(text, old, good, names):
     if bare := [t for t in CALLEE.findall(text) if t not in good]:
         return f'{bare[0]} was not accepted, so nothing proves the own function that is called'
-    lost = [f'{f}.{t}{k}' for f, k in SURE.findall(text) for t in ('fills', 'vouched') if f'{f}.{t}{k}' not in good]
-    if lost:
+    sure = SURE.findall(text)
+    asked = [f'{f}.fills{k}' for f, k in sure] + [f'{f}.vouched{k}' for f, k in sorted({*dict(sure).items(), *SWORN.findall(text)})]
+    if lost := [t for t in asked if t not in good]:
         return f'{lost[0]} was not accepted, so nothing proves that the callee writes the bytes that the caller counts as written'
     said = [m[1] for m in BACKED.finditer(text.partition(f'\ntheorem {old}.own ')[2]) if m[2] == old]
     if len(said) != 1:
@@ -69,6 +73,55 @@ def unbacked(text, old, good, names):
     told = [n.strip().strip('"') for n in said[0].split(',') if n.strip()]
     free = [n for n in told if n.startswith('old_') or f'contract:{n}' not in names]
     return f'{old}.own takes from {free[0]} that it writes bytes, and the row does not name that contract' if free else ''
+
+
+def reached(program, d):
+    try:
+        words, calls = outside.slots(program, d)
+    except objects.Refused:
+        return {}
+    return {4 * i: calls[int(m[1])] for i, s in enumerate(words[:d.size // 4]) if (m := re.fullmatch(r'(?:@|%tail:)(\d+)', s))}
+
+
+def reasons(program, calls, told):
+    olds = {safety.old_name(n): n for n in calls}
+
+    def shy(n):
+        d = calls[n][0]
+        if program.said.get(objects.place(d), (d, None, None))[1] is None:
+            return 'its signature is not known'
+        try:
+            return outside.odd(program, d) or f'{TOOL} has no form for the types of its signature'
+        except objects.Refused as e:
+            return str(e)
+
+    def deal(n, above):
+        if n not in told:
+            return shy(n)
+        mine, why = told[n]
+        return why and (mine and of(n, above) or why)
+
+    def of(n, above=()):
+        if n not in told:
+            return f'not asked: {shy(n)}'
+        text = told[n][0]
+        if not text:
+            for c in calls[n][1] if told[n][1] else ():
+                if c in calls and c != n and c not in above and (why := deal(c, [*above, n])):
+                    return f'the call goes to {c}, which has no contract: {why}'
+            return ''
+        if m := PARTS.fullmatch(text):
+            text = f'{m[1]}{m[2]}: {m[3]}'
+        text = re.sub(r'\bold_\w+', lambda m: olds.get(m[0], m[0]), text)
+        c = reached(program, calls[n][0]).get(int(m[1])) if (m := CALL.search(text)) else None
+        if c is None:
+            return text
+        name = program.key(c) if c.path else c.name
+        text += f'; the call goes to {name}'
+        if name in calls and name != n and name not in above and (why := deal(name, [*above, n])):
+            text += f', which has no contract: {why}'
+        return text
+    return of
 
 
 def handed(args):
@@ -127,8 +180,8 @@ def aired(program, who, table):
 
 
 class Own:
-    def __init__(self, a, tool, library, run_lean):
-        self.a, self.tool, self.run_lean = a, tool, run_lean
+    def __init__(self, a, tool, library, run_lean, half=lambda n, why: False):
+        self.a, self.tool, self.run_lean, self.half = a, tool, run_lean, half
         self.work = os.path.join(a.out, a.name + '.own')
         os.makedirs(self.work, exist_ok=True)
         with open(tool, 'rb') as f:
@@ -143,12 +196,13 @@ class Own:
         try:
             r = subprocess.run([self.tool, folder, *wide], input=text, capture_output=True, text=True, timeout=limit)
         except subprocess.TimeoutExpired:
-            return None, f'no answer in {limit} s'
+            return None, f'no answer in {limit} s', {}
         path = os.path.join(folder, 'pass.tsv')
         if r.returncode or not os.path.exists(path):
-            return None, f'{TOOL} stopped with exit {r.returncode}: {((r.stderr or r.stdout).strip().splitlines() or [""])[-1]}'
+            return None, f'{TOOL} stopped with exit {r.returncode}: {((r.stderr or r.stdout).strip().splitlines() or [""])[-1]}', {}
+        told = {t[0]: (t[4] if t[1] in ('open', 'loop') else '', '' if t[2] == 'callee' else t[4] or 'no contract') for t in (l.split('\t', 4) for l in r.stdout.split('\n')) if len(t) == 5}
         with open(path) as f:
-            return [l.split('\t') for l in f.read().split('\n') if l.count('\t') == 5], ''
+            return [l.split('\t') for l in f.read().split('\n') if l.count('\t') == 5], '', told
 
     def check(self, folder, old, names):
         path = os.path.join(folder, old + '.lean')
@@ -169,13 +223,17 @@ class Own:
         limits = [self.a.block_limit, 0 if self.a.no_lean else self.a.lean_limit]
         old = self.found.rows.get(key)
         if old and (not old['late'] or old['limits'] >= limits):
-            return old['rows'], []
+            return old['rows'], [], old['told']
         names, folder = {safety.old_name(n): n for n in lines}, os.path.join(self.work, key[:16])
-        rows, why = self.ask(folder, text, len(lines))
+        rows, why, told = self.ask(folder, text, len(lines))
+        while less := [names[old] for old, (mine, _) in told.items() if old in names and self.half(names[old], mine)]:
+            lines = {n: re.sub(r'^(fn \S+) x ', r'\1 w ', l) if n in less else l for n, l in lines.items()}
+            text = ''.join(l + '\n' for l in lines.values())
+            rows, why, told = self.ask(folder, text, len(lines))
         if rows is None:
             late = why.startswith('no answer')
             print(f'{TOOL}: {", ".join(lines)}: {why}', file=sys.stderr)
-            return [], [] if late else [f'{next(iter(lines))}: {why}']
+            return [], [] if late else [f'{next(iter(lines))}: {why}'], {n: (why, why) for n in lines}
         claims = list(dict.fromkeys(t[0] for t in rows if t[4]))
         said, late = {}, False
         named = lambda rows, old: {x for t in rows if t[0] == old and t[4] for x in verdict.names_of(t[5])}
@@ -185,7 +243,7 @@ class Own:
         again = [old for old in claims if said.get(old)]
         if again:
             wide = sorted({safety.old_name(m) for old in again for m in (names[old], *near[names[old]]) if m in lines})
-            more, _ = self.ask(folder + '.wide', text, len(lines), wide)
+            more, *_ = self.ask(folder + '.wide', text, len(lines), wide)
             for old in again:
                 mine = [t for t in more or [] if t[0] == old]
                 if any(t[4] for t in mine):
@@ -203,8 +261,10 @@ class Own:
                 out.append([n, t[1].split(',')[0], *t[2:]])
             elif not why:
                 out.append([n, t[1].split(',')[0], t[2], outside.OPEN.get(t[3], t[3]), t[4].partition('.')[2], t[5].replace(outside.ONCE, '')])
-        self.found.put(dict(key=key, rows=out, late=late, limits=limits))
-        return out, []
+        tried = {old for old in said if said[old] and os.path.exists(os.path.join(folder, old + '.lean'))}
+        told = {names[old]: (f'Lean does not accept the theorem with the callees: {said[old]}' if old in tried else mine, why) for old, (mine, why) in told.items() if old in names}
+        self.found.put(dict(key=key, rows=out, late=late, limits=limits, told=told))
+        return out, [], told
 
 
 def settle(a, program, who, table, tool, library, run_lean):
@@ -224,11 +284,11 @@ def settle(a, program, who, table, tool, library, run_lean):
     olds = [safety.old_name(n) for n in lines]
     lines = {n: l for n, l in lines.items() if l and olds.count(safety.old_name(n)) == 1}
     work = [{n: lines[n] for n in g if n in lines} for g in groups(calls, names)]
-    job = Own(a, tool, library, run_lean)
+    job = Own(a, tool, library, run_lean, lambda n, why: outside.halve(program, calls[n][0], why))
     near = {n: below(calls, n) for n in lines}
     with ThreadPoolExecutor(a.jobs) as pool:
-        said = list(pool.map(lambda l: job.one(l, near) if any(n in l for n in names) else ([], []), work))
-    rows, broken = [t for l, _ in said for t in l if t[0] in names], [w for _, l in said for w in l]
+        said = list(pool.map(lambda l: job.one(l, near) if any(n in l for n in names) else ([], [], {}), work))
+    rows, broken = [t for l, *_ in said for t in l if t[0] in names], [w for _, l, _ in said for w in l]
     kinds = {}
     for t in rows:
         if t[3] == 'proved' and t[4]:
@@ -236,4 +296,6 @@ def settle(a, program, who, table, tool, library, run_lean):
     done = {n for n, k in kinds.items() if BOTH <= k}
     print(f'own calls: {len(names)} functions with open rows call functions of the given objects, {len(done)} of them are proved together with their callees', file=sys.stderr)
     keep = [t for t in table if not (t[0] in done and verdict.settles(t) and t[3] != 'input')]
-    return keep + [t for t in rows if t[0] in done or t[2] == 'contract' and t[3] in ('input', 'unknown')], broken
+    of = reasons(program, calls, {n: tuple(t) for *_, l in said for n, t in l.items()})
+    tell = [[n, '', verdict.OWN, 'hint', '', why] for n in names if n not in done and (why := of(n))]
+    return keep + [t for t in rows if t[0] in done or t[2] == 'contract' and t[3] in ('input', 'unknown')] + tell, broken

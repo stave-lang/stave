@@ -37,7 +37,7 @@ def Done.closer (d : Done) : Done := match d.near with
   | none => d
 
 def Done.at_ (d : Done) (k : Nat) : Done :=
-  match d.caps[k]? with
+  match d.caps[min k (d.caps.length - 1)]? with
   | some (D, t, n) => { d with deal := some D, text := t, depth := n }
   | none => d
 
@@ -85,14 +85,21 @@ def step (wide : List String) (done : List Done) (r : Req) : Done × Option Stri
   let vague := ready.any fun (_, d, _) => d.given
   let fail (why : String) (more : Bool := false) (rows : List String := []) : Done × Option String × Bool :=
     ({ name := r.name, deal := none, why := why, globs := [], depth := 0, text := "", deps := [], assumes := [], rows := if vague then rows.map unsure else rows }, none, more)
+  let page (t : String) : String := (if (t.splitOn "A64Safe.Region.").length > 1 then "import A64Safe.Veil\n" else "") ++
+    (if (t.splitOn "A64Safe.Pass.gets_mixed ").length > 1 then "import A64Safe.PassMix\n" else "") ++ paper t
+  if !r.forms.isEmpty && (onlyNull r).isSome && ready.isEmpty then fail "a pointer that may be null" else
   match planO (askOf r' []) with
   | .error e => fail s!"not lifted: {e.text}"
   | .ok l =>
-    let (v, more) := pickText wide r.name (study1 r' l)
+    if !r.forms.isEmpty && (onlyNull r).isNone then fail "a buffer whose length is an end pointer or a table of cases" else
+    let (v, more) := pickText wide r.name (study1 (filledIn r') l)
     let v := if vague then { v with lean := v.lean.replace "  out_vc\n" "  give_vc\n" } else v
     if !settledIn r.name v.lean then
       fail ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ") true (if ready.isEmpty then [] else (v.row :: more).map (soften (ready.any fun (_, d, _) => (d.deal.map (·.spans.any (·.wr))).getD false)))
     else
+    let held := if r.forms.isEmpty then some v.lean else nullText r' l v.lean
+    if held.isNone then fail "no proof for the runs with a null pointer" else
+    let v := { v with lean := held.getD "" }
     if !ready.isEmpty && !noHands l.o.u then fail "a callee hands out or takes a block, and an own function is called as well: no rule that the block lies apart from the stack of the own function" else
     let ties : List Tie := calls.map fun (g, n) => match ready.find? fun q => q.1 == g with
       | some (_, d, _) => ⟨g, d.name, true, d.globs, d.depth, d.sure, d.far⟩
@@ -108,9 +115,10 @@ def step (wide : List String) (done : List Done) (r : Req) : Done × Option Stri
     let ds := l.o.u.sig.depth
     let full := if ties.isEmpty then 0 else below ties
     let own := if ready.isEmpty then "" else (ownSrc r.name l.o.u ties (usesPtr l) v.lean).getD ""
-    let (deal, gets, why, sure, beside, tell) : Option Deal × String × String × List Nat × Option (Deal × Nat) × Thunk (List (Deal × String)) := match shapeOf r.name r.args r'.globs l with
+    let (deal, gets, why, sure, beside, tell) : Option Deal × String × String × List Nat × Option (Deal × Nat) × Thunk (List (Deal × String)) := match shapeOf r.name r.args r'.globs l true with
       | .error e => (none, "", e, [], none, Thunk.pure [])
       | .ok s =>
+        if s.mixed && triesIn v.lean then (none, "", "an argument in a floating point register, in a function that repeats an exclusive access", [], none, Thunk.pure []) else
         if usesPtr l then (none, "", "a call through a pointer", [], none, Thunk.pure []) else
         if !ties.isEmpty && !noHands l.o.u then (none, "", "a callee hands out or takes a block", [], none, Thunk.pure []) else
         if (ownTies ties).any fun t => !t.globs.isEmpty then (none, "", "a global of a callee", [], none, Thunk.pure []) else
@@ -118,16 +126,16 @@ def step (wide : List String) (done : List Done) (r : Req) : Done × Option Stri
         | none => (none, "", "the contract has no form that a caller can check", [], none, Thunk.pure [])
         | some D =>
           let D := A64Safe.Give.withKeeps l D
-          let full := if r'.globs.isEmpty then A64Safe.Fill.fillsOf l D else []
+          let full := if r'.globs.isEmpty && !s.mixed then A64Safe.Fill.fillsOf l D else []
           let E := A64Safe.Fill.best D full
-          let other := if r'.globs.isEmpty then A64Safe.Fill.closeOf l E (full.map (·.at_)) else none
+          let other := if r'.globs.isEmpty && !s.mixed then A64Safe.Fill.closeOf l E (full.map (·.at_)) else none
           let src (D' : Deal) (new all : List A64Safe.Fill.Sure) : String :=
             if new.isEmpty then "" else A64Safe.Fill.text r.name l.o.u.sig.ret l.o.u.sig.args D' new ++ A64Safe.Fill.swornText r.name l.o.u D all ties
           (some E, s.dealSrc D ties ++ s.getsSrc v.lean ties ++ src D full full ++ src E other.toList (full ++ other.toList), "", full.map (·.at_), other.map fun q => (A64Safe.Fill.best E [q], q.at_),
-            Thunk.mk fun _ => (A64Safe.Give.tells r' s v.lean ties).map fun (D, t) => (D, v.lean ++ t))
+            Thunk.mk fun _ => if s.mixed then [] else (A64Safe.Give.tells r' s v.lean ties).map fun (D, t) => (D, v.lean ++ t))
     let text := v.lean ++ gets
     let rows := if own == "" then [] else claim r.name (toString (ds + full)) assumes more (sure := backs)
-    ({ name := r.name, deal := deal, why := why, globs := r'.globs, depth := ds + full, text := text, deps := deps, assumes := assumes, rows := rows, sure := sure, near := beside, tell := tell, far := farOf l.o.u ties, backs := backs }, some (paper (String.join (deps.map (·.2)) ++ text ++ own)), false)
+    ({ name := r.name, deal := deal, why := why, globs := r'.globs, depth := ds + full, text := text, deps := deps, assumes := assumes, rows := rows, sure := sure, near := beside, tell := tell, far := farOf l.o.u ties, backs := backs }, some (page (String.join (deps.map (·.2)) ++ text ++ own)), false)
 
 def bounds : List Nat := [2, 9, 17, 33, 64, 65, 129, 256, 257, 1024, 65536]
 
@@ -145,64 +153,78 @@ def stepN (wide : List String) (done : List Done) (r : Req) : Done × Option Str
   if near.all (·.caps.isEmpty) then
     let (d, t, _) := stepG wide done r
     return (d, t)
-  let mut last : Done × Option String := default
-  for k in List.range bounds.length do
+  let most := (near.map (·.caps.length)).foldl max 1 - 1
+  let (d, t, _) := stepG wide (done.map (·.at_ most)) r
+  if t.isNone then return (d, t)
+  for k in List.range most do
     let (d, t, more) := stepG wide (done.map (·.at_ k)) r
-    last := (d, t)
-    if t.isSome || !more then return last
-  return last
+    if t.isSome then return (d, t)
+    if !more then break
+  return (d, t)
 
 def stepK (wide : List String) (done : List Done) (r : Req) : Done × Option String :=
   let one := stepN wide done r
   if one.2.isSome || !(callsOf r).any fun (_, n) => done.any fun d => d.name == keyOf n && d.near.isSome then one else
   let two := stepN wide (done.map (·.closer)) r
-  if two.2.isSome then two else one
+  if two.2.isSome || one.1.why == two.1.why then (if two.2.isSome then two else one) else
+    ({ one.1 with why := s!"{one.1.why}; and with what the callees surely write to a buffer that lies apart from their others: {two.1.why}" }, one.2)
 
 def ringStep (wide : List String) (rs : List Req) : Except String (List Done × List String) := do
   let names := rs.map (·.name)
-  let turns (r : Req) : Except String (List (Nat × Nat)) := (callsOf r).mapM fun (g, n) =>
-    let j := names.idxOf (keyOf n)
-    if j < names.length then .ok (g, j) else .error s!"a cycle that also calls {n}"
+  let turns (r : Req) : List (Nat × Nat) := (callsOf r).filterMap fun (g, n) => if names.contains (keyOf n) then some (g, names.idxOf (keyOf n)) else none
+  let others (r : Req) : Except String (List (Nat × String × Deal)) := ((callsOf r).filter fun (_, n) => !names.contains (keyOf n)).mapM fun (g, n) => match r.deals.lookup g with
+    | none => .error s!"a cycle that also calls {n}"
+    | some D => if D.spans.any A64Safe.Fill.counts then .error s!"a cycle that also calls {n}, which writes" else .ok (g, n, D)
   let lensOf (r : Req) : List Lens := r.args.zipIdx.filterMap fun (a, i) => if a.size > 0 then (lenOf a).map fun t => (⟨.arg i, t⟩ : Lens) else none
   let dealAt (wr : Bool) (r : Req) : Except String Deal := match dealOf (ofLens r.name (r.args.map (·.wd)) true wr (lensOf r)) r.ret with
     | some D => .ok D
     | none => .error "the contract has no form that a caller can check"
   let lift (wr : Bool) (r : Req) : Except String (Req × OLifted) := do
-    let cs ← turns r
-    let ds ← cs.mapM fun (g, j) => do return (g, ← dealAt wr (rs.getD j r))
-    let r' : Req := { r with callees := [], strangers := r.callees ++ r.strangers, deals := ds }
+    let ds ← (turns r).mapM fun (g, j) => do return (g, ← dealAt wr (rs.getD j r))
+    let far ← others r
+    let r' : Req := { r with callees := [], strangers := r.callees ++ r.strangers, deals := ds ++ far.map fun (g, _, D) => (g, D) }
     match planO (askOf r' []) with
     | .error e => .error s!"not lifted: {e.text}"
-    | .ok l => return (r', l)
+    | .ok l => if noHands l.o.u then return (r', l) else .error "a cycle that also calls a function that hands out or takes a block"
   let first ← rs.mapM (lift true)
   let wr := first.any fun (_, l) => (movesOf l).any fun m => match m with | .store .. => true | _ => false
   let ls ← rs.mapM (lift wr)
-  let ts ← (rs.zip ls).mapM fun (r, (_, l)) => do return (⟨r.name, l, ← turns r⟩ : Turn)
+  let ts : List Turn := (rs.zip ls).map fun (r, (_, l)) => ⟨r.name, l, turns r, litsIn l⟩
   let whole ← (rs.zip ls).mapM fun (r, (_, l)) => match shapeOf r.name r.args [] l with
     | .error e => .error e
     | .ok s => if usesPtr l then .error "a call through a pointer" else .ok ({ s with rd := true, wr := wr } : Shape)
   let argc := (rs.map (·.args.length)).foldl min 100
   let ints := (List.range argc).filter fun i => rs.all fun r => (r.args[i]?).any fun a => a.size == 0 && !a.fl
-  let consts := ((ls.flatMap fun (_, l) => l.blocks.flatMap fun b => progLits b.body).filter fun n => n < 100000).eraseDups
-  let forms := ints.map Form.arg ++ ints.flatMap fun i => (consts ++ consts.map (· + 1)).eraseDups.map fun c => Form.from_ c i
+  let widest (f : Form) : Width := if rs.any fun r => ((f.uses.head?.bind (r.args[·]?)).map (·.wd)) == some .x then .x else .w
+  let lits := (ts.flatMap (·.lits)).eraseDups
+  let near (l : List Nat) : List Nat := (l ++ l.map (· + 1) ++ l.map (· - 1)).eraseDups
+  let small := lits.filter (· < 100000)
+  let consts := (near small ++ small.flatMap (fun m => small.map (m + ·)) ++ [1023, 4095, 65535]).eraseDups
+  let tall := (near (lits.filter fun n => 0 < n && n < 4294967296) ++ [2 ^ 30, 2 ^ 31]).eraseDups
+  let sized := ints.flatMap (fun i => consts.map (Form.upto · i) ++ consts.map (Form.from_ · i) ++ [Form.half i] ++ tall.map (Form.twice · i))
+  let ranked := (sized.filterMap fun f => (f.levels (widest f)).map fun K => (K, f)).mergeSort fun a b => a.1 ≤ b.1
+  let forms := ranked.map (·.2) ++ ints.map Form.arg ++ ints.flatMap fun i => (ints.filter (· != i)).map (Form.less i)
   let pick := forms.findSome? fun f => (ts.mapM fun t => fallsFor t f).map fun fs => (f, fs)
   match pick with
   | none => .error "a cycle of calls without a number that falls"
   | some (f, fs) =>
-    let ms ← ((whole.zip ts).zip (ls.zip fs)).mapM fun ((s, t), ((r', l), facts)) =>
+    let top := f.levels (widest f)
+    let ms ← ((whole.zip ts).zip ((rs.zip ls).zip fs)).mapM fun ((s, t), (((r, (r', l)), facts))) => do
       let (v, more) := pickText wide r'.name (study1 r' l)
-      if settledIn r'.name v.lean then .ok (⟨s, f, t, v.lean, facts, (namesOf r' v ++ wholeNames more).eraseDups, more⟩ : Member)
+      let far ← others r
+      if settledIn r'.name v.lean then return (⟨s, f, t, far.map (·.1), v.lean, facts, top, (namesOf r' v ++ wholeNames more ++ far.map fun p => A64Safe.Aim.nameOf p.2.1).eraseDups, more⟩ : Member)
       else .error ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ")
     let ds ← rs.mapM (dealAt wr)
     let text := String.join ((ms.zip ds).map fun (m, D) => m.said ++ m.baseSrc D ms) ++ String.join (ms.map fun m => fallSrc m.t m.f m.facts) ++
       String.join (ms.zipIdx.map fun (m, i) => m.nextSrc i ms) ++ ringSrc ms
     let key := "ring " ++ ringName ms
     let assumes := (ms.flatMap (·.names)).eraseDups.filter fun n => !names.any fun m => n == "contract:" ++ m || n == "contract:" ++ (m.drop 4).toString || n == "callee:" ++ m
+    let deep := match top with
+      | some K => toString (K * ringDepth ms)
+      | none => s!"{f.deep}*{ringDepth ms}"
+    let most := if ringDepth ms = 0 then "0" else deep
     let out := ms.zipIdx.map fun (m, i) =>
-      let w := match m.f with | .arg i => s!"a{i}" | .from_ c i => s!"({c}-a{i})"
-      let deep := s!"({w}+1)*{ringDepth ms}"
-      let most := if ringDepth ms = 0 then "0" else match m.f with | .arg _ => deep | .from_ c _ => toString ((c + 1) * ringDepth ms)
-      let caps := bounds.filterMap fun K => (dealOf (capped m.s.contract m.f.tm K) m.s.l.o.u.sig.ret).map fun D => (D, m.capSrc i ms K, K * ringDepth ms)
+      let caps := (f.steps (widest f) bounds).filterMap fun K => (dealOf (if top == some K then m.s.contract else capped m.s.contract m.f.tm (m.f.lim K)) m.s.l.o.u.sig.ret).map fun D => (D, m.capSrc i ms K, K * ringDepth ms)
       ({ name := m.s.name, deal := (caps.head?).map (·.1), why := "", globs := [], depth := 0, text := "", deps := [(key, text)], assumes := assumes, caps := caps, rows := claim m.s.name deep assumes m.more most } : Done).at_ 0
     return (out, (out.zip (ms.zipIdx)).map fun (d, (m, i)) => paper (text ++ (d.at_ 1).text ++ m.ownSrc i ms))
 
@@ -237,7 +259,7 @@ def main (argv : List String) : IO UInt32 := do
   let mut done : List Done := []
   let mut rows : List String := []
   let say (d : Done) (kind : String) : IO Unit := IO.println s!"{d.name}\t{kind}\t{if d.deal.isSome then "callee" else "-"}\t{" ".intercalate d.assumes}\t{d.why}"
-  for rs in group (lines.filterMap reqOf) do
+  for rs in group (lines.filterMap formed) do
     match rs with
     | [] => pure ()
     | r :: t =>

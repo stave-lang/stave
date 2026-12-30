@@ -126,6 +126,84 @@ theorem bit_ok {rbase : Nat → BitVec 64} {ρ : Env} {bt : BitVec 64} {st : St}
   · assumption
   · cases hw
 
+theorem frame_low (hw : World u s0) (k : Nat) : (bot u s0 + BitVec.ofNat 64 k).toNat % 16 = k % 16 := by
+  have h : (bot u s0).toNat % 2 ^ 4 = 0 := bot_low hw (Nat.le_refl 4)
+  rw [BitVec.toNat_add, BitVec.toNat_ofNat]
+  omega
+
+theorem frame_held {rbase : Nat → BitVec 64} {ρ : Env} {st : St} {s : State} {rt : Reg} {w : Width} {k : Nat} (hr : RegsOk ρ s0 (bot u s0) st.regs s rbase)
+    (hn : rdE st rt w = none) (hk : getR st.regs rt.toNat = .frame k) : gpr s rt.toNat = bot u s0 + BitVec.ofNat 64 k := by
+  have h31 : rt ≠ 31#5 := fun h => by
+    unfold rdE at hn
+    rw [ite_eq_left h] at hn
+    cases hn
+  have hv := (hr rt.toNat (toNat_lt h31)).1
+  rw [hk] at hv
+  exact hv
+
+theorem near_ok (hw : World u s0) {rbase : Nat → BitVec 64} {ρ : Env} {st : St} {s : State} {rt : Reg} {w : Width} {a : E}
+    (hr : RegsOk ρ s0 (bot u s0) st.regs s rbase) (ha : nearE st rt w = some a) : (s.readGpr rt w == 0#64) = (a.ev ρ w == 0#w.bits) := by
+  unfold nearE at ha
+  split at ha
+  · rename_i e he
+    cases ha
+    rw [rdE_ok hr he, beq_zx]
+  · rename_i hn
+    split at ha
+    · rename_i k hk
+      split at ha
+      · cases ha
+      · rename_i h0
+        cases ha
+        have hb := frame_low hw k
+        rw [readGpr_eq, frame_held hr hn hk, beq_zx]
+        generalize bot u s0 + BitVec.ofNat 64 k = v at hb
+        have h1 : (of64 w v == 0#w.bits) = false := by
+          rw [beq_eq_false_iff_ne]
+          intro h
+          have h2 := congrArg BitVec.toNat h
+          cases w
+          · change (v.setWidth 32).toNat = 0 at h2
+            rw [BitVec.toNat_setWidth] at h2
+            omega
+          · change v.toNat = 0 at h2
+            omega
+        have h3 : ((E.lit (k % 16)).ev ρ w == 0#w.bits) = false := by
+          rw [beq_eq_false_iff_ne]
+          intro h
+          have h2 := congrArg BitVec.toNat h
+          cases w
+          · change (BitVec.ofNat 32 (k % 16)).toNat = 0 at h2
+            rw [BitVec.toNat_ofNat] at h2
+            omega
+          · change (BitVec.ofNat 64 (k % 16)).toNat = 0 at h2
+            rw [BitVec.toNat_ofNat] at h2
+            omega
+        rw [h1, h3]
+    · cases ha
+
+theorem near_bit_ok (hw : World u s0) {rbase : Nat → BitVec 64} {ρ : Env} {st : St} {s : State} {rt : Reg} {b : BitVec 6} {a : E}
+    (hr : RegsOk ρ s0 (bot u s0) st.regs s rbase) (ha : nearBit st rt (if b.toNat < 32 then Width.w else Width.x) b.toNat = some a) :
+    (a.ev ρ (if b.toNat < 32 then Width.w else Width.x)).getLsbD b.toNat = (s.readGpr rt .x).getLsbD b.toNat := by
+  unfold nearBit at ha
+  split at ha
+  · rename_i e he
+    cases ha
+    exact bit_ok hr he
+  · rename_i hn
+    split at ha
+    · rename_i k hk
+      split at ha
+      · rename_i h4
+        cases ha
+        have hb := frame_low hw k
+        rw [show s.readGpr rt .x = gpr s rt.toNat from readGpr_eq s rt .x, frame_held hr hn hk, ite_eq_left (by omega : b.toNat < 32)]
+        change (BitVec.ofNat 32 (k % 16)).getLsbD b.toNat = _
+        rw [BitVec.getLsbD_ofNat, decide_eq_true (by omega : b.toNat < 32), Bool.true_and, ← hb, BitVec.getLsbD, show (16 : Nat) = 2 ^ 4 from rfl,
+          Nat.testBit_mod_two_pow, decide_eq_true h4, Bool.true_and]
+      · cases ha
+    · cases ha
+
 theorem instr_ok (hu : Setup img base callee u C s0) {k : Nat → St → Res} (hk : Cont u base C s0 k)
     {ρ : Env} {st : St} {m : Mem} {s : State} {pc : Nat} {i : Instr} {p : Prog} {w : BitVec 32}
     (h : instrI u pc st i k = .ok p) (hr : Rel u s0 ρ st m s) (hpc : s.pc = pcOf base pc) (hs : step s = execInstr s w i) :
@@ -147,25 +225,25 @@ theorem instr_ok (hu : Setup img base callee u C s0) {k : Nat → St → Res} (h
     refine branch_ok (b := s.readGpr rt w' == 0#64) hk h hr hpc (fun g hg => ?_) hs
     simp only [Option.map_eq_some_iff] at hg
     obtain ⟨a, ha, rfl⟩ := hg
-    rw [rdE_ok hcore.regs ha, beq_zx]
+    rw [near_ok hu.world hcore.regs ha]
     rfl
   case cbnz w' rt imm =>
     refine branch_ok (b := s.readGpr rt w' != 0#64) hk h hr hpc (fun g hg => ?_) hs
     simp only [Option.map_eq_some_iff] at hg
     obtain ⟨a, ha, rfl⟩ := hg
-    rw [rdE_ok hcore.regs ha, bne, beq_zx]
+    rw [bne, near_ok hu.world hcore.regs ha]
     rfl
   case tbz rt b imm =>
     refine branch_ok (b := !(s.readGpr rt .x).getLsbD b.toNat) hk h hr hpc (fun g hg => ?_) hs
     simp only [Option.map_eq_some_iff] at hg
     obtain ⟨a, ha, rfl⟩ := hg
     show (!(a.ev ρ _).getLsbD b.toNat) = _
-    rw [bit_ok hcore.regs ha]
+    rw [near_bit_ok hu.world hcore.regs ha]
   case tbnz rt b imm =>
     refine branch_ok (b := (s.readGpr rt .x).getLsbD b.toNat) hk h hr hpc (fun g hg => ?_) hs
     simp only [Option.map_eq_some_iff] at hg
     obtain ⟨a, ha, rfl⟩ := hg
-    exact bit_ok hcore.regs ha
+    exact near_bit_ok hu.world hcore.regs ha
   case pac kd =>
     cases kd
     case bti t | paciasp | autiasp =>

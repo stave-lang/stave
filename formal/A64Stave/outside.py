@@ -87,8 +87,25 @@ def signed_length(args):
     return any(str(args[t['len']])[0] == 'i' for t in args if isinstance(t, dict) and isinstance(t.get('len'), int) and t['len'] < len(args))
 
 
-def result(ret):
-    return 'd' if ret == 'f32' else objects.KIND[ret] if objects.lifted(ret) else 'w' if ret == 'bool' else 'x' if ret == 'void' or isinstance(ret, dict) and 'ptr' in ret else None
+HALF = 'x0 or d0 holds no known value of the result type'
+
+
+def result(ret, half=False):
+    if ret == 'void':
+        return 'w' if half else 'x'
+    return 'd' if ret == 'f32' else objects.KIND[ret] if objects.lifted(ret) else 'w' if ret == 'bool' else 'x' if isinstance(ret, dict) and 'ptr' in ret else None
+
+
+def answer(program, d):
+    return result(program.said[objects.place(d)][2], objects.place(d) in getattr(program, 'halves', ()))
+
+
+def halve(program, d, text):
+    said, halves = program.said.get(objects.place(d)), program.__dict__.setdefault('halves', set())
+    if HALF not in text or not said or said[2] != 'void' or objects.place(d) in halves:
+        return False
+    halves.add(objects.place(d))
+    return True
 
 
 def spoken(program, d, args, ret, words, calls, more=()):
@@ -113,19 +130,19 @@ def odd(program, d):
 
 
 def lines_of(program, d):
-    _, args, ret = program.said.get(objects.place(d), (d, None, None))
+    args = program.said.get(objects.place(d), (d, None, None))[1]
     if args is None:
         return None
     ranged, veiled, words = regions.ranged(args), 'out' in regions.keys(args), None
     if ranged or veiled:
         words = slots(program, d)
-    first = (l := regions.region(args)) and spoken(program, d, l, result(ret), *words) if ranged else request(program, d)
-    second = (l := regions.veil(args)) and spoken(program, d, l, result(ret), *words) if veiled else None
+    first = (l := regions.region(args)) and spoken(program, d, l, answer(program, d), *words) if ranged else request(program, d)
+    second = (l := regions.veil(args)) and spoken(program, d, l, answer(program, d), *words) if veiled else None
     return first and '\n'.join(['region ' * ranged + first, *(['veil ' + second] if second else [])])
 
 
 def request(program, d):
-    _, args, ret = program.said.get(objects.place(d), (d, None, None))
+    args = program.said.get(objects.place(d), (d, None, None))[1]
     if args is None or regions.ranged(args):
         return None
     args = regions.plain(args)
@@ -135,7 +152,7 @@ def request(program, d):
         return None
     said = args
     args, more = shaped or ([argument(t) for t in args], [])
-    return spoken(program, d, args, result(ret), words, calls, [*known.pointers(said), *more])
+    return spoken(program, d, args, answer(program, d), words, calls, [*known.pointers(said), *more])
 
 
 def refused(log):
@@ -288,11 +305,14 @@ def run(a, program, wanted, refused, tool, library, run_lean):
     import checks
     known.load(getattr(a, 'given', None))
     lines, lists, lost = {}, {}, []
+
+    def whole(d, line):
+        return ('' if line.startswith('region ') else checks.before(program, d, line.split('\n')[0])) + line
     for n in refused:
         if wanted.get(n) is None:
             continue
         if line := lines_of(program, wanted[n]):
-            lines[n] = ('' if line.startswith('region ') else checks.before(program, wanted[n], line.split('\n')[0])) + line
+            lines[n] = whole(wanted[n], line)
         elif line := variadic.request(program, wanted[n]):
             lists[n] = line
         elif why := odd(program, wanted[n]):
@@ -309,4 +329,7 @@ def run(a, program, wanted, refused, tool, library, run_lean):
         print(f'{len(lines)} functions with a pointer or an unknown callee: a64outside is not built, no rows for them', file=sys.stderr)
         return lost, broken
     job = Outside(a, tool, library(), run_lean)
-    return lost + job.rows(lines), broken + job.broken
+    rows = job.rows(lines)
+    if again := {n: whole(wanted[n], lines_of(program, wanted[n])) for n in sorted({t[0] for t in rows if t[3] == 'unknown' and halve(program, wanted[t[0]], t[5])})}:
+        rows = [t for t in rows if t[0] not in again] + job.rows(again)
+    return lost + rows, broken + job.broken

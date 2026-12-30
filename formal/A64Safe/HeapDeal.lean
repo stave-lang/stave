@@ -132,6 +132,120 @@ theorem spans_use (hf : Fixed E1) (hg : Good E1 L A N M H) {k : List (Note × Ke
           · exact askP_mono (fun a n _ h => away_less h a2) b3
           · exact a4 q hq h
 
+theorem wipe_next {p : Span} {k : Nat → Prop} {nt : Note} {how : Keep} (h : wipeP E1 L Z ρ vs p k nt how) : ∃ L1, k L1 := by
+  cases how with
+  | put => cases nt <;> exact h.elim
+  | safe => cases nt with
+    | any _ _ _ _ _ _ => exact h.elim
+    | buf i => exact ⟨L, h⟩
+    | far t i e => exact ⟨L, h⟩
+    | new e => exact ⟨L, h⟩
+    | obj t e c => exact ⟨L, h.2⟩
+  | drop => cases nt with
+    | any _ _ _ _ _ _ => exact h.elim
+    | buf i => exact h.elim
+    | far t i e => exact h.elim
+    | new e => exact h.elim
+    | obj t e c => exact ⟨min L (E1.rk (refAt E1 Z ρ e)), h _ (by omega) (by omega) (by omega)⟩
+
+theorem spans_at {k : List (Note × Keep) → Nat → Prop} : ∀ (l : List Span) {hs : List (Note × Keep)} {L0 : Nat}, SpansH E1 A N Z ρ vs k l hs L0 →
+    ∀ (i : Nat) (p : Span) (nt : Note) (how : Keep), l[i]? = some p → hs[i]? = some (nt, how) → AskP vs [] p fun a n => AtP E1 A N Z ρ n a nt := by
+  intro l
+  induction l with
+  | nil =>
+    intro hs L0 _ i p nt how h1 _
+    simp at h1
+  | cons q t ih =>
+    intro hs L0 h i p nt how h1 h2
+    cases hs with
+    | nil => exact h.elim
+    | cons c hs =>
+      obtain ⟨nt', how'⟩ := c
+      obtain ⟨h3, h4⟩ := h
+      cases i with
+      | zero =>
+        have h1 : some q = some p := h1
+        have h2 : some (nt', how') = some (nt, how) := h2
+        cases h1
+        cases h2
+        exact h3
+      | succ i =>
+        have key : ∃ L1, SpansH E1 A N Z ρ vs k t hs L1 := by
+          cases hw : q.wr with
+          | false => rw [hw] at h4; exact ⟨L0, h4⟩
+          | true => rw [hw] at h4; exact wipe_next h4
+        obtain ⟨L1, h5⟩ := key
+        exact ih h5 i p nt how h1 h2
+
+theorem disj_pair {a b r q : BitVec 64} {n m k l : Nat} (hd : Disj r k q l) (h1 : (a - r).toNat + n ≤ k) (h2 : (b - q).toNat + m ≤ l) (hn : 0 < n) (hm : 0 < m) :
+    m ≤ (a - b).toNat ∧ n ≤ (b - a).toNat := by
+  have le (x y c : BitVec 64) : (x - c).toNat ≤ (x - y).toNat + (y - c).toNat := by
+    have h : x - c = (x - y) + (y - c) := by bv_omega
+    rw [h, BitVec.toNat_add]
+    exact Nat.mod_le _ _
+  constructor
+  · refine Nat.le_of_not_lt fun h => hd a (by omega) ?_
+    have := le a b q
+    omega
+  · refine Nat.le_of_not_lt fun h => hd b ?_ (by omega)
+    have := le b a r
+    omega
+
+theorem flip_disj {a b : BitVec 64} {x y : Nat} (h : Disj a x b y) : Disj b y a x := fun c h1 h2 => h c h2 h1
+
+theorem parted_ok (hf : Fixed E1) (hg : Good E1 L A N M H) {a b : BitVec 64} {n m : Nat} {nt nt' : Note} (hp : parted nt nt' = true) (hn : 0 < n) (hm : 0 < m)
+    (h : AtP E1 A N Z ρ n a nt) (h' : AtP E1 A N Z ρ m b nt') : m ≤ (a - b).toNat ∧ n ≤ (b - a).toNat := by
+  have no {p : Prop} (h : false = true) : p := nomatch h
+  cases nt with
+  | any _ _ _ _ _ _ => cases nt' <;> exact no hp
+  | buf i => cases nt' with
+    | buf _ => exact no hp
+    | far _ _ _ => exact no hp
+    | any _ _ _ _ _ _ => exact no hp
+    | new e => obtain ⟨k, h1, h2⟩ := h'; exact disj_pair (flip_disj (hg.nbuf _ _ h1 i)) h h2 hn hm
+    | obj t e c => exact disj_pair (hf.buf i t _ h'.1.1) h h'.2 hn hm
+  | new e =>
+    obtain ⟨k, h1, h2⟩ := h
+    cases nt' with
+    | new _ => exact no hp
+    | any _ _ _ _ _ _ => exact no hp
+    | buf i => exact disj_pair (hg.nbuf _ _ h1 i) h2 h' hn hm
+    | obj t e c => exact disj_pair (hg.off _ _ h1 t _ h'.1.1 h'.1.2) h2 h'.2 hn hm
+    | far t i e => exact disj_pair (hg.nfar _ _ h1 t _ h'.1.1 h'.1.2 i (far_use h'.2).1) h2 (far_use h'.2).2 hn hm
+  | far t i e => cases nt' with
+    | buf _ => exact no hp
+    | far _ _ _ => exact no hp
+    | any _ _ _ _ _ _ => exact no hp
+    | new e => obtain ⟨k, h1, h2⟩ := h'; exact disj_pair (flip_disj (hg.nfar _ _ h1 t _ h.1.1 h.1.2 i (far_use h.2).1)) (far_use h.2).2 h2 hn hm
+    | obj u e c => exact disj_pair (hf.far t _ u _ h.1.1 h'.1.1 i) (far_use h.2).2 h'.2 hn hm
+  | obj t e c => cases nt' with
+    | any _ _ _ _ _ _ => exact no hp
+    | buf i => exact disj_pair (flip_disj (hf.buf i t _ h.1.1)) h.2 h' hn hm
+    | new e => obtain ⟨k, h1, h2⟩ := h'; exact disj_pair (flip_disj (hg.off _ _ h1 t _ h.1.1 h.1.2)) h.2 h2 hn hm
+    | far u i e => exact disj_pair (flip_disj (hf.far u _ t _ h'.1.1 h.1.1 i)) h.2 (far_use h'.2).2 hn hm
+    | obj u e' c' => exact disj_pair ((hf.apart t _ u _ h.1.1 h'.1.1).resolve_left fun x => absurd x.1 (bne_iff_ne.1 (show (t != u) = true from hp))) h.2 h'.2 hn hm
+
+theorem apart_clear (hf : Fixed E1) (hg : Good E1 L A N M H) {ps : List Span} {hs : List (Note × Keep)}
+    (hq : ∀ (i : Nat) (p : Span) (nt : Note) (how : Keep), ps[i]? = some p → hs[i]? = some (nt, how) → AskP vs [] p fun a n => AtP E1 A N Z ρ n a nt) :
+    ∀ l : List (Nat × Nat), ApartH vs ps hs l → ClearP vs [] ps l
+  | [], _ => trivial
+  | (i, j) :: t, h => by
+    refine ⟨?_, apart_clear hf hg hq t h.2⟩
+    have h1 := h.1
+    cases hp : partedAt hs i j with
+    | false => rw [hp] at h1; exact h1
+    | true =>
+      unfold partedAt at hp
+      split at hp
+      · rename_i nt how nt' how' e1 e2
+        split
+        · rename_i p q e3 e4
+          split
+          · exact askP_mono (fun a n hn h2 => askP_mono (fun b m hm h3 => parted_ok hf hg hp hn hm h2 h3) (hq j q nt' how' e4 e2)) (hq i p nt how e3 e1)
+          · trivial
+        · trivial
+      · cases hp
+
 theorem lent_use (hk : Knows M z vs [] D) : ∀ (l : List Span), (∀ p, p ∈ l → p ∈ D.spans) → (∀ p, p ∈ l → AskP vs [] p (Held M)) →
     (l.all fun p => p.ok M z vs && p.lentOk M z vs) = true := by
   intro l hm h
@@ -411,6 +525,7 @@ theorem deal_h (hf : Fixed E1) {hs : List (Note × Keep)} {n pc g up : Nat} {as 
     have hk : Knows M z vs [] D := ⟨fun i hi => (by cases hi), fun r hr => (by rw [hstrs] at hr; cases hr), hfit⟩
     obtain ⟨hs', L', h1, h2, h3, h4⟩ := spans_use hf hg D.spans (Nat.le_refl _) h
     obtain ⟨h5, h6⟩ := h1
+    have h5 := apart_clear hf hg (spans_at D.spans h) D.apart h5
     have hneed : D.back.ok M z vs = true := by
       have h4 := hk.fit
       simp only [fitD, Bool.and_eq_true] at h4

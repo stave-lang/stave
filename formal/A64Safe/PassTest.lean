@@ -1,5 +1,6 @@
 import A64Safe.PassGlue
 import A64Safe.PassNames
+import A64Safe.PassText
 import A64Safe.NeedEnd
 
 set_option autoImplicit false
@@ -50,5 +51,34 @@ example (x : Ctx) (h : reads.GivenAt x) (h0 : ∀ a : BitVec 64, a.toNat < 4096 
 
 #print axioms own_obeys
 #print axioms strange_of
+#print axioms args_mix
+
+def table : Contract := ofLens "table" [.x] true false [⟨.arg 0, .lit 16⟩, ⟨.glob 0, .lit 64⟩]
+
+example {M : Mem} {q : BitVec 64} (c : Covers [(q, 64)] M) : ∀ b, b ∈ globs [q] table.parts → ∀ y : BitVec 64, (y - b.1).toNat < b.2 → (M y).isSome = true :=
+  some_globs (B := [(q, 64)]) (by kernel_rfl) c
+
+example : globs [0#64] table.parts ≠ [(0#64, 32)] := by decide
+
+def mixed (code : String) (args : List String) : Option Contract := (OutRow.reqOf s!"fn f w {args.length} {" ".intercalate args} 0 {code}").bind fun r =>
+  match A64Run.OutPlan.planO (OutRow.askOf r []) with
+    | .ok l => match shapeOf "f" r.args [] l true with
+      | .ok s => some s.contract
+      | .error _ => none
+    | .error _ => none
+
+#guard mixed "b9400000 d65f03c0" ["d", "p4@3", "d", "w"] == some (ofLens "f" [.x, .w] true false [⟨.arg 0, .mul (.lit 4) (.arg 1)⟩])
+#guard mixed "b9400020 d65f03c0" ["w", "d", "p4*2"] == some (ofLens "f" [.w, .x] true false [⟨.arg 1, .lit 8⟩])
+#guard mixed "b9400000 d65f03c0" ["p4", "d"] == none
+#guard mixed "b9400000 d65f03c0" ["d", "p4@0"] == none
+#guard mixed "b9400000 d65f03c0" ["p4*1", "p4@0"] == none
+
+#guard (formed "fn f w 1 B:0:16:-:1 1 !g 94000000 d65f03c0").map (fun r => (r.args.map (·.size), r.forms.length, (onlyNull r).map (·.1))) == some ([1], 1, some 0)
+#guard (formed "fn f w 2 B:4:0:1:1 w 1 !g 94000000 d65f03c0").map (fun r => (filledIn r).args.map (·.cnt)) == some [.arg 1, .none]
+#guard (formed "fn f w 2 B:4:0:1s:1 w 1 !g 94000000 d65f03c0").isNone
+#guard (formed "fn f w 2 B:4:8:1:1 w 1 !g 94000000 d65f03c0").isNone
+#guard (formed "fn f w 1 B:0:16:-:1 1 !free 94000000 d65f03c0").isNone
+#guard (formed "fn f w 1 B:0:16:-:0 0 d65f03c0").isNone
+#guard (OutRow.reqOf "fn f w 1 B:0:16:-:1 0 d65f03c0").isNone
 
 end A64Safe.Pass.Test

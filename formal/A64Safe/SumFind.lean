@@ -251,11 +251,14 @@ abbrev Reach2 := Lin × Lin
 structure Term where
   pos : Lin
   neg : Lin := ⟨[], 0⟩
+  ring : Nat := 0
   deriving DecidableEq, Repr, Inhabited
 
-def Term.val (c : Cx) (as : Array Val) (t : Term) : Nat := t.pos.val c as - t.neg.val c as
+def Term.val (c : Cx) (as : Array Val) (t : Term) : Nat :=
+  let v := t.pos.val c as - t.neg.val c as
+  if t.ring == 0 then v else min v (t.ring - v)
 
-def fixedT (n : Nat) : Term := ⟨⟨[], n⟩, ⟨[], 0⟩⟩
+def fixedT (n : Nat) : Term := { pos := ⟨[], n⟩ }
 
 structure Sketch where
   l : OLifted
@@ -264,6 +267,7 @@ structure Sketch where
   spans : Array (List Reach2)
   rank : Array (List Term)
   lits : List Nat := []
+  firm : Bool := false
 
 def spanOn (size : Nat) (c : Cx) (as : Array Val) (l : List Reach2) : Bank :=
   l.foldl (fun b (lo, hi) =>
@@ -397,6 +401,42 @@ def moreFacts (lits : List Nat) (args : List Arg) (atoms : Array Atom) (ss : Arr
         let d := low (zip x y fun a b => b - a)
         if d ≥ 0 && d ≤ 8 then out := out ++ [.le ⟨one' a, d.toNat⟩ ⟨one' b, 0⟩]
   return out.eraseDups
+
+def argued (lits : List Nat) (m : Nat) : Bool := m ≤ 1 || lits.contains m || [8, 16, 31, 32, 63, 64].any fun k => m + 1 == 2 ^ k || m + 2 == 2 ^ k
+
+def twos (m : Nat) : Bool := m != 0 && m &&& (m - 1) == 0
+
+def lessened (d : Nat) : Nat := (List.range 7).foldl (fun a k => if 2 ^ k ≤ d then 2 ^ k else a) 0
+
+def firmly (lits : List Nat) (ss : Array (Cx × Array Val)) (f : Fact) : List Fact := match f with
+  | .le ⟨t :: ts, c⟩ ⟨[], m⟩ =>
+    if argued lits m || (c ≤ m && argued lits (m - c)) || (twos (m + 1) && ss.any fun (e, as) => (Lin.mk (t :: ts) c).val e as == m) then [f] else []
+  | .le ⟨[], m⟩ ⟨t :: ts, c⟩ => if m ≤ 2 || lits.contains m || twos m then [f] else [.le ⟨[], 1⟩ ⟨t :: ts, c⟩]
+  | .le ⟨t :: ts, d⟩ r =>
+    let vs := ss.map fun (e, as) => ((Lin.mk (t :: ts) d).val e as, r.val e as)
+    let top := vs.foldl (fun m p => max m p.2) 0
+    let tight := ((vs.filter fun p => p.1 == p.2).map (·.2)).toList.eraseDups
+    if 1 < tight.length || vs.isEmpty || vs.all (·.2 == top) then [.le ⟨t :: ts, d⟩ r, .le ⟨t :: ts, lessened d⟩ r].eraseDups
+    else if tight == [top] then [] else if d == 1 then [f, .le ⟨t :: ts, 0⟩ r] else [.le ⟨t :: ts, 0⟩ r]
+  | f => [f]
+
+def flagged (lits : List Nat) (atoms : Array Atom) (ss : Array (Cx × Array Val)) : List Fact := Id.run do
+  if ss.size < 6 then return []
+  let pars := (atoms.toList.filter fun a => match a with | .par _ => true | _ => false).map fun a => (a, ss.map fun (c, as) => a.val c as)
+  let most (l : Array Nat) : Nat := l.foldl max 0
+  let mut out : List Fact := []
+  for (a, x) in pars do
+    let m := ringOf ss a
+    if most x ≤ m - 2 then out := out ++ [.le ⟨one' a, 0⟩ ⟨[], m - 2⟩]
+    if most x == 1 && x.contains 0 then
+      for (b, y) in pars do
+        if a != b then
+          let on (v : Nat) : Nat := most (((x.zip y).filter fun p => p.1 == v).map (·.2))
+          let (m0, m1) := (on 0, on 1)
+          if max m0 m1 ≤ 2 ^ 20 && (lits.contains m0 || lits.contains m1) then
+            if m1 < m0 then out := out ++ [.le ⟨[(1, b), (m0 - m1, a)], 0⟩ ⟨[], m0⟩]
+            else if m0 < m1 then out := out ++ [.le ⟨one' b, 0⟩ ⟨[(m1 - m0, a)], m0⟩]
+  return out
 
 structure Verd where
   broke : List (Why × Nat) := []
@@ -547,7 +587,8 @@ def trialS (k : Sketch) (h : Nat) (fs : List Fact) (outs : List Fact := []) : R 
   match r.x with
   | .jump h' as' _ =>
     let as' := as'.toArray
-    let lost := (k.s.facts[h']!.filter fun f => !f.holds c as').map fun f => (h', f, weaker c as' f)
+    let soft (f : Fact) : Option Fact := (weaker c as' f).bind fun g => if k.firm then (firmly k.lits #[] g).head? else some g
+    let lost := (k.s.facts[h']!.filter fun f => !f.holds c as').map fun f => (h', f, soft f)
     let dry := (k.spans[h']!.filter fun (lo, hi) =>
       let a := lo.val c as'
       let e := hi.val c as'
@@ -592,7 +633,7 @@ def termsFor (args : List Arg) (atoms : Array Atom) (pool : Array (Cx × Array V
   let raw := (List.range atoms.size).map Atom.par
   let sizes := (1 :: args.map (·.size)).filter (· > 0) |>.eraseDups
   let moves (l : Lin) : Bool := l.ts.any fun (_, a) => pars.contains a
-  let mut out : List Term := []
+  let mut out : List (Lin × Lin) := []
   for a in pars do out := out ++ [⟨⟨one' a, 0⟩, ⟨[], 0⟩⟩]
   for f in facts do
     if let .le l r := f then
@@ -618,7 +659,10 @@ def termsFor (args : List Arg) (atoms : Array Atom) (pool : Array (Cx × Array V
     if !pars.contains i then
       if let .par i := i then out := out ++ [⟨⟨[(1, .neg i)], 0⟩, ⟨[], 0⟩⟩, ⟨⟨[(1, .par i)], 0⟩, ⟨[], 0⟩⟩]
     else if let .par i := i then out := out ++ [⟨⟨[(1, .neg i)], 0⟩, ⟨[], 0⟩⟩]
-  return out.eraseDups
+  let turned := raw.filterMap fun i =>
+    let m := ringOf pool i
+    if pool.any (fun (c, as) => m ≤ 2 * i.val c as) then some { pos := ⟨one' i, 0⟩, ring := m } else none
+  return (out.map fun (p, n) => { pos := p, neg := n }).eraseDups ++ turned
 
 structure Climb where
   hops : Array (Array Hop)
@@ -742,18 +786,18 @@ def capOf : Fact → Option (Bool × Nat)
   | .le ⟨[], m⟩ ⟨_ :: _, _⟩ => some (false, m)
   | _ => none
 
-def thin (k : Sketch) (tries : Nat) : R Sketch := do
+def thin (k : Sketch) (tries : Nat) (held : List (Nat × Fact) := []) : R Sketch := do
   let mut k := k
   let hs := List.range k.bs.size
   let count := (k.s.facts.toList.map List.length).foldl (· + ·) 1
   let tries := max 90 (min tries (tries * 50 / count))
   for m in (k.s.facts.toList.flatten.filterMap capOf).eraseDups do
-    k := ← attempt 9 k (hs.flatMap fun h => (k.s.facts[h]!.filter fun f => capOf f == some m).map fun f => (h, f)) tries
+    k := ← attempt 9 k (hs.flatMap fun h => (k.s.facts[h]!.filter fun f => capOf f == some m && !held.contains (h, f)).map fun f => (h, f)) tries
   for _ in [0:2] do
     for h in hs do
       for r in [1:8] do
         for f in k.s.facts[h]! do
-          if rank f == r && k.s.facts[h]!.contains f then
+          if rank f == r && k.s.facts[h]!.contains f && !held.contains (h, f) then
             k := ← attempt 9 k [(h, f)] tries
   return k
 
@@ -767,6 +811,7 @@ def reasonOf (y : Why) : String × String := match y with
   | .shift => ("shift", "a relation that keeps the shift amount below the width")
   | .raw => ("unwritten", "a proof that these bytes of the own frame were written")
   | .wild => ("frame", "a relation that keeps the index inside the own frame area")
+  | .cross => ("crosses", "a relation that keeps the index inside the place of its variable")
   | _ => ("callee", "a proof that no trap and no unknown callee is reached")
 
 def beaten (fs : List Fact) (f : Fact) : Bool := match f with
@@ -780,6 +825,19 @@ def beaten (fs : List Fact) (f : Fact) : Bool := match f with
     | _ => false)
   | _ => false
 
+def grown (k : Sketch) (ss : Array (Array (Cx × Array Val))) : List (Nat × Fact) := (List.range k.bs.size).flatMap fun h =>
+  (((k.rank[h]!.flatMap fun t => t.neg.ts).filterMap fun (_, a) => match a with
+    | .par _ =>
+      let m := ringOf ss[h]! a
+      if ss[h]!.all fun (c, as) => a.val c as ≤ m - 2 then some (h, Fact.le ⟨one' a, 0⟩ ⟨[], m - 2⟩) else none
+    | _ => none).eraseDups)
+
+def raisedS (k : Sketch) (held : List (Nat × Fact)) : Sketch :=
+  { k with s := { k.s with facts := held.foldl (fun fs (h, f) => fs.modify h fun l =>
+      (l.filter fun g => match f, g with
+        | .le a ⟨[], m⟩, .le b ⟨[], n⟩ => !(a == b && 2 * n == m)
+        | _, _ => true) ++ (if l.contains f then [] else [f])) k.s.facts } }
+
 def halt (k : Sketch) (tries : Nat) : R (Option Nat) := do
   for h in List.range k.bs.size do
     for _ in [0:tries] do
@@ -787,17 +845,19 @@ def halt (k : Sketch) (tries : Nat) : R (Option Nat) := do
         if let some (g, _) := t.stay then return some g
   return none
 
-def study2 (l : OLifted) (bs : Array SBlk) (args : List Arg) (t : Tour) : R Sum1 := do
+def study2 (l : OLifted) (bs : Array SBlk) (args : List Arg) (t : Tour) (firm : Bool := false) : R Sum1 := do
   let nb := bs.size
   let np (h : Nat) := (l.o.u.heads[h]?.map (·.params.length)).getD 0
   let hs := (List.range nb).toArray
-  let lits := ((bs.toList.flatMap litsB).flatMap fun m => [m - 1, m, m + 1]).eraseDups.take 24
+  let lits := ((bs.toList.flatMap litsB).flatMap fun m => [m - 1, m, m + 1]).eraseDups.take (if firm then 60 else 24)
   let atoms := hs.map fun h => ((List.range (np h)).map (atomOf args t.seen.heads[h]!)).toArray
   let facts := hs.map fun h => if h == 0 then [] else
-    (guess args (np h) t.seen.heads[h]! ++ moreFacts lits args atoms[h]! t.seen.heads[h]! ++ wraps args atoms[h]! t.seen.heads[h]!).eraseDups
+    let ss := t.seen.heads[h]!
+    let all := (guess args (np h) ss ++ moreFacts lits args atoms[h]! ss ++ wraps args atoms[h]! ss).eraseDups
+    if firm then (all.flatMap (firmly lits ss) ++ flagged lits atoms[h]! ss).eraseDups else all
   let s : Study := ⟨l, args, t.seen.heads, atoms, facts, [], marksOf l.o.u.code⟩
   let spans := hs.map fun h => if h == 0 then [] else spansOf args atoms[h]! t.banks[h]!
-  let k0 ← settleFacts ⟨l, bs, s, spans, hs.map fun _ => [], lits⟩ 20 600
+  let k0 ← settleFacts ⟨l, bs, s, spans, hs.map fun _ => [], lits, firm⟩ 20 600
   let k0 := { k0 with s := { k0.s with facts := k0.s.facts.map fun fs => fs.filter fun f => !beaten fs f } }
   let mut broke : List (Why × Nat) := []
   let mut out : List Nat := []
@@ -809,7 +869,7 @@ def study2 (l : OLifted) (bs : Array SBlk) (args : List Arg) (t : Tour) : R Sum1
   let next (h : Nat) : List Nat := heirs bs[h]!
   let tops := ((hs.toList.flatMap fun h => atoms[h]!.toList.filterMap fun a =>
     let hi : Nat := t.seen.heads[h]!.foldl (fun (m : Nat) (c, as) => max m (a.val c as)) 0
-    if hi ≤ 2 ^ 20 then some hi else none).eraseDups.toArray.qsort (· < ·)).toList
+    if hi ≤ 2 ^ 20 && (!firm || argued lits hi) then some hi else none).eraseDups.toArray.qsort (· < ·)).toList
   let mut climb : Climb := Climb.ready { hops := t.hops, nb := nb, terms := hs.map fun h => (termsFor args atoms[h]! t.seen.heads[h]! k0.s.facts[h]! tops).toArray, skip := [] }
   let mut got : List Sketch := []
   let mut wide : Option Sketch := none
@@ -822,7 +882,14 @@ def study2 (l : OLifted) (bs : Array SBlk) (args : List Arg) (t : Tour) : R Sum1
         let steps (h : Nat) := ((r.lookup h).getD []).filter fun t => !(t.pos.ts.isEmpty && t.neg.ts.isEmpty)
         let k := { k0 with rank := padded r nb }
         let mut stay ← halt k 900
-        if stay.isNone then
+        if firm && stay.isNone then
+          let held := grown k t.seen.heads
+          let k2 := raisedS k held
+          stay ← halt k2 1500
+          if stay.isNone then
+            let k3 ← thin k2 700 held
+            got := (if (← halt k3 2500).isNone then [k3] else []) ++ [k2]
+        else if stay.isNone then
           let k' ← thin k 700
           stay ← halt k' 2500
           if stay.isNone then

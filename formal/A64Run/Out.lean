@@ -361,7 +361,7 @@ def movesA (z : Zone) (pc : Nat) (st : St) (a : Atom) : Option (St × List Move)
   | .ld mw rt rn => movesOf z pc st (.ldr mw rt (.unsignedOff rn 0))
   | .st mw rt rn => movesOf z pc st (.str mw rt (.unsignedOff rn 0))
   | .stx mw rs rt rn =>
-    if rn = 31#5 ∨ rs = 31#5 then none else
+    if rn = 31#5 then none else
       (rdE st rn .x).bind fun a => (rvE mw.toWidth (rvOf st rt mw.toWidth)).bind fun v =>
         let st' := got { st with n := st.n + 1 } rs .x
         if noPage st' then

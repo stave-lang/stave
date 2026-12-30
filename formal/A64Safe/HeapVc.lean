@@ -209,6 +209,28 @@ def SpansH (E1 : Env1) (A : Nat) (N : Blocks1) (Z : List (BitVec 64)) (ρ : Env)
     | true => wipeP E1 L Z ρ vs p (fun L' => SpansH E1 A N Z ρ vs k t hs L') nt how
   | _ :: _, [], _ => False
 
+def parted : Note → Note → Bool
+  | .new _, .buf _ | .buf _, .new _ | .new _, .obj _ _ _ | .obj _ _ _, .new _ | .new _, .far _ _ _ | .far _ _ _, .new _ => true
+  | .buf _, .obj _ _ _ | .obj _ _ _, .buf _ | .far _ _ _, .obj _ _ _ | .obj _ _ _, .far _ _ _ => true
+  | .obj t _ _, .obj u _ _ => t != u
+  | _, _ => false
+
+def partedAt (hs : List (Note × Keep)) (i j : Nat) : Bool := match hs[i]?, hs[j]? with
+  | some (a, _), some (b, _) => parted a b
+  | _, _ => false
+
+def PairH (vs : List Got) (ps : List Span) (i j : Nat) : Prop := match ps[i]?, ps[j]? with
+  | some p, some q => match argAt vs p.at_, argAt vs q.at_ with
+    | .val (.x _), .val (.x _) => AskP vs [] p fun a n => AskP vs [] q fun b m => m ≤ (a - b).toNat ∧ n ≤ (b - a).toNat
+    | _, _ => True
+  | _, _ => True
+
+def ApartH (vs : List Got) (ps : List Span) (hs : List (Note × Keep)) : List (Nat × Nat) → Prop
+  | [] => True
+  | (i, j) :: t => (match partedAt hs i j with
+    | true => True
+    | false => PairH vs ps i j) ∧ ApartH vs ps hs t
+
 def noHeap (S : List Shape) : Bool := S.all fun s => !s.heap
 
 def still (S : List Shape) : Bool := S.all fun s => !s.heap && !s.loose
@@ -238,12 +260,12 @@ def BackH (D : Deal) (vs : List Got) (N : Blocks1) (k : BitVec 64 → BitVec 64 
 def DealH (E1 : Env1) (L A : Nat) (N : Blocks1) (Z : List (BitVec 64)) (ρ : Env) (D : Deal) (vs : List Got) (hs : List (Note × Keep))
     (k : BitVec 64 → BitVec 64 → Nat → Nat → Blocks1 → List (Note × Keep) → Prop) : Prop :=
   match fitD D vs, D.strs, D.cells with
-  | true, [], [] => SpansH E1 A N Z ρ vs (fun hs L => ClearP vs [] D.spans D.apart ∧
+  | true, [], [] => SpansH E1 A N Z ρ vs (fun hs' L => ApartH vs D.spans hs D.apart ∧
       FreeH E1 L A N D vs (fun hs L A N => match D.gone with
         | true => True
         | false => match D.tidy with
           | true => BackH D vs N fun v d N => k v d L A N hs
-          | false => BackH D vs N fun v d N => k v d 0 A N hs) hs) D.spans hs L
+          | false => BackH D vs N fun v d N => k v d 0 A N hs) hs') D.spans hs L
   | _, _, _ => False
 
 def trapB {n : Nat} (o : Bin) (a b : BitVec n) (k : Prop) : Prop :=

@@ -14,19 +14,29 @@ def highest : Nat := 2 ^ 52
 
 def hushed (l : OLifted) : OLifted := { l with blocks := hush l.blocks }
 
-def quietT (f : String) (l : OLifted) (g : Got) (pre : A64Safe.Ask) (L : List Want) (ws : List Width) : String :=
+def likeT (f kind : String) (g : Got) : String :=
+  let one := s!"(A64Safe.Chk.{kind}_once {f}.fits rfl)"
+  let two := s!"(A64Safe.Chk.{kind}_copy {f}.same)"
+  if g.ns.isEmpty then two else if g.tw.isEmpty then one else s!"({two}.trans {one})"
+
+def checksT (f : String) (l : OLifted) (g : Got) (pre : A64Safe.Ask) (L : List Want) : String :=
   let ns := ls toString g.ns
   let once_ := if g.ns.isEmpty then s!"{f}.blocks" else s!"(A64Safe.Chk.onces {ns} {f}.blocks)"
   let all := if g.tw.isEmpty then once_ else s!"(A64Safe.Chk.clone {f}.twins {once_})"
-  let one := s!"(A64Safe.Chk.like_once {f}.fits rfl)"
-  let two := s!"(A64Safe.Chk.like_copy {f}.same)"
-  let like := if g.ns.isEmpty then two else if g.tw.isEmpty then one else s!"({two}.trans {one})"
-  let end_ := if g.ns.isEmpty && g.tw.isEmpty then "quiet_of" else s!"quiet_like {like}"
   s!"def {f}.checks : A64Safe.Cfg :=\n  {cfgT g.cfg}\n\n" ++
   (if g.ns.isEmpty then "" else s!"theorem {f}.fits : A64Safe.Chk.fitting {ns} {f}.blocks = true := by kernel_rfl\n\n") ++
   (if g.tw.isEmpty then "" else s!"def {f}.twins : List (Nat × List Nat) := {twinT g.tw}\n\ntheorem {f}.same : A64Safe.Chk.copies {f}.twins {once_} = true := by kernel_rfl\n\n") ++
-  cleanT f "checks" g l.o.u.size all pre L ++
+  cleanT f "checks" g l.o.u.size all pre L
+
+def quietT (f : String) (l : OLifted) (g : Got) (pre : A64Safe.Ask) (L : List Want) (ws : List Width) : String :=
+  let end_ := if g.ns.isEmpty && g.tw.isEmpty then "quiet_of" else s!"quiet_like {likeT f "like" g}"
+  checksT f l g pre L ++
   s!"theorem {f}.quiet : A64Safe.Chk.Quiet {f}.fn.u.sig.ret {f}.blocks {ls wT ws} {askT pre} {ls wantT L} :=\n  A64Safe.Chk.{end_} {f}.clean rfl (by kernel_rfl)\n\n"
+
+def silentT (f : String) (l : OLifted) (g : Got) (pre : A64Safe.Ask) (L : List Want) (ws : List Width) : String :=
+  let like := if g.ns.isEmpty && g.tw.isEmpty then "A64Safe.Chk.alike_same" else likeT f "alike" g
+  checksT f l g pre L ++
+  s!"theorem {f}.silent : A64Safe.Chk.Silent {f}.fn.u.sig.ret {f}.blocks {ls wT ws} {askT pre} {ls wantT L} :=\n  A64Safe.Chk.silent_like {like} {f}.clean rfl (by kernel_rfl)\n\n"
 
 def cut2 (s a : String) : Option (String × String) := match s.splitOn a with
   | [x, y] => some (x, y)
@@ -55,6 +65,22 @@ def calmT (f : String) (l : OLifted) (g : Got) (pre : A64Safe.Ask) (L : List Wan
 def needs : String := "; no check of the compiler is reached; each pointer is not null, aligned for its type, and lies with all its bytes in the lower 2 ^ 52 addresses [assume buffers addresses]"
 
 def silentOk (l : OLifted) (P : List Nat) : Bool := (trapsOf l.blocks).all P.contains
+
+def freshAt (l : OLifted) : List Nat := l.blocks.flatMap fun b => b.moves.filterMap fun m => match m with
+  | .deal pc _ D _ _ => match D.back with
+    | .fresh _ => if ["malloc", "calloc"].contains D.name then some pc else none
+    | _ => none
+  | _ => none
+
+def hushOf (p l : String) : Except String HeapRow.Hushed := do
+  let some (r, o) := HeapRow.liftedOf l | throw "not lifted"
+  let brks := trapsOf o.blocks
+  if brks.isEmpty then throw "no check of the compiler"
+  let pre := preOf p
+  let L := (wantsOf p).filter fun x => !x.a && (freshAt o).contains x.pc
+  let g := studyC pre L o brks
+  if !silentOk o g.P then throw "no proof that the checks of the compiler are not reached"
+  return ⟨silentT r.name o g pre L (r.args.map (·.wd) ++ r.globs.map fun _ => Width.x), askT pre, ls wantT L⟩
 
 structure Told where
   rows : List String
@@ -120,7 +146,7 @@ def ordinary (why : String) (r0 : Req) : Option Told :=
     let (v, acc) := study1 r l
     some ⟨shiftRows r ++ acc ++ [reworded deepText why v.row], v.lean, v.more, v.facts⟩
 
-def patience : Nat := 140
+def patienceOf (limit : Option String) : Nat := min 140 (((limit.bind (·.toNat?)).getD 60) * 2 / 5)
 
 def waited {α : Type} (secs : Nat) (f : Unit → Except String α) : IO (Except String α) := do
   let t := Task.spawn (prio := .dedicated) f
@@ -135,7 +161,10 @@ def writeC (last : IO.Ref String) (out : String) (facts : Bool) (l : String) : I
     return some ""
   let p ← last.get
   last.set ""
-  if HeapRow.isMine l then HeapRow.writeMine out facts l
+  let patience := patienceOf (← IO.getEnv "A64_BLOCK_LIMIT")
+  if HeapRow.isMine l then
+    let hushed ← if p == "" then pure none else (·.toOption) <$> waited patience fun _ => hushOf p l
+    HeapRow.writeMine out facts l hushed
   else
     if p == "" then return none
     match reqOf l with

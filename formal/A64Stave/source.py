@@ -2,19 +2,28 @@ import bisect, hashlib, os, re
 
 TOKEN = re.compile(r'''(?P<skip>\s+|//[^\n]*|/\*.*?\*/|\\\n)|(?P<text>"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(?P<name>[A-Za-z_]\w*)|(?P<num>\.?\d(?:[eEpP][+-]|[\w.])*)|(?P<op><<=|>>=|\.\.\.|->|\+\+|--|<=|>=|==|!=|&&|\|\||<<|>>|[-+*/%&|^]=|\#\#|.)''', re.S)
 DIRECTIVE = re.compile(r'^[ \t]*#(?:[^\n\\]|\\.|\\\n)*', re.M)
+CXX = re.compile(r'[ \t]*#[ \t]*(?:ifdef[ \t]+__cplusplus|if[ \t]+defined[ \t]*(?:[ \t]__cplusplus|\([ \t]*__cplusplus[ \t]*\)))[ \t]*')
+ENDIF = re.compile(r'[ \t]*#[ \t]*endif[ \t]*')
 DEFINE = re.compile(r'\s*#\s*define\s+([A-Za-z_]\w*)(\([^)]*\))?(.*)', re.S)
 KEYWORDS = set('auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed static struct switch typedef union '
                'unsigned void volatile while _Alignas _Alignof _Atomic _Bool _Noreturn _Static_assert __inline __inline__ __restrict __restrict__ __volatile__ __const __signed__ '
                'bool true false NULL size_t ssize_t ptrdiff_t intptr_t uintptr_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t __int128'.split())
+PLAIN = set('break case continue default do else for goto if return sizeof switch while true false NULL'.split())
 INLINE = re.compile(r'__builtin_|__atomic_|__sync_|_?_?(?:mem|str|stp|wmem|wcs|b(?:copy|zero|cmp))')
 COPIES = {p + n for p in ('', '__builtin_') for n in ('memcpy', 'memmove', 'memset')}
+ATOMIC = re.compile(r'__atomic_(?:(load|store|exchange|compare_exchange)(_n)?|fetch_(?:add|sub|and|or|xor|nand)|(?:add|sub|and|or|xor|nand)_fetch)')
+AIMED = {'load': 2, 'store': 2, 'exchange': 3, 'compare_exchange': 3, 'compare_exchange_n': 2}
 SCALAR = re.compile(r'__builtin_(?:(?:ctz|clz|clrsb|popcount|parity|ffs)(?:l|ll)?|bswap(?:16|32|64))')
 NUMBER = re.compile(r'(0[xX][0-9a-fA-F]+|0[bB][01]+|\d+)[uUlL]*')
 LEVELS = ('|',), ('^',), ('&',), ('<<', '>>'), ('+', '-'), ('*', '/', '%')
 TOP = (1 << 31) - 1
 SAMPLES = sorted({*range(33), *((1 << k) - e for k in range(5, 32) for e in (0, 1) if (1 << k) - e <= TOP)})
 REMARK = re.compile(r"""("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|//(?:\\\n|[^\n])*|/\*.*?\*/""", re.S)
-ODD = re.compile(r'<:|:>|%:|\?\?[=(/)\'<!>-]|\bpop_macro\b')
+BENT = re.compile(r'(\\?)[ \t\r\f\v]*\r?\n')
+ODD = re.compile(r'[\w/*+\-<>=&|:%#.!^]\\\n[\w/*+\-<>=&|:%#.]|\r|\?\?[=(/)\'<!>-]|\bpop_macro\b')
+PAIR = re.compile(r'''("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(?P<bad>[<%:](?:%:%:|<:|:>|<%|%>|%:))|%:%:|<:|:>|<%|%>|%:''')
+SIGNS = {'%:%:': '##  ', '<:': '[ ', ':>': '] ', '<%': '{ ', '%>': '} ', '%:': '# '}
+ORDERS = {'__ATOMIC_' + n for n in ('RELAXED', 'CONSUME', 'ACQUIRE', 'RELEASE', 'ACQ_REL', 'SEQ_CST')}
 TUNED = re.compile(r'\b(?:__)?optimize(?:__)?\b|#\s*pragma\s+GCC\s+\w+_options')
 OPENS, CLOSES = '([{', ')]}'
 DEEP = 8
@@ -41,16 +50,27 @@ def close(toks, at):
     return None
 
 
+def linkage(plain):
+    rows, out = list(DIRECTIVE.finditer(plain)), []
+    for p, q in zip(rows, rows[1:]):
+        if CXX.fullmatch(p[0]) and ENDIF.fullmatch(q[0]):
+            words = [t[1] for t in scan(plain[p.end():q.start()])]
+            out += [(p.end(), q.start(), '}{'[len(words) > 1])] if words in (['extern', '"C"', '{'], ['}']) else []
+    named = any(re.match(r'\s*#\s*(?:define|undef)\s+__cplusplus\b', m[0]) for m in rows)
+    return [] if named or ''.join(x[2] for x in out) != '{}' * (len(out) // 2) else out
+
+
 class Source:
-    def __init__(self, text):
+    def __init__(self, text, c=False):
+        text = BENT.sub(r'\1\n', text)
         self.macros, self.types, self.values, self.sizes, self.flags, self.tops = {}, set(), {}, {}, set(), set()
         self.since, self.vague = {}, set()
-        self.torn, self.cuts, ways, deep = bool(ODD.search(text)), [], [], 0
+        self.torn, self.cuts, ways, deep = bool(ODD.search(text) or not c and re.search(r'<:|:>|<%|%>|%:', text)), [], [], 0
 
         def remark(m):
             if m[1]:
                 return m[0]
-            self.torn = self.torn or '\n' in m[0] and text[text.rfind('\n', 0, m.start()) + 1:m.start()].lstrip()[:1] == '#'
+            self.torn = self.torn or '\n' in m[0] and text[text.rfind('\n', 0, m.start()) + 1:m.start()].lstrip().startswith(('#', '%:'))
             return re.sub(r'[^\n]', ' ', m[0])
 
         def directive(m):
@@ -69,14 +89,38 @@ class Source:
                 self.macros[d[1]] = [p.strip() for p in d[2][1:-1].split(',')] if d[2] else None, [*self.macros.get(d[1], (None, []))[1], *(t[:2] for t in scan(d[3]))]
                 self.since[d[1]] = line
             return re.sub(r'[^\n]', ' ', m[0])
-        plain = REMARK.sub(remark, text)
+        plain = PAIR.sub(self.sign, REMARK.sub(remark, text))
+        links = linkage(plain) if c else []
+        for a, b, _ in links:
+            plain = plain[:a] + re.sub(r'[^\n]', ' ', plain[a:b]) + plain[b:]
         self.tuned = bool(TUNED.search(plain))
         self.toks = scan(DIRECTIVE.sub(directive, plain))
-        self.torn = self.torn or deep != 0 or self.uneven(ways) or self.pierced()
+        self.torn = self.torn or deep != 0 or self.uneven(ways) or self.pierced() or self.inner([plain.count('\n', 0, a) + 1 for a, _, _ in links])
         self.below = [(lo, hi) for (lo, inside), (hi, _) in zip(ways, ways[1:]) if inside]
         self.parts, self.part, self.heads, self.tails = [], [], set(), set()
         self.split()
         self.named()
+        self.raw, self.only = text, self if c or '__cplusplus' not in text and not self.torn else None
+
+    def sign(self, m):
+        self.torn = self.torn or bool(m['bad'])
+        return m[0] if m[1] or m['bad'] else SIGNS[m[0]]
+
+    def of_c(self):
+        self.only = self.only or Source(self.raw, True)
+        return self.only
+
+    def inner(self, lines):
+        deep, k = 0, 0
+        for kind, s, line, _ in self.toks if lines else ():
+            while k < len(lines) and lines[k] < line:
+                if deep:
+                    return True
+                k += 1
+            deep += (kind == 'op') * ((s in OPENS) - (s in CLOSES))
+            if deep < 0:
+                return True
+        return deep != 0
 
     def uneven(self, ways):
         lines = [t[2] for t in self.toks]
@@ -143,7 +187,7 @@ class Source:
         return False
 
     def named(self):
-        deep = 0
+        deep, other = 0, set()
         for k, (a, b) in enumerate(self.parts):
             seg, flat = self.toks[a:b], 0
             for t in seg if deep == 0 else ():
@@ -154,15 +198,44 @@ class Source:
             if seg and seg[0][1] == 'typedef':
                 self.types.update(t[1] for t in seg if t[0] == 'name')
                 if len(seg) > 2 and all(t[0] == 'name' for t in seg) and (size := basic([t[1] for t in seg[1:-1]])):
-                    twice = self.sizes.get(seg[-1][1], size) != size or any(lo < seg[0][2] < hi for lo, hi in self.below)
+                    twice = self.sizes.get(seg[-1][1], size) != size or seg[-1][1] in other or any(lo < seg[0][2] < hi for lo, hi in self.below)
                     self.sizes[seg[-1][1]] = 0 if twice else size
                     self.flags |= {seg[-1][1]} if twice or {t[1] for t in seg} & {'_Bool', 'bool'} else set()
+                else:
+                    flat = 0
+                    for t, r in zip(seg, [*seg[1:], ('op', ';')]):
+                        flat += (t[0] == 'op') * ((t[1] in OPENS) - (t[1] in CLOSES))
+                        other |= {t[1]} if flat == 0 and t[0] == 'name' and r[0] == 'op' and r[1] != '*' else set()
+                    self.flags |= other & self.sizes.keys()
+                    self.sizes.update(dict.fromkeys(other & self.sizes.keys(), 0))
             if seg and any(t[1] in ('struct', 'union', 'enum') for t in seg):
                 self.types.update(t[1] for p, t in zip(seg, seg[1:]) if p[1] in ('struct', 'union', 'enum') and t[0] == 'name')
             if a and self.toks[a - 1][1] == '{' and any(t[1] == 'enum' for t in self.toks[max(0, a - 3):a]):
                 self.types.update(t[1] for t in seg if t[0] == 'name')
             if a and self.toks[a - 1][1] == '}':
                 self.types.update(t[1] for t in seg if t[0] == 'name' and len(seg) == 1)
+
+    def kinds(self, name):
+        out, deep = [], 0
+        for n, (a, b) in enumerate(self.parts):
+            seg, flat, at = self.toks[a:b], 0, []
+            for j, t in enumerate(seg if deep == 0 else ()):
+                flat += (t[0] == 'op') * ((t[1] in OPENS) - (t[1] in CLOSES))
+                at += [j] if flat == 0 and t[:2] == ('name', name) else []
+            deep += (self.toks[b][1] == '{') - (self.toks[b][1] == '}') if b < len(self.toks) else 0
+            if at:
+                out.append(self.kind(seg, at[0]) if len(at) == 1 and n not in self.heads else None)
+        return out
+
+    def kind(self, seg, at):
+        says = [t[1] for t in seg[:at] if t[1] not in ('static', 'extern', 'const', 'volatile', '_Atomic')]
+        if any(n in self.macros or n in self.vague for n in [seg[at][1], *says]):
+            return None
+        size, j = self.sizes.get(says[0]) if len(says) == 1 and says[0] in self.sizes else basic(says) if says and set(says) <= KEYWORDS - PLAIN else None, at + 1
+        kind = ('scalar', size) if size else None
+        while kind and j < len(seg) and seg[j][1] == '[':
+            kind, j = ('array', 0, kind), (close(seg, j) or len(seg)) + 1
+        return kind if j == len(seg) or seg[j][1] == '=' else None
 
     def around(self, line, col):
         toks = self.toks
@@ -278,15 +351,15 @@ def load(path, digest, beside=None):
         with open(path, 'rb') as f:
             data = f.read()
         same = hashlib.md5(data).digest() == digest if digest else beside is None or os.path.getmtime(path) <= os.path.getmtime(beside)
-        return Source(data.decode()) if same else None
-    except (OSError, UnicodeDecodeError):
+        return Source(data.removeprefix(b'\xef\xbb\xbf').decode('latin-1')) if same else None
+    except OSError:
         return None
 
 
 class Said:
     def __init__(self):
         self.names, self.bad, self.wild, self.through, self.loose, self.past = set(), [], '', False, set(), []
-        self.asked, self.open, self.exact, self.marks, self.hits = {}, set(), [], set(), []
+        self.asked, self.open, self.exact, self.marks, self.hits, self.every = {}, set(), [], set(), [], []
 
     def stop(self, why):
         self.wild = self.wild or why
@@ -574,6 +647,65 @@ def index(toks, world):
     return 'var' if len(free) == 1 or free and len(set(free)) == len(free) else None
 
 
+def settles(toks, world, source):
+    kinds = [('to', a) if (a := getattr(r, 'aim', None)) else r.type for r in owned(world).get(toks[0][1], [])] if toks[0][1] in world.vars else source.kinds(toks[0][1])
+    out = set()
+    for kind in kinds:
+        j = 1
+        while kind and j < len(toks):
+            s, to = toks[j][1], kind[0] == 'to'
+            if s == '[' and kind[0] in ('array', 'to') and (end := close(toks, j)):
+                kind, j = kind[1 if to else 2], end + 1
+            elif s in ('.', '->') and j + 1 < len(toks) and to == (s == '->') and (kind := kind[1] if to else kind)[0] == 'struct' and toks[j + 1][1] in kind[2]:
+                kind, j = kind[2][toks[j + 1][1]][1], j + 2
+            else:
+                kind = None
+        out.add(None if not kind or kind[0] == 'array' else 8 if kind[0] == 'to' else width(kind))
+    return out.pop() if len(out) == 1 else None
+
+
+def atomics(toks, world, source):
+    k = 0
+    while k < len(toks):
+        m, end = toks[k][0] == 'name' and ATOMIC.fullmatch(toks[k][1]), close(toks, k + 1) if k + 1 < len(toks) and toks[k + 1][1] == '(' else None
+        if m and end and toks[k][1] not in world.vars and not (k and toks[k - 1][1] in ('.', '->')):
+            args, sizes = parts(toks[k + 2:end]), []
+            for j, a in enumerate(args[:AIMED.get((m[1] or '') + (m[2] or ''), 1)]):
+                held = len(a) > 1 and a[0][1] == '&' and a[1][0] == 'name'
+                star = len(a) == 1 and a[0][0] == 'name' and a[0][1] in world.vars
+                name = a[held][1] if held or star else None
+                sizes.append(settles(a[1:] if held else [a[0], ('op', '['), ('num', '0'), ('op', ']')], world, source) if name and name not in world.arrays and not world.outer.get(name) else None)
+                args[j] = a[1:] if held else [('op', '*', *t[2:]) for t in a[:1]] + a
+            if None not in sizes and all(n >= sizes[0] for n in sizes):
+                inner = [t for a in args for t in [*a, ('op', ',', *toks[end][2:])]][:-1]
+                toks = [*toks[:k], toks[k + 1], *inner, *toks[end:]]
+        k += 1
+    return toks
+
+
+def changed(toks):
+    for k, (_, s, *_) in enumerate(toks):
+        before, after = toks[k - 1][:2] if k else ('', ''), toks[k + 1][:2] if k + 1 < len(toks) else ('', '')
+        if s in ('++', '--') and not (before[0] == 'name' and before[1] not in PLAIN or before[1] in (')', ']')):
+            j = k + 1 + (after[1] == '*')
+            name = j < len(toks) and toks[j][0] == 'name' and toks[j][1]
+            then = toks[j + 1][1] if j + 1 < len(toks) else ''
+            if not name or then in ('.', '->', '(') or after[1] == '*' and then == '[':
+                yield None
+            elif after[1] == '*' or then == '[':
+                yield name
+        elif s in ('++', '--') or len(s) > 1 and s[-1] == '=' and s not in ('==', '!=', '<=', '>='):
+            j = k - 1
+            while j >= 0 and toks[j][1] == ']':
+                j = opener(toks, j) - 1
+            name = j >= 0 and toks[j][0] == 'name' and toks[j][1]
+            first = toks[j - 1][1] if j > 0 else ''
+            if not name or first in ('.', '->') or first == '*' and j < k - 1:
+                yield None
+            elif j < k - 1 or first == '*' and s not in ('++', '--'):
+                yield name
+
+
 def read(source, segs, world, calls):
     out = Said()
     view = world if callable(world) else lambda n: world
@@ -588,7 +720,12 @@ def read(source, segs, world, calls):
         if plain is None:
             out.stop('a macro that is not read')
             continue
-        walk(strip(plain, out, view(n), source), view(n), out, source)
+        plain, seen = strip(atomics(plain, view(n), source), out, view(n), source), len(out.every)
+        walk(plain, view(n), out, source)
+        for name in changed(plain):
+            here = view(n)
+            aims = [frozenset([name]) if name in here.arrays else here.outer.get(name)] if name else set(out.every[seen:])
+            out.every += [x for x in aims if x in out.every[seen:]]
     for s in sorted(out.open):
         if out.asked[s] > calls.get(s, 0):
             out.stop(f'{s} may be part of the code')
@@ -755,8 +892,21 @@ def copied(toks, k, world, out, source):
     return end + 1
 
 
+def declared(toks, world, source):
+    a, b = (t[:2] for t in [*toks[:2], ('', ''), ('', '')][:2])
+    kind = a[1] in KEYWORDS - PLAIN or a[1] in source.sizes
+    if a[0] != 'name' or a[1] in world.vars or not (kind and b[1] == '*' or b[0] == 'name' and b[1] not in PLAIN and (kind or a[1] in source.types or a[1] in world.known)):
+        return set()
+    out, deep = set(), 0
+    for k, t in enumerate(toks):
+        deep += (t[0] == 'op') * ((t[1] in OPENS) - (t[1] in CLOSES))
+        if deep == 0 and t[1] == '*' and (toks[k - 1][1] == ',' or k - 1 in out):
+            out.add(k)
+    return out
+
+
 def walk(toks, world, out, source):
-    k = 0
+    k, names = 0, declared(toks, world, source)
     while k < len(toks):
         kind, s = toks[k][:2]
         before, after = toks[k - 1] if k else ('op', '', 0, 0), toks[k + 1] if k + 1 < len(toks) else ('op', '', 0, 0)
@@ -769,7 +919,7 @@ def walk(toks, world, out, source):
                 out.stop('a part of a value without a name')
             if s == '->' or s == '[':
                 lent(toks, k - 1, world, out)
-            if s == '*' and unary(toks, k, world):
+            if s == '*' and k not in names and unary(toks, k, world):
                 j = k + 1
                 while j < len(toks) and toks[j][1] in ('(', '++', '--'):
                     j += 1
@@ -799,7 +949,7 @@ def walk(toks, world, out, source):
                 out.open.add(call)
             elif s not in world.known and s not in source.tops:
                 out.stop(f'{s} is not known')
-        elif not (s in KEYWORDS or s in world.vars or s in world.known or s in source.types or s in source.tops or s in world.values or after[1] == ':' or s == 'sizeof'):
+        elif not (s in KEYWORDS or s in ORDERS or s in world.vars or s in world.known or s in source.types or s in source.tops or s in world.values or after[1] == ':' or s == 'sizeof'):
             out.stop(f'{s} is not known')
         k += 1
 
@@ -807,7 +957,7 @@ def walk(toks, world, out, source):
 def familiar(toks, world, source):
     for p, t, q in zip([('op', ';')] + toks, toks, toks[1:] + [('op', '')]):
         s = t[1]
-        if t[0] == 'name' and p[1] not in ('.', '->', 'goto') and not (q[1] == ':' and p[1] in (';', '{', '}', ':')) and not (s in KEYWORDS or s in world.vars or s in world.known or s in source.types or s in source.tops or s in world.values or INLINE.match(s) or s.startswith('__attribute')):
+        if t[0] == 'name' and p[1] not in ('.', '->', 'goto') and not (q[1] == ':' and p[1] in (';', '{', '}', ':')) and not (s in KEYWORDS or s in ORDERS or s in world.vars or s in world.known or s in source.types or s in source.tops or s in world.values or INLINE.match(s) or s.startswith('__attribute')):
             return False
     return True
 
@@ -841,6 +991,7 @@ def lent(toks, k, world, out, star=False):
         out.names |= world.outer[toks[k][1]]
         out.loose |= world.outer[toks[k][1]]
         out.hits += [world.outer[toks[k][1]]] * bool(world.outer[toks[k][1]])
+        out.every += [world.outer[toks[k][1]]] * bool(world.outer[toks[k][1]])
     else:
         out.through = True
 
@@ -952,6 +1103,7 @@ def single(toks, k, world, out):
     cast = turned(toks, lo - 1, hi, world) if held else None
     if held and (after in PAST and not (cast and cast > 0 and after in ('+', '-')) or goes_on(toks, lo - 1, hi) or cast == -1 or lo > 1 and toks[lo - 2][1] == '+' or within(toks, lo - 1)):
         out.stop(f'a place counted from {name} that is not read')
+    out.every += [frozenset([name])] * (not held or bool(cast and cast > 0))
     for r, off, size, _ in ways:
         out.marks.add(name)
         whole = width(r.type) if r.type else r.size
@@ -987,7 +1139,7 @@ def mention(toks, k, world, out, source):
         while k < len(toks) and toks[k][1] == '[':
             k = (close(toks, k) or len(toks)) + 1
         return k
-    ends, inner, far = [k], [], False
+    ends, inner, far, near = [k], [], False, False
     for r in world.arrays[name]:
         j, kind, off, free, bad, slack = k, r.type, 0, False, False, False
         slips = []
@@ -1063,8 +1215,10 @@ def mention(toks, k, world, out, source):
             out.exact.append((r.place + off, r.place + off + (cast if read else width(kind[2]))))
         if free or kind[0] == 'array' or held or last != j:
             out.loose.add(name)
-        far = far or slack and (read or not held and (kind[0] != 'array' or before == '*'))
+        now = read or not held and (kind[0] != 'array' or before == '*')
+        near, far = near or now, far or slack and now
     out.hits += [frozenset([name])] * bool(far)
+    out.every += [frozenset([name])] * bool(near)
     for a, b in inner:
         walk(toks[a:b], world, out, source)
     return max(ends)

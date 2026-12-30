@@ -244,6 +244,7 @@ structure Run1 where
   dead : List (BitVec 64 × Nat) := []
   asked : Bool := false
   over : Bool := false
+  skew : Bool := false
   odd : List String := []
 
 def hitCells (S : List Shape) (o : Obj) (a : BitVec 64) (n : Nat) : List (Nat × Heap.Cell × Nat) :=
@@ -304,6 +305,8 @@ def goDeal (S : List Shape) (c : Cx1) (id pc : Nat) (D : Deal) (as : List Given)
     | _ => pure ()
   if D.gone then return (0#64, { r with over := true })
   let (v, _) ← dealValue vs [] [] D.back
+  let off ← if r.skew then below 16 else pure 0
+  let v := match D.back with | .fresh _ => if v == 0#64 || off > 8 then v else v + BitVec.ofNat 64 off | _ => v
   if let .fresh s := D.back then
     if v != 0#64 then r := { r with blks := (v, sizeN vs [] s) :: r.blks.filter (·.2 > 0) }
   if !D.tidy then return (v, { r with q := { r.q with seed := ← rnd, w := {} }, L := 0 })

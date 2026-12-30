@@ -41,6 +41,7 @@ def NoteP (ρ : Env) : Note → Prop
   | .div w b => ¬ (b.ev ρ w).toNat = 0
   | .sdiv w a b => ¬ ((a.ev ρ w).toNat = 2 ^ (w.bits - 1) ∧ (b.ev ρ w).toNat = 2 ^ w.bits - 1)
   | .shift w b => (b.ev ρ w).toNat < w.bits
+  | .cross o lo hi => lo ≤ (o.ev ρ .x).toNat ∧ (o.ev ρ .x).toNat < hi
   | c => c.ok ρ = true
 
 structure Plan where
@@ -140,7 +141,10 @@ theorem note_ok (ρ : Env) (c : Note) (h : NoteP ρ c) : c.ok ρ = true := by
       rw [Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at hx
       exact absurd hx h
   | shift w b => exact decide_eq_true h
-  | cross o lo hi => exact h
+  | cross o lo hi =>
+    show (decide (lo ≤ (o.ev ρ .x).toNat) && decide ((o.ev ρ .x).toNat < hi)) = true
+    rw [decide_eq_true h.1, decide_eq_true h.2]
+    rfl
   | near o lo hi => exact h
   | wrap o w a b => exact h
   | args as rs => exact h

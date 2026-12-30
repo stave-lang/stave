@@ -84,13 +84,62 @@ def fillN (from_ : Nat) (bound : E) : List Blk :=
 #guard fillOne (fillN 0 (.lit 8)) [[.x, .w], [.x, .w, .w]] [.x, .w] (.lit 32)
 #guard !fillOne (fillN 0 (.lit 7)) [[.x, .w], [.x, .w, .w]] [.x, .w] (.lit 32)
 #guard !fillOne (fillN 1 (.lit 8)) [[.x, .w], [.x, .w, .w]] [.x, .w] (.lit 32)
+#guard fillOne (fillN 0 (.var .w 1)) [[.x, .w], [.x, .w, .w]] [.x, .w] (.mul (.lit 4) (.arg 1))
 #guard !fillOne (fillN 1 (.var .w 1)) [[.x, .w], [.x, .w, .w]] [.x, .w] (.mul (.lit 4) (.arg 1))
+#guard !fillOne (fillN 0 (.var .w 1)) [[.x, .w], [.x, .w, .w]] [.x, .w] (.mul (.lit 8) (.arg 1))
+#guard !fillOne (fillN 0 (.bin .sub (.var .w 1) (.lit 1))) [[.x, .w], [.x, .w, .w]] [.x, .w] (.mul (.lit 4) (.arg 1))
+
+def fillLeft (stop : Bool) (pace last : Nat) : List Blk :=
+  let next : Prog := .ite (.cmp .ne .x (.var .x 1) (.lit last)) (.jump 1 [(.x, .bin .add (.var .x 0) (.lit pace)), (.x, .bin .sub (.var .x 1) (.lit 1)), (.w, .var .w 2)]) (.ret (.lit 0))
+  [⟨[], .ite (.cmp .eq .w (.var .w 1) (.lit 0)) (.ret (.lit 0)) (.jump 1 [(.x, .var .x 0), (.x, .low (.var .w 1)), (.w, .var .w 2)])⟩,
+   ⟨[.store 8 .w (.var .x 0) .w (.lit 7)], if stop then .ite (.cmp .eq .w (.var .w 2) (.lit 9)) (.ret (.lit 1)) next else next⟩]
+
+def fillDown (bs : List Blk) : Bool := fillOne bs [[.x, .w, .w], [.x, .x, .w]] [.x, .w, .w] (.mul (.lit 4) (.arg 1))
+
+#guard fillDown (fillLeft false 4 1)
+#guard !fillDown (fillLeft true 4 1)
+#guard !fillDown (fillLeft false 8 1)
+#guard !fillDown (fillLeft false 4 2)
+
+def copies (n : E) (skew last : Nat) : List Blk :=
+  [⟨[], .jump 1 [(.w, .lit 0), (.w, n), (.x, .var .x 0)]⟩,
+   ⟨[], .ite (.cmp .ule .w (.var .w 1) (.bin .add (.var .w 0) (.lit last))) (.ret (.lit 0))
+     (.jump 2 [(.w, .bin .add (.var .w 0) (.lit skew)), (.w, .var .w 0), (.w, .var .w 1), (.x, .var .x 2), (.x, .var .x 2)])⟩,
+   ⟨[.store 12 .w (.bin .add (.var .x 3) (.shi .lsl (.low (.var .w 0)) 2)) .w (.lit 7)],
+     .jump 1 [(.w, .bin .add (.var .w 1) (.lit 1)), (.w, .var .w 2), (.x, .var .x 4)]⟩]
+
+def fillCopies (bs : List Blk) (size : Size) : Bool := fillOne bs [[.x, .w], [.w, .w, .x], [.w, .w, .w, .x, .x]] [.x, .w] size
+
+#guard fillCopies (copies (.var .w 1) 0 0) (.mul (.lit 4) (.arg 1))
+#guard !fillCopies (copies (.var .w 1) 1 0) (.mul (.lit 4) (.arg 1))
+#guard !fillCopies (copies (.var .w 1) 0 1) (.mul (.lit 4) (.arg 1))
+#guard fillCopies (copies (.lit 6) 0 0) (.lit 24)
+#guard !fillCopies (copies (.lit 6) 1 0) (.lit 24)
+#guard !fillCopies (copies (.lit 6) 0 1) (.lit 24)
+#guard !fillCopies (copies (.lit 6) 0 0) (.lit 28)
 
 def out4 : Deal := { name := "f", args := [.x], spans := [{ at_ := 0, size := .lit 4 }, { at_ := 0, size := .lit 4, wr := true, fill := some (.lit 0) }], tidy := true }
 
 #guard Fill.surely 0 (.lit 4) out4 && Fill.sure 0 out4 == { out4 with spans := [{ at_ := 0, size := .lit 4, wr := true }] }
 #guard !Fill.surely 0 (.lit 8) out4
 #guard !Fill.surely 0 (.lit 4) { out4 with spans := [{ at_ := 0, size := .lit 4, wr := true, when_ := .eq (.arg 1) (.lit 0) }] }
+
+def countedBy (last : Option Fill.Tail) : Bool :=
+  let ws := [Width.x, .w]
+  let ps := [ws, [.x, .w, .w]].map (ws ++ ·)
+  let size := Size.mul (.lit 4) (.arg 1)
+  match Fill.search ws (fillN 0 (.var .w 1)) ps 0 size [8] with
+  | some c => Fill.ok ws (fillN 0 (.var .w 1)) 0 size [8] { c with sk := [] } [] [] [{}, { to := last }]
+  | none => false
+
+def places (w : Width) (n c : Nat) : Option Fill.Tail := some (.times w (.var .w n) (.bin .add (.var .w 4) (.lit c)))
+
+#guard countedBy (places .w 3 1)
+#guard !countedBy (places .w 3 2)
+#guard !countedBy (places .w 3 0)
+#guard !countedBy (places .w 4 1)
+#guard !countedBy (some (.room (.bin .add (.bin .mul (.var .w 4) (.lit 4)) (.lit 8))))
+#guard !countedBy (some (.times .w (.var .w 3) (.low (.bin .add (.var .w 4) (.lit 1)))))
 
 def copy (from_ : Nat) (n : Nat) (first : Nat) : List Blk :=
   [⟨[], .jump 1 [(.x, .var .x 0), (.x, .var .x 1), (.w, .lit first)]⟩,
@@ -101,7 +150,7 @@ def besideOne (bs : List Blk) (n : Nat) : Bool :=
   let ps := [[.x, .x], [.x, .x, .w]].map ([.x, .x] ++ ·)
   let ap := [(1, Size.lit n)]
   match Fill.lenE [.x, .x] (.lit n), Fill.apE [.x, .x] ap with
-  | some len, some aps => (Fill.beside [.x, .x] bs ps (.lit n) ap 5 ⟨[.x, .x], 0, len, Fill.puts bs, aps, (Fill.gets bs).map (·, 0)⟩).isSome
+  | some len, some aps => (Fill.beside [.x, .x] bs ps (.lit n) ap 5 ⟨[.x, .x], 0, len, Fill.puts bs, aps, (Fill.gets bs).map (·, 0), []⟩).isSome
   | _, _ => false
 
 #guard besideOne (copy 0 3 0) 24
@@ -109,6 +158,28 @@ def besideOne (bs : List Blk) (n : Nat) : Bool :=
 #guard !besideOne (copy 0 2 0) 24
 #guard !besideOne (copy 0 3 1) 24
 #guard !fillOne (copy 0 3 0) [[.x, .x], [.x, .x, .w]] [.x, .x] (.lit 24)
+
+def copyN (from_ less : Nat) (stop : Bool) : List Blk :=
+  let spot (b : Nat) : E := .bin .add (.var .x b) (.shi .lsl (.low (.var .w 3)) 2)
+  let next : Prog := .ite (.cmp .ult .w (.bin .add (.var .w 3) (.lit 1)) (.bin .sub (.var .w 2) (.lit less)))
+    (.jump 1 [(.x, .var .x 0), (.x, .var .x 1), (.w, .var .w 2), (.w, .bin .add (.var .w 3) (.lit 1))]) (.ret (.lit 0))
+  [⟨[], .ite (.cmp .eq .w (.var .w 2) (.lit 0)) (.ret (.lit 0)) (.jump 1 [(.x, .var .x 0), (.x, .var .x 1), (.w, .var .w 2), (.w, .lit 0)])⟩,
+   ⟨[.load 4 ⟨.w, false, .w⟩ (.bin .add (spot 1) (.lit from_)), .store 8 .w (spot 0) .w (.var .w 4)], if stop then .ite (.cmp .eq .w (.var .w 4) (.lit 0)) (.ret (.lit 1)) next else next⟩]
+
+def besideN (bs : List Blk) (k : Nat) : Bool :=
+  let ws := [Width.x, .x, .w]
+  let ps := [ws, [.x, .x, .w, .w]].map (ws ++ ·)
+  let size := Size.mul (.lit k) (.arg 2)
+  let ap := [(1, Size.mul (.lit 4) (.arg 2))]
+  match Fill.lenE ws size, Fill.apE ws ap with
+  | some len, some aps => (Fill.beside ws bs ps size ap 5 ⟨ws, 0, len, Fill.puts bs, aps, (Fill.gets bs).map (·, 0), []⟩).isSome
+  | _, _ => false
+
+#guard besideN (copyN 0 0 false) 4
+#guard !besideN (copyN 0 0 false) 8
+#guard !besideN (copyN 4 0 false) 4
+#guard !besideN (copyN 0 1 false) 4
+#guard !besideN (copyN 0 0 true) 4
 
 def two : Deal := { name := "f", args := [.x, .x], spans := [{ at_ := 1, size := .lit 24 }, { at_ := 0, size := .lit 24, wr := true, fill := some (.lit 0) }], tidy := true }
 

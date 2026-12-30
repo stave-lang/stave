@@ -3,7 +3,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from threading import Semaphore
 
-import objects, outside, safety, verdict
+import leanrun, objects, outside, safety, verdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(HERE, '..', '.lake', 'build', 'bin')
@@ -97,11 +97,11 @@ def lean(a, path):
         return set(), 'no file'
     try:
         with a.turn:
-            r = subprocess.run(['timeout', str(a.lean_limit), 'lake', 'env', 'lean', '-M', str(a.lean_memory), path], cwd=os.path.join(HERE, '..'), capture_output=True, text=True)
+            r = leanrun.lean([os.path.abspath(path)], a.lean_limit, a.lean_memory)
     except OSError as e:
         return set(), str(e)
-    if r.returncode == 124:
-        return set(), f'no answer of Lean in {a.lean_limit} s'
+    if r.late:
+        return set(), 'Lean: ' + leanrun.why(r, a.lean_limit, a.lean_memory)
     good = {n for n, ax in theorems(r.stdout).items() if ax <= AXIOMS}
     bad = next((l for l in r.stdout.splitlines() if 'error' in l), '')
     return (set() if bad else good), bad and f'Lean: {os.path.basename(bad)[:120]}'
@@ -169,8 +169,8 @@ def asked(program, d):
     words = line.split(' ')
     if all(re.fullmatch(r'[wxdf]|[tp]\d\S*', w) for w in words[4:4 + int(words[3])]) and not any(w[0] == '~' for w in words[4:]):
         return line
-    _, args, ret = program.said[objects.place(d)]
-    return outside.spoken(program, d, [outside.argument(t if isinstance(t, str) else 'u64') for t in args], outside.result(ret), *outside.slots(program, d)) or line
+    args = program.said[objects.place(d)][1]
+    return outside.spoken(program, d, [outside.argument(t if isinstance(t, str) else 'u64') for t in args], outside.answer(program, d), *outside.slots(program, d)) or line
 
 
 def wants(program, d, line):
@@ -295,6 +295,7 @@ def main():
     a = ap.parse_args()
     a.out = os.path.abspath(a.out)
     a.turn = Semaphore(a.lean_jobs)
+    os.environ[leanrun.LIMIT] = str(a.block_limit)
     for d in ('plain', 'checked', 'lean'):
         os.makedirs(os.path.join(a.out, d), exist_ok=True)
     made, extra = [os.path.abspath(o) for o in a.objects], []

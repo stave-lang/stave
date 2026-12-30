@@ -35,22 +35,64 @@ def ringOk (W : Meas) : Move → Bool
     | none => true
   | _ => true
 
-def LessP (W : Meas) (B g : Nat) (vs : List Got) : Prop :=
+def pows : Nat → Nat
+  | 0 => 0
+  | b + 1 => 2 ^ b
+
+def tops (c : Nat) : Nat → Nat
+  | 0 => 0
+  | b + 1 => c - c / 2 ^ b + 1
+
+theorem odd_or (a : BitVec 32) : (a <<< 1) ||| 1#32 = (a <<< 1) + 1#32 := by
+  refine (BitVec.add_eq_or_of_and_eq_zero _ _ ?_).symm
+  ext i hi
+  simp only [BitVec.getElem_and, BitVec.getElem_shiftLeft, BitVec.getElem_one, BitVec.getElem_zero]
+  by_cases h : i = 0 <;> simp [h]
+
+theorem odd_ins (a : BitVec 32) : (1#32 &&& 0x80000001#32) ||| (a <<< 1) = (a <<< 1) + 1#32 := by
+  rw [show (1#32 &&& 0x80000001#32) = 1#32 from by decide, BitVec.or_comm, odd_or]
+
+theorem pows_next {a b v : Nat} (h : a < pows (b + 1)) (hv : v * 2 ≤ a ∧ 0 < a) : v < pows b := by
+  cases b with
+  | zero =>
+    have h : a < 1 := h
+    omega
+  | succ b =>
+    have h : a < 2 ^ b * 2 := h
+    show v < 2 ^ b
+    generalize 2 ^ b = p at h ⊢
+    omega
+
+theorem tops_next {a b c v : Nat} (h : c - a < tops c (b + 1)) (hv : v ≤ c - (2 * a + 1) ∧ a < c) : v < tops c b := by
+  cases b with
+  | zero =>
+    have h : c - a < c - c / 2 ^ 0 + 1 := h
+    rw [Nat.pow_zero, Nat.div_one] at h
+    omega
+  | succ b =>
+    have h : c - a < c - c / 2 ^ (b + 1) + 1 := h
+    rw [Nat.pow_succ, ← Nat.div_div_eq_div_mul] at h
+    show v < c - c / 2 ^ b + 1
+    have h1 : c / 2 ^ b ≤ c := Nat.div_le_self _ _
+    generalize c / 2 ^ b = d at h h1 ⊢
+    omega
+
+def LessP (W : Meas) (N : Nat → Prop) (g : Nat) (vs : List Got) : Prop :=
   match W g with
-  | some w => w.ev noMem noMem vs 0 < B
+  | some w => N (w.ev noMem noMem vs 0)
   | none => True
 
-def FallM (W : Meas) (B : Nat) (K : Nat → Env → Prop) (l : List Move) (n : Nat) (ρ : Env) : Prop :=
+def FallM (W : Meas) (N : Nat → Prop) (K : Nat → Env → Prop) (l : List Move) (n : Nat) (ρ : Env) : Prop :=
   match l with
   | [] => K n ρ
-  | .bind w r :: t => ∀ v : BitVec w.bits, RhsP ρ w v (FallM W B K t (n + 1) (ρ.set n (Val.mk w v))) r
-  | .load _ l _ :: t => ∀ v : BitVec l.wd.bits, FallM W B K t (n + 1) (ρ.set n (Val.mk l.wd v))
-  | .store _ _ _ _ _ :: t => FallM W B K t n ρ
-  | .ask _ _ :: t => ∀ v d : BitVec 64, FallM W B K t (n + 2) ((ρ.set n (.x v)).set (n + 1) (.x d))
-  | .deal _ g _ _ as :: t => LessP W B g (as.map (Given.ev ρ)) ∧ ∀ v d : BitVec 64, FallM W B K t (n + 2) ((ρ.set n (.x v)).set (n + 1) (.x d))
-  | .live _ _ :: t => FallM W B K t n ρ
-  | .free :: t => ∀ v : BitVec 64, FallM W B K t (n + 1) (ρ.set n (.x v))
-  | .fop w _ _ :: t => ∀ v : BitVec w.bits, FallM W B K t (n + 1) (ρ.set n (Val.mk w v))
+  | .bind w r :: t => ∀ v : BitVec w.bits, RhsP ρ w v (FallM W N K t (n + 1) (ρ.set n (Val.mk w v))) r
+  | .load _ l _ :: t => ∀ v : BitVec l.wd.bits, FallM W N K t (n + 1) (ρ.set n (Val.mk l.wd v))
+  | .store _ _ _ _ _ :: t => FallM W N K t n ρ
+  | .ask _ _ :: t => ∀ v d : BitVec 64, FallM W N K t (n + 2) ((ρ.set n (.x v)).set (n + 1) (.x d))
+  | .deal _ g _ _ as :: t => LessP W N g (as.map (Given.ev ρ)) ∧ ∀ v d : BitVec 64, FallM W N K t (n + 2) ((ρ.set n (.x v)).set (n + 1) (.x d))
+  | .live _ _ :: t => FallM W N K t n ρ
+  | .free :: t => ∀ v : BitVec 64, FallM W N K t (n + 1) (ρ.set n (.x v))
+  | .fop w _ _ :: t => ∀ v : BitVec w.bits, FallM W N K t (n + 1) (ρ.set n (Val.mk w v))
 
 def FallB (J : Nat → List Val → Prop) (p : Prog) (n : Nat) (ρ : Env) : Prop :=
   match p with
@@ -65,8 +107,8 @@ def FallB (J : Nat → List Val → Prop) (p : Prog) (n : Nat) (ρ : Env) : Prop
   | .loadN _ _ k => ∀ v : BitVec 32, FallB J k (n + 1) (ρ.set n (Val.mk .w v))
   | .storeN _ _ _ _ k => FallB J k n ρ
 
-def FallP (W : Meas) (B : Nat) (J : Nat → List Val → Prop) (b : Blk) (as : List Val) : Prop :=
-  FallM W B (fun n ρ => FallB J b.body n ρ) b.moves as.length (envOf as)
+def FallP (W : Meas) (N : Nat → Prop) (J : Nat → List Val → Prop) (b : Blk) (as : List Val) : Prop :=
+  FallM W N (fun n ρ => FallB J b.body n ρ) b.moves as.length (envOf as)
 
 theorem flat_ev {M z : Mem} {vs : List Got} {r : BitVec 64} (w : Size) : flatS w = true → w.ev M z vs r = w.ev noMem noMem vs 0 := by
   induction w with
@@ -111,12 +153,12 @@ theorem all_val {ρ : Env} {as : List Given} (h : as.all isVal = true) (i : Nat)
 
 section
 
-variable {w : Size} {b B : Nat} {D : Deal} {M z : Mem} {vs : List Got}
+variable {w : Size} {b : Nat} {D : Deal} {M z : Mem} {vs : List Got}
 
-theorem under_quiet (hw : flatS w = true) (hl : w.ev noMem noMem vs 0 < B) (hb : B ≤ b) : (never (under w b)).asks M z vs = false := by
+theorem under_quiet (hw : flatS w = true) (hl : w.ev noMem noMem vs 0 < b) : (never (under w b)).asks M z vs = false := by
   have h1 : Nat.blt (w.ev M z vs 0) b = true := by
     rw [flat_ev w hw]
-    exact Nat.ble_eq_true_of_le (Nat.lt_of_lt_of_le hl hb)
+    exact Nat.ble_eq_true_of_le hl
   unfold Span.asks never under
   simp only [Test.ev, Size.ev, h1, Bool.not_true, Bool.not_false, Bool.false_and]
 
@@ -132,20 +174,20 @@ theorem aim_strs (hw : flatS w = true) : (aim w b D).strs = D.strs := by
   unfold Deal.strs aim
   simp only [List.flatMap_append, List.flatMap_cons, List.flatMap_nil, under_strs hw, List.append_nil]
 
-theorem aim_own (hw : flatS w = true) (ha : D.apart = []) (hl : w.ev noMem noMem vs 0 < B) (hb : B ≤ b) : (aim w b D).ownOk M z vs = D.ownOk M z vs := by
+theorem aim_own (hw : flatS w = true) (ha : D.apart = []) (hl : w.ev noMem noMem vs 0 < b) : (aim w b D).ownOk M z vs = D.ownOk M z vs := by
   have h1 : (never (under w b)).ownOk M z vs = true := by
     unfold Span.ownOk
-    rw [under_quiet hw hl hb]
+    rw [under_quiet hw hl]
     rfl
   unfold Deal.ownOk
   rw [aim_strs hw]
   simp only [aim, List.all_append, List.all_cons, List.all_nil, h1, Bool.and_true, ha]
 
-theorem aim_lent {hp : HeapB} (hw : flatS w = true) (ha : D.apart = []) (hv : ∀ i, (argAt vs i).isVal = true) (hl : w.ev noMem noMem vs 0 < B) (hb : B ≤ b) :
+theorem aim_lent {hp : HeapB} (hw : flatS w = true) (ha : D.apart = []) (hv : ∀ i, (argAt vs i).isVal = true) (hl : w.ev noMem noMem vs 0 < b) :
     (aim w b D).lentOk M z hp vs = D.lentOk M z hp vs := by
   have h1 : (never (under w b)).lentOk M z vs = true := by
     unfold Span.lentOk
-    rw [under_quiet hw hl hb]
+    rw [under_quiet hw hl]
     rfl
   unfold Deal.lentOk Deal.needOk Deal.freesOk
   simp only [aim, List.all_append, List.all_cons, List.all_nil, h1, under_ok hw hv, Bool.and_true, ha]
@@ -158,14 +200,14 @@ theorem aim_writes {r : BitVec 64} : (aim w b D).writes M z vs r = D.writes M z 
   exact List.append_nil _
 
 theorem aim_run {pc g up : Nat} {as : List Given} {q : Now} (hv : as.all isVal = true) (hw : flatS w = true) (ha : D.apart = []) (hc : D.cells = [])
-    (hl : w.ev noMem noMem (as.map (Given.ev q.ρ)) 0 < B) (hb : B ≤ b) : (Move.deal pc g (aim w b D) up as).run q = (Move.deal pc g D up as).run q := by
+    (hl : w.ev noMem noMem (as.map (Given.ev q.ρ)) 0 < b) : (Move.deal pc g (aim w b D) up as).run q = (Move.deal pc g D up as).run q := by
   have h0 : ∀ X : Deal, X.cells = [] → X.all q.M q.z (as.map (Given.ev q.ρ)) = some (as.map (Given.ev q.ρ)) := fun X hX => by
     unfold Deal.all
     rw [hX]
     show some (_ ++ []) = _
     rw [List.append_nil]
   simp only [Move.run, h0 D hc, h0 (aim w b D) hc]
-  rw [aim_own hw ha hl hb, aim_lent hw ha (all_val hv) hl hb]
+  rw [aim_own hw ha hl, aim_lent hw ha (all_val hv) hl]
   unfold Deal.lend Deal.own Deal.heap
   simp only [aim_writes]
   rfl
@@ -174,16 +216,16 @@ end
 
 section
 
-variable {W : Meas} {b B : Nat}
+variable {W : Meas} {b : Nat} {N : Nat → Prop}
 
-theorem turn_runs {K : Nat → Env → Prop} (hb : B ≤ b) (l : List Move) :
-    ∀ {q : Now}, l.all (ringOk W) = true → FallM W B K l q.n q.ρ → runs (l.map (turnM W b)) q = runs l q ∧ ∀ q', runs l q = .ok q' → K q'.n q'.ρ := by
+theorem turn_runs {K : Nat → Env → Prop} (hb : ∀ v, N v → v < b) (l : List Move) :
+    ∀ {q : Now}, l.all (ringOk W) = true → FallM W N K l q.n q.ρ → runs (l.map (turnM W b)) q = runs l q ∧ ∀ q', runs l q = .ok q' → K q'.n q'.ρ := by
   induction l with
   | nil => exact fun _ h => ⟨rfl, fun q' h1 => by cases h1; exact h⟩
   | cons m t ih =>
     intro q hr h
     rw [List.all_cons, Bool.and_eq_true] at hr
-    have key : (turnM W b m).run q = m.run q ∧ ∀ q1, m.run q = .ok q1 → FallM W B K t q1.n q1.ρ := by
+    have key : (turnM W b m).run q = m.run q ∧ ∀ q1, m.run q = .ok q1 → FallM W N K t q1.n q1.ρ := by
       cases m with
       | bind w r => exact ⟨rfl, fun q1 h1 => by cases h1; exact rhs_use (h (r.ev q.ρ w))⟩
       | load pc l a =>
@@ -230,7 +272,7 @@ theorem turn_runs {K : Nat → Env → Prop} (hb : B ≤ b) (l : List Move) :
           | some w =>
             rw [hg] at h1 h4
             simp only [Bool.and_eq_true, List.isEmpty_iff] at h4
-            exact aim_run h4.2 h4.1.1.1 h4.1.1.2 h4.1.2 h1 hb
+            exact aim_run h4.2 h4.1.1.1 h4.1.1.2 h4.1.2 (hb _ h1)
         · simp only [Move.run] at h3
           split at h3
           · cases h3
@@ -289,8 +331,8 @@ theorem turn_at (bs : List Blk) (h : Nat) : blockAt (bs.map (turnB W b)) h = tur
   rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_map]
   cases bs[h]? <;> rfl
 
-theorem turn_outer {rw : Width} {C : Calls} {J : Nat → List Val → Prop} {bs : List Blk} (hb : B ≤ b) (hr : bs.all (fun k => k.moves.all (ringOk W)) = true)
-    (hj : ∀ h as, J h as → FallP W B J (blockAt bs h) as) (k : Nat) :
+theorem turn_outer {rw : Width} {C : Calls} {J : Nat → List Val → Prop} {bs : List Blk} (hb : ∀ v, N v → v < b) (hr : bs.all (fun k => k.moves.all (ringOk W)) = true)
+    (hj : ∀ h as, J h as → FallP W N J (blockAt bs h) as) (k : Nat) :
     ∀ {h : Nat} {as : List Val} {m M : Mem} {ans : List Answer} {hp : HeapB}, J h as →
       outer rw C (bs.map (turnB W b)) k h as m M ans hp = outer rw C bs k h as m M ans hp := by
   induction k with
@@ -336,6 +378,9 @@ def capped (c : Contract) (w : Tm) (b : Nat) : Contract := { c with cond := .not
 theorem capped_base {name : String} {ws : List Width} {rd wr : Bool} {ls : List Lens} {w : Tm} {b : Nat} {x : Ctx}
     (h : (capped (ofLens name ws rd wr ls) w b).GivenAt x) : (ofLens name ws rd wr ls).GivenAt x := ⟨h.1, h.2.1, True.intro⟩
 
+theorem capped_give {name : String} {ws : List Width} {rd wr : Bool} {ls : List Lens} {w : Tm} {b : Nat} {x : Ctx}
+    (h : (ofLens name ws rd wr ls).GivenAt x) (hw : w.val x < b) : (capped (ofLens name ws rd wr ls) w b).GivenAt x := ⟨h.1, h.2.1, Nat.not_le_of_lt hw⟩
+
 theorem capped_less {c : Contract} {w : Tm} {b : Nat} {x : Ctx} (h : (capped c w b).GivenAt x) : w.val x < b := Nat.lt_of_not_le h.2.2
 
 theorem gets_none {img : Mem} {entry : BitVec 64} {d : Nat} {c : Contract} {w : Tm} {rw : Width} {keep : List Nat} {gs : List (BitVec 64)} :
@@ -369,18 +414,18 @@ section
 
 variable {o : OFn} {bs : List SBlk} {bs' bt : List Blk} {a : Asm} {c : Cfg} {pre : Ask} {name : String} {ws : List Width} {rd wr : Bool} {ls : List Lens}
   {as : List Val} {ps : List (BitVec 64)} {zs : List Nat} {M : Mem} {img : Mem} {t : State} {entry : BitVec 64} {callee data : Nat → BitVec 64}
-  {I J : Nat → List Val → Prop} {W : Meas} {w : Tm} {b B : Nat} {ds : List (Nat × Deal)}
+  {I J : Nat → List Val → Prop} {W : Meas} {w : Tm} {b d : Nat} {N : Nat → Prop} {ds : List (Nat × Deal)}
 
-theorem gets_next (hH : (capped (ofLens name ws rd wr ls) w (b + 1)).GivenAt ⟨as, ps, zs, [], M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true)
+theorem gets_next (hH : (capped (ofLens name ws rd wr ls) w d).GivenAt ⟨as, ps, zs, [], M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true)
     (hp : Pre img entry o.u.sig.depth t) (hM : Lends img o.u.sig.depth t M) (hc : All.certOf o bs a c pre = true) (hb : bs.map SBlk.strip = bs')
     (hw : c.ps[0]? = some (as.map Val.wd)) (hi : meets as pre = true) (ht : bs'.map (turnB W b) = bt) (hk : (turnO o ds).checkG bt = true) (hn : o.u.callees = [])
     (hl : Placed img entry o.u.code callee data) (hd : A64Run.Holds img o.u.data data) (hgm : GMapOk o [] data) (hwd : as.map Val.wd = o.u.sig.args)
     (ha : ArgsAt t as o.u.sig.locs) (hs : Strange img entry callee (turnO o ds) M t) (hr : o.u.sig.fret = false)
     (hj : ∀ h vs, I h vs → BlkP (bufsOf as [] ls) I (blockAt bs' h) vs) (h0 : I 0 as)
     (hq : bs'.all (fun b => b.moves.all noStore) = true ∨ (wr = true ∧ bs'.all (fun b => b.moves.all noAsk) = true))
-    (hB : B ≤ b) (hro : bs'.all (fun k => k.moves.all (ringOk W)) = true) (hf : ∀ h vs, J h vs → FallP W B J (blockAt bs' h) vs) (hf0 : J 0 as) (hq0 : (turnO o ds).loose.h = false) (hg : backs bs = true := by kernel_rfl) :
+    (hB : ∀ v, N v → v < b) (hro : bs'.all (fun k => k.moves.all (ringOk W)) = true) (hf : ∀ h vs, J h vs → FallP W N J (blockAt bs' h) vs) (hf0 : J 0 as) (hq0 : (turnO o ds).loose.h = false) (hg : backs bs = true := by kernel_rfl) :
     ∃ j u r M', runN j t = some u ∧ ResAt u o.u.sig.ret r ∧ Came img o.u.sig.keep M M' t u ∧
-      (capped (ofLens name ws rd wr ls) w (b + 1)).Gives ⟨as, ps, zs, [], M⟩ (zx o.u.sig.ret r) M' := by
+      (capped (ofLens name ws rd wr ls) w d).Gives ⟨as, ps, zs, [], M⟩ (zx o.u.sig.ret r) M' := by
   have hH := capped_base hH
   have hB1 := lens_covers hH hrw ho
   have hz : as ++ ([] : List (BitVec 64)).map Val.x = as := List.append_nil _
@@ -402,8 +447,8 @@ theorem safe_next {Bs : Bufs} (hB1 : Covers Bs M) (hp : Pre img entry o.u.sig.de
     (hb : bs.map SBlk.strip = bs') (hw : c.ps[0]? = some (as.map Val.wd)) (hi : meets as pre = true) (ht : bs'.map (turnB W b) = bt)
     (hk : (turnO o ds).checkG bt = true) (hn : o.u.callees = []) (hl : Placed img entry o.u.code callee data) (hd : A64Run.Holds img o.u.data data)
     (hgm : GMapOk o [] data) (hwd : as.map Val.wd = o.u.sig.args) (ha : ArgsAt t as o.u.sig.locs) (hs : Strange img entry callee (turnO o ds) M t)
-    (hj : ∀ h vs, I h vs → BlkP Bs I (blockAt bs' h) vs) (h0 : I 0 as) (hB : B ≤ b) (hro : bs'.all (fun k => k.moves.all (ringOk W)) = true)
-    (hf : ∀ h vs, J h vs → FallP W B J (blockAt bs' h) vs) (hf0 : J 0 as) (hx : (turnO o ds).loose = o.loose) (hh : o.loose.h = false) (hg : backs bs = true := by kernel_rfl) :
+    (hj : ∀ h vs, I h vs → BlkP Bs I (blockAt bs' h) vs) (h0 : I 0 as) (hB : ∀ v, N v → v < b) (hro : bs'.all (fun k => k.moves.all (ringOk W)) = true)
+    (hf : ∀ h vs, J h vs → FallP W N J (blockAt bs' h) vs) (hf0 : J 0 as) (hx : (turnO o ds).loose = o.loose) (hh : o.loose.h = false) (hg : backs bs = true := by kernel_rfl) :
     ∃ ans, Heard (turnO o ds).u entry t ans ∧ Safe o bs t as M ans ∧ All.Kept o bs a as M ans := by
   have hz : as ++ ([] : List (BitVec 64)).map Val.x = as := List.append_nil _
   refine All.settles hc hb hw hi hg fun k => ?_
@@ -422,3 +467,5 @@ end A64Safe.Pass
 
 #print axioms A64Safe.Pass.gets_next
 #print axioms A64Safe.Pass.safe_next
+#print axioms A64Safe.Pass.pows_next
+#print axioms A64Safe.Pass.tops_next

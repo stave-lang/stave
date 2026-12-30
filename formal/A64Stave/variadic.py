@@ -22,19 +22,6 @@ def words(program, d):
     return [w for w, in struct.iter_unpack('<I', code[:len(code) // 4 * 4])]
 
 
-def macros_of(debug, path):
-    full = debug.moved(path) if path in debug.given else path if os.path.isabs(path) or len(debug.folders) != 1 else os.path.join(*debug.folders, path)
-    try:
-        with open(full, encoding='utf-8') as f:
-            text = f.read()
-    except (OSError, TypeError, UnicodeDecodeError):
-        return None
-    said = [(text.count('\n', 0, m.start()) + 1, re.match(r'\s*#\s*(\w*)\s*(\w*)', m[0])) for m in source.DIRECTIVE.finditer(text)]
-    said = [(line, m[1], m[2]) for line, m in said if m]
-    named = [n for _, how, n in said if how in ('define', 'undef')]
-    return [line for line, _, _ in said], {n for n in named if named.count(n) > 1 or any(how.startswith(('if', 'el')) for _, how, _ in said)}
-
-
 def before_it(toks, k, names):
     if k == 0 or toks[k - 1][0] == 'op' and toks[k - 1][1] not in (')', ']') or toks[k - 1][1] in WORDS:
         return True
@@ -73,15 +60,16 @@ def astray(program, d):
             return f'{held}{v.name} is no plain number'
     path = debug.position(d.section, d.value)[0]
     text = debug.source(path) if path else None
-    if text and path in debug.given and not text.fits(f.said):
+    text = text.of_c() if text and getattr(f, 'c', False) else None
+    if text and (text.torn or path in debug.given and not text.fits(f.said)):
         text = None
-    body, macros = text and text.body(*f.said[0]), text and macros_of(debug, path)
-    if not body or macros is None:
+    body = text and text.body(*f.said[0])
+    if not body:
         return held + 'the C text is not there'
     toks, names = text.toks[body[0] + 1:body[1]], {v.name for v in f.vars}
-    if any(text.toks[body[0]][2] <= line <= text.toks[body[1]][2] for line in macros[0]):
+    if any(text.toks[body[0]][2] <= line <= text.toks[body[1]][2] for line in text.cuts):
         return held + 'a line for the preprocessor stands in the C text'
-    if odd := next((t[1] for t in toks if t[1] in macros[1]), None):
+    if odd := next((t[1] for t in toks if t[1] in text.vague or t[2] < text.since.get(t[1], 0)), None):
         return f'{held}the macro {odd} has more than one text'
     toks = text.expand(toks)
     if toks is None:

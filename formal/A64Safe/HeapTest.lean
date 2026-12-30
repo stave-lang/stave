@@ -1,6 +1,7 @@
 import A64Safe.HeapEnd
 import A64Safe.HeapTac
 import A64Safe.HeapRow
+import A64Safe.ChkWhole
 
 set_option autoImplicit false
 set_option linter.unusedVariables false
@@ -121,6 +122,78 @@ def parts (ks : List HeapRow.Kind) (shapes : List Shape := []) : Bool := HeapRow
 #guard !parts [.buf { c := 8 } false, .word]
 #guard !parts [.obj 0 false] [⟨16, [], [], true, false⟩]
 
+def has (s a : String) : Bool := (s.splitOn a).length > 1
+
+def frame_ (code : String) : String := s!"a9be7bfd 910003fd f9000bf3 2a0003f3 d2800200 @0 {code} f9400bf3 a8c27bfd d65f03c0 d42aa2c0"
+
+def held_ : String := "fn held w 1 w 2 !malloc !free " ++ frame_ "b40000e0 f240041f 54000101 b9000013 b9400013 @1 2a1303e0"
+def odd_ : String := "fn odd w 1 w 2 !malloc !free " ++ frame_ "b4000100 91000401 f240043f 54000101 b9000013 b9400013 @1 2a1303e0"
+def late_ : String := "fn late w 1 w 2 !malloc !free " ++ frame_ "b4000100 f240041f 54000121 b9000013 aa0003f3 @1 b9400260 14000001"
+
+def nears_ : String := "fn nears w 1 B:1:16::0 2 !malloc !free a9be7bfd 910003fd f9000bf3 aa0003f3 d2800200 @0 b40000d3 @1 2a1f03e0 f9400bf3 a8c27bfd d65f03c0 d42aa2c0"
+
+def lent_ (g : Nat) : String := s!"pre r:0:4294967295 w:5:0:4503599627370496:{g}"
+
+def told (p l : String) : String := match HeapRow.special l fun _ _ => (A64Safe.Chk.hushOf p l).toOption with
+  | some (t, _) => t.lean
+  | none => ""
+
+#guard (A64Safe.Chk.hushOf (lent_ 4) held_).toOption.isSome
+#guard has (told (lent_ 4) held_) "whole_ask_calm_h"
+#guard has (told (lent_ 4) held_) "⟨5, 0, 4503599627370496, 4, false⟩"
+#guard (A64Safe.Chk.hushOf (lent_ 0) held_).toOption.isNone
+#guard (A64Safe.Chk.hushOf (lent_ 4) odd_).toOption.isNone
+#guard has (told "" nears_) "→ False"
+#guard !has (told "" nears_) "(0#64) - 0#64"
+#guard !has (told "" held_) "theorem"
+#guard !has (told (lent_ 4) late_) "theorem"
+
+#guard A64Safe.Chk.patienceOf none == 24
+#guard A64Safe.Chk.patienceOf (some "300") == 120
+#guard A64Safe.Chk.patienceOf (some "1000") == 140
+
+def at_ (i : Nat) : Ref := .at (.var .x i)
+
+#guard parted (.new (at_ 0)) (.buf 1)
+#guard parted (.obj 0 (at_ 0) none) (.obj 1 (at_ 1) none)
+#guard !parted (.new (at_ 0)) (.new (at_ 1))
+#guard !parted (.buf 0) (.buf 1)
+#guard !parted (.obj 0 (at_ 0) none) (.obj 0 (at_ 1) none)
+
+def moves_ : List Span := [{ at_ := 0, size := .arg 2, wr := true }, { at_ := 1, size := .arg 2 }]
+
+theorem wrong_near (a : BitVec 64) (r : Ref) : ¬ ApartH [.val (.x a), .val (.x (a + 1#64)), .val (.x 8#64)] moves_ [(.new r, .safe), (.new r, .safe)] [(0, 1)] := by
+  intro h
+  have h1 : 8 ≤ (a - (a + 1#64)).toNat ∧ 8 ≤ (a + 1#64 - a).toNat := h.1 (show 0 < (8#64).toNat from by decide) (show 0 < (8#64).toNat from by decide)
+  rw [A64Safe.off_back a 1#64] at h1
+  exact absurd h1.2 (by decide)
+
+theorem right_new (a v : BitVec 64) (N : Blocks1) (h : ¬ a = 0#64 → N a 32) (hf : ∀ (b : BitVec 64) (n : Nat), N b n → 0 < n → 0 < (64#64).toNat → ¬ b = v) :
+    ¬ (0 < v.toNat ∧ v.toNat ≤ a.toNat ∧ a.toNat ≤ v.toNat) := by heap_vc
+
+example (a v : BitVec 64) (N : Blocks1) (h : ¬ a = 0#64 → N a 32) : True := by
+  fail_if_success
+    have : ¬ (0 < v.toNat ∧ v.toNat ≤ a.toNat ∧ a.toNat ≤ v.toNat) := by heap_vc
+  trivial
+
+theorem right_same (x : BitVec 64) (N : Blocks1) (h : N x 64) (h1 : ¬ x = 0#64) (h2 : ¬ (0 < x.toNat ∧ x.toNat ≤ x.toNat ∧ x.toNat ≤ x.toNat)) : False := by heap_vc
+
+theorem right_none (v : BitVec 64) (h : ¬ ¬ v = 0#64) : ¬ (0 < (0#64).toNat ∧ (0#64).toNat ≤ v.toNat ∧ v.toNat ≤ (0#64).toNat) := by heap_vc
+
+theorem right_gone (x y : BitVec 64) (N M : Blocks1) (h1 : N x 64) (h2 : 0 < x.toNat) (h3 : N y 32) (h4 : ¬ (0 < x.toNat ∧ x.toNat ≤ y.toNat ∧ y.toNat ≤ x.toNat))
+    (hf : ∀ (b : BitVec 64) (n : Nat), ¬ b = x → N b n → M b n) : M y 32 := by heap_vc
+
+theorem right_under (x : BitVec 64) (y : BitVec 32) (h1 : 1 ≤ y.toNat) (h2 : (x + 1#64).toNat = y.toNat) : (x - 1#64 + 1#64).toNat = (y - 1#32).toNat := by heap_vc
+
+theorem right_keep (a v : BitVec 64) (N M : Blocks1) (h : ¬ a = 0#64 → N a 32) (hd : ¬ (0 < v.toNat ∧ v.toNat ≤ a.toNat ∧ a.toNat ≤ v.toNat))
+    (hf : ∀ (b : BitVec 64) (n : Nat), ¬ b = v → N b n → M b n) : ¬ a = 0#64 → ∃ n, M a n := by heap_vc
+
+example (a v : BitVec 64) (N M : Blocks1) (h : ¬ a = 0#64 → N a 32) (hf : ∀ (b : BitVec 64) (n : Nat), ¬ b = v → N b n → M b n) : True := by
+  fail_if_success
+    have : ¬ a = 0#64 → ∃ n, M a n := by heap_vc
+  trivial
+
+#print axioms wrong_near
 #print axioms wrong_link
 #print axioms wrong_twice
 #print axioms wrong_new

@@ -38,6 +38,11 @@ def shut (t : List String × String) : Bool := t.2 == "" && (kinds t).all fun p 
 #guard kinds (RegionRow.regions "fn flag w 2 c2@1:0-0*1,1-4294967295*6 w 0 aa0003e8 79400000 340000e1 52800049 7869690a 91000929 f100313f 4a000140 54ffff81 d65f03c0") == [("outside", "open"), ("whole", "open")]
 #guard shut (RegionRow.regions "fn flag_far w 2 c2@1:0-0*1,1-4294967295*5 w 0 aa0003e8 79400000 340000e1 52800049 7869690a 91000929 f100313f 4a000140 54ffff81 d65f03c0")
 
+#guard kinds (RegionRow.regions "fn some x 3 e1@1 x x 0 cb000028 d1000449 eb08013f 54000122 2a1f03e8 38401409 f1000442 4b080129 b081528 54ffff81 2a0803e0 d65f03c0 2a1f03e8 2a0803e0 d65f03c0") == [("outside", "open"), ("whole", "open")]
+#guard shut (RegionRow.regions "fn some_more x 3 e1@1 x x 0 cb000028 d1000449 eb08013f 54000128 2a1f03e8 38401409 f1000442 4b080129 b081528 54ffff81 2a0803e0 d65f03c0 2a1f03e8 2a0803e0 d65f03c0")
+#guard kinds (RegionRow.regions "fn some_to w 3 e1@1 x x 0 cb000021 eb02003f 540001a3 b4000182 aa0003e1 52800000 8b020022 d503201f 38401423 531b6804 4b000080 b000060 eb02003f 54ffff61 d65f03c0 52800000 d65f03c0") == [("outside", "open"), ("whole", "open")]
+#guard shut (RegionRow.regions "fn some_past w 3 e1@1 x x 0 cb000021 eb02003f 540001a3 b4000182 aa0003e1 52800000 8b020022 91000442 38401423 531b6804 4b000080 b000060 eb02003f 54ffff61 d65f03c0 52800000 d65f03c0")
+
 def garbage (l : String) : Option Bool := (OutRow.asked l).map fun r => (OutRow.unsetRow r).contains "reads x5 "
 
 #guard garbage "region fn pick w 2 c4@1:0-0*0,1-4294967295*1 w 0 34000061 b9400000 d65f03c0 52800000 d65f03c0" == some false

@@ -79,6 +79,7 @@ structure Plan where
   to : List Nat
   ap : List (E × E) := []
   hint : List (Nat × Nat) := []
+  near : List (Nat × E) := []
   deriving DecidableEq, Repr
 
 def roomy : Nat := 2 ^ 63
@@ -108,11 +109,15 @@ def spansQ (p : Plan) (pc : Nat) (as : List Given) : List Span → Q → Q
   | [], k => k
   | s :: t, k => spanQ p pc as s (spansQ p pc as t k)
 
+def swapQ (p : Plan) (pc : Nat) (e : E) (k : E → Q) : Q := match p.near.lookup pc with
+  | some e' => .ite (.cmp .eq .x e e') (k e') (bad pc)
+  | none => k e
+
 def movesQ (p : Plan) (K : Nat → Q) : List Move → Nat → Q
   | [], n => K n
   | .bind w r :: t, n => .bind w (upR p.ws.length r) (movesQ p K t (n + 1))
   | .load pc l a :: t, n => aside p pc l.mw.bytes a (hav pc l.wd (n + p.ws.length) (fit l l.wd (n + p.ws.length) (movesQ p K t (n + 1))))
-  | .store pc mw a _ _ :: t, n => if p.to.contains pc then wrQ pc roomy mw (offQ p a) (.lit 0) (movesQ p K t n) else movesQ p K t n
+  | .store pc mw a _ _ :: t, n => if p.to.contains pc then swapQ p pc (offQ p a) (fun e => wrQ pc roomy mw e (.lit 0) (movesQ p K t n)) else movesQ p K t n
   | .fop w _ _ :: t, n => hav 0 w (n + p.ws.length) (movesQ p K t (n + 1))
   | .live _ _ :: t, n => movesQ p K t n
   | .deal pc _ D _ as :: t, n =>
@@ -133,25 +138,75 @@ def lastQ (n : Nat) : E → Q
     if s % 4 = 0 ∧ 0 < s then .ite (.cmp .ult .x (.var .x n) a) (wordsQ (.bin .mul (.var .x n) (.lit s)) (s / 4) 0) (.ret (.lit 0)) else bytesQ (.bin .mul a (.lit s)) n
   | len => bytesQ len n
 
-def endQ (p : Plan) (n : Nat) : Q := hav 0 .x n (lastQ n p.len)
+def fours : E → Bool
+  | .bin .mul _ (.lit s) => s % 4 == 0
+  | _ => false
 
-def bodyQ (p : Plan) : Prog → Nat → Q
-  | .ret _, n => endQ p (n + p.ws.length)
-  | .bind w r k, n => .bind w (upR p.ws.length r) (bodyQ p k (n + 1))
-  | .ite c t f, n => .ite (upC p.ws.length c) (bodyQ p t n) (bodyQ p f n)
+def headQ (len L : E) (n : Nat) : Q :=
+  .ite (.cmp .ule .x len L)
+    (hav 0 .x n (.ite (.cmp .ule .x (.var .x n) (.bin .sub L (.lit 4))) (.load 0 .w roomy (.var .x n) (.ret (.lit 0))) (.ret (.lit 0)))) (bad 0)
+
+def ringy : E → Bool
+  | .lit _ | .var _ _ => true
+  | .bin .add a b | .bin .sub a b | .bin .mul a b => ringy a && ringy b
+  | _ => false
+
+def counter : E → Bool
+  | .var .w _ => true
+  | _ => false
+
+inductive Tail where
+  | room (L : E)
+  | times (w : Width) (B C : E)
+  deriving DecidableEq, Repr
+
+def timesOk (w : Width) (s : Nat) (a B C : E) (n : Nat) : Bool :=
+  decide (s % 4 = 0) && decide (0 < s) && ebelow n C && (decide (w = .x) || ringy B && ringy C && counter a)
+
+def timesQ (w : Width) (s : Nat) (a B C : E) (n : Nat) : Q :=
+  .ite (.cmp .eq .x a B) (.ite (.cmp .ule w B C)
+    (hav 0 .x n (.ite (.cmp .ult .x (.var .x n) C) (wordsQ (.bin .mul (.var .x n) (.lit s)) (s / 4) 0) (.ret (.lit 0)))) (bad 0)) (bad 0)
+
+def tailQ (len : E) (n : Nat) : Tail → Q
+  | .room L => if fours len = true ∧ ebelow n L = true then headQ len L n else bad 0
+  | .times w B C => match len with
+    | .bin .mul a (.lit s) => if timesOk w s a B C n = true then timesQ w s a B C n else bad 0
+    | _ => bad 0
+
+def endQ (p : Plan) (to : Option Tail) (n : Nat) : Q := match to with
+  | none => hav 0 .x n (lastQ n p.len)
+  | some t => tailQ p.len n t
+
+structure Aid where
+  to : Option Tail := none
+  via : List (E × E) := []
+  deriving DecidableEq, Repr
+
+def bridgeQ : List (E × E) → Q → Q
+  | [], k => k
+  | (a, b) :: t, k =>
+    if ringy a = true ∧ ringy b = true then
+      .ite (.cmp .ult .w a b) (.ite (.cmp .ult .x a (.lit (2 ^ 32))) (.ite (.cmp .ult .x a b) (bridgeQ t k) (.ret (.lit 0))) (bridgeQ t k)) (bridgeQ t k)
+    else bridgeQ t k
+
+def bodyQ (p : Plan) (to : Aid) : Prog → Nat → Q
+  | .ret _, n => endQ p to.to (n + p.ws.length)
+  | .bind w r k, n => .bind w (upR p.ws.length r) (bodyQ p to k (n + 1))
+  | .ite c t f, n => .ite (upC p.ws.length c) (bridgeQ to.via (bodyQ p to t n)) (bridgeQ to.via (bodyQ p to f n))
   | .jump h as, _ => .jump h (ghosts p.ws ++ as.map fun q => (q.1, up p.ws.length q.2))
-  | .callT w _ _ k, n => hav 0 w (n + p.ws.length) (bodyQ p k (n + 1))
+  | .callT w _ _ k, n => hav 0 w (n + p.ws.length) (bodyQ p to k (n + 1))
   | .callP w g ((.x, a) :: as) k, n =>
-    aside p (askedPc ((.x, a) :: as)) (pullOf w (g - outBase)).mw.bytes a (hav 0 w (n + p.ws.length) (bodyQ p k (n + 1)))
+    aside p (askedPc ((.x, a) :: as)) (pullOf w (g - outBase)).mw.bytes a (hav 0 w (n + p.ws.length) (bodyQ p to k (n + 1)))
   | .callP _ _ _ _, _ => bad 0
-  | .load w _ k, n => hav 0 w (n + p.ws.length) (bodyQ p k (n + 1))
-  | .store _ _ _ _ k, n => bodyQ p k n
-  | .loadN _ _ k, n => hav 0 .w (n + p.ws.length) (bodyQ p k (n + 1))
-  | .storeN _ _ _ _ k, n => bodyQ p k n
+  | .load w _ k, n => hav 0 w (n + p.ws.length) (bodyQ p to k (n + 1))
+  | .store _ _ _ _ k, n => bodyQ p to k n
+  | .loadN _ _ k, n => hav 0 .w (n + p.ws.length) (bodyQ p to k (n + 1))
+  | .storeN _ _ _ _ k, n => bodyQ p to k n
 
-def quest (p : Plan) (b : Blk) (n : Nat) : Q := movesQ p (bodyQ p b.body) b.moves n
+def quest (p : Plan) (to : Aid) (b : Blk) (n : Nat) : Q := movesQ p (bodyQ p to b.body) b.moves n
 
-def quests (p : Plan) (bs : List Blk) (c : Cfg) : List Q := (List.range c.ps.length).map fun h => quest p (blockAt bs h) ((c.ps.getD h []).length - p.ws.length)
+def quests (p : Plan) (bs : List Blk) (c : Cfg) (tos : List Aid := []) : List Q :=
+  (List.range c.ps.length).map fun h => quest p (tos.getD h {}) (blockAt bs h) ((c.ps.getD h []).length - p.ws.length)
 
 def lenE (ws : List Width) : Size → Option E
   | .lit n => if n < 2 ^ 64 then some (.lit n) else none
@@ -180,11 +235,11 @@ def apE (ws : List Width) : List (Nat × Size) → Option (List (E × E))
       | _, _ => none
     else none
 
-def ok (ws : List Width) (bs : List Blk) (at_ : Nat) (size : Size) (to : List Nat) (c : Cfg) (ap : List (Nat × Size) := []) (hint : List (Nat × Nat) := []) : Bool :=
+def ok (ws : List Width) (bs : List Blk) (at_ : Nat) (size : Size) (to : List Nat) (c : Cfg) (ap : List (Nat × Size) := []) (hint : List (Nat × Nat) := []) (tos : List Aid := []) (near : List (Nat × E) := []) : Bool :=
   match lenE ws size, apE ws ap with
   | some len, some aps =>
-    let p : Plan := ⟨ws, at_, len, to, aps, hint⟩
-    c.sk.isEmpty && c.cs.isEmpty && decide (ws[at_]? = some .x) && decide (c.ps[0]? = some (ws ++ ws)) && passes c (quests p bs c) (pairs ws (roomOf ws size))
+    let p : Plan := ⟨ws, at_, len, to, aps, hint, near⟩
+    c.sk.isEmpty && c.cs.isEmpty && decide (ws[at_]? = some .x) && decide (c.ps[0]? = some (ws ++ ws)) && passes c (quests p bs c tos) (pairs ws (roomOf ws size))
   | _, _ => false
 
 section
@@ -512,6 +567,20 @@ theorem deal_step {pc g up : Nat} {D : Deal} {as : List Given} {q q' : Now} (h :
   all_goals cases h
   exact ⟨rfl, _, _, rfl⟩
 
+theorem swap_ok {pc : Nat} {e : E} {k : E → Q} {n : Nat} {ρ : Env} {τ : Nat → BitVec 64} (h : Ends rw sk I τ (swapQ p pc e k) n ρ m) :
+    ∃ e', evx e' ρ = evx e ρ ∧ Ends rw sk I τ (k e') n ρ m := by
+  unfold swapQ at h
+  split at h
+  · rename_i e' _
+    have h1 := h.ite
+    cases hc : (Cnd.cmp .eq .x e e').ev ρ with
+    | false => exact (h1.2 hc).bad.elim
+    | true =>
+      have h2 : evCmp .eq (evx e ρ) (evx e' ρ) = true := hc
+      have h3 : evx e ρ = evx e' ρ := by simpa [evCmp] using h2
+      exact ⟨e', h3.symm, h1.1 hc⟩
+  · exact ⟨e, rfl, h⟩
+
 theorem moves_ok (hp : Set_ p args b) {K : Nat → Q} {Z : Now → (BitVec 64 → Prop) → Prop}
     (hK : ∀ (q : Now) (W : BitVec 64 → Prop) (m : Mem) (ρ' : Env) (τ : Nat → BitVec 64), Lift args q.ρ ρ' → Rep b W m → Ends rw sk I τ (K q.n) (q.n + args.length) ρ' m → Z q W) :
     ∀ (l : List Move) (q : Now) {W : BitVec 64 → Prop} {m : Mem} {ρ' : Env} {τ : Nat → BitVec 64}, Lift args q.ρ ρ' → Rep b W m →
@@ -553,11 +622,13 @@ theorem moves_ok (hp : Set_ p args b) {K : Nat → Q} {Z : Now → (BitVec 64 �
         simp only [Move.run] at hq
         split at hq
         · cases hq
-          have h1 : Ends rw sk I τ (if p.to.contains pc then wrQ pc roomy mw (offQ p a) (.lit 0) (movesQ p K t q.n) else movesQ p K t q.n) (q.n + args.length) ρ' m := h
+          have h1 : Ends rw sk I τ (if p.to.contains pc then swapQ p pc (offQ p a) (fun e => wrQ pc roomy mw e (.lit 0) (movesQ p K t q.n)) else movesQ p K t q.n) (q.n + args.length) ρ' m := h
           refine ⟨True.intro, ?_⟩
           split at h1
-          · have h2 := h1.wr
-            rw [off_ev hp hl] at h2
+          · obtain ⟨e', he, h1⟩ := swap_ok h1
+            have he : e'.ev ρ' .x = evx a q.ρ - b.1 := he.trans (off_ev hp hl a)
+            have h2 := h1.wr
+            rw [he] at h2
             refine moves_ok hp hK t _ hl (hr.wr (fun _ h => .inl h) fun x hx => .inr ?_) h2
             generalize e : evx a q.ρ = y at hx
             rwa [show b.1 + (y - b.1) = y by bv_omega] at hx
@@ -605,8 +676,188 @@ theorem moves_ok (hp : Set_ p args b) {K : Nat → Q} {Z : Now → (BitVec 64 �
         · exact h1.bad.elim
     · trivial
 
-theorem end_ok (hp : Set_ p args b) (hW : Rep b W m) {n : Nat} {ρ ρ' : Env} {τ : Nat → BitVec 64} (hl : Lift args ρ ρ')
-    (h : Ends rw sk I τ (endQ p (n + args.length)) (n + args.length) ρ' m) : ∀ x, Area.has b x → W x := by
+theorem fours_ok {len : E} {ρ : Env} {n : Nat} (hf : fours len = true) (hn : n < 2 ^ 64) (h : evx len ρ = BitVec.ofNat 64 n) : n % 4 = 0 := by
+  unfold fours at hf
+  split at hf
+  · rename_i a s
+    have h1 : evx a ρ * BitVec.ofNat 64 s = BitVec.ofNat 64 n := h
+    have h2 := congrArg BitVec.toNat h1
+    rw [BitVec.toNat_mul, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mul_mod_mod, Nat.mod_eq_of_lt hn] at h2
+    have hs : 4 ∣ s := Nat.dvd_of_mod_eq_zero (beq_iff_eq.1 hf)
+    have h3 : 4 ∣ (evx a ρ).toNat * s := Nat.dvd_trans hs (Nat.dvd_mul_left _ _)
+    have h4 : 4 ∣ (evx a ρ).toNat * s % 2 ^ 64 := (Nat.dvd_mod_iff (by decide)).2 h3
+    rw [h2] at h4
+    exact Nat.mod_eq_zero_of_dvd h4
+  · cases hf
+
+theorem head_end (hp : Set_ p args b) (hW : Rep b W m) {n : Nat} {ρ ρ' : Env} {τ : Nat → BitVec 64} {L : E} (hl : Lift args ρ ρ') (hf : fours p.len = true)
+    (hL : ebelow n L = true) (h : Ends rw sk I τ (headQ p.len L n) n ρ' m) : ∀ x, Area.has b x → W x := by
+  intro x hx
+  have hx : (x - b.1).toNat < b.2 := hx
+  have hz := hp.size
+  have h0 := len_ev hp hl
+  have h4 := fours_ok (ρ := ρ') hf hz h0
+  have h1 := h.ite
+  cases hc : (Cnd.cmp .ule .x p.len L).ev ρ' with
+  | false => exact (h1.2 hc).bad.elim
+  | true =>
+    have h2 : (evx p.len ρ').toNat ≤ (evx L ρ').toNat := of_decide_eq_true hc
+    rw [show evx p.len ρ' = BitVec.ofNat 64 b.2 from h0, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hz] at h2
+    obtain ⟨j, ej⟩ : ∃ j, (x - b.1).toNat = j := ⟨_, rfl⟩
+    rw [ej] at hx
+    obtain ⟨v, ev⟩ : ∃ v, v = BitVec.ofNat 64 (4 * (j / 4)) := ⟨_, rfl⟩
+    have hv : v.toNat = 4 * (j / 4) := by
+      rw [ev, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    have h3 := (h1.1 hc).hav v
+    rw [show zx .x v = v from BitVec.setWidth_eq v] at h3
+    have e1 := var_set ρ' n .x v
+    have e2 : evx L (ρ'.set n (Val.mk .x v)) = evx L ρ' := ev_agree (Agree.set (fun _ _ => rfl)).1 L hL .x
+    have hd : (Cnd.cmp .ule .x (.var .x n) (.bin .sub L (.lit 4))).ev (ρ'.set n (Val.mk .x v)) = true := by
+      have key : v.toNat ≤ (evx L ρ' - BitVec.ofNat 64 4).toNat := by
+        have h5 := (evx L ρ').isLt
+        rw [hv, BitVec.toNat_sub, BitVec.toNat_ofNat]
+        omega
+      show decide (((E.var .x n).ev (ρ'.set n (Val.mk .x v)) .x).toNat ≤ (evx L (ρ'.set n (Val.mk .x v)) - BitVec.ofNat 64 4).toNat) = true
+      rw [e1, e2]
+      exact decide_eq_true key
+    obtain ⟨u, h5, _⟩ := (h3.ite.1 hd).load
+    rw [e1] at h5
+    have h6 := ldM_got (mw := .w) (v := u) h5 (j % 4) (Nat.mod_lt _ (by decide))
+    have e3 : v + BitVec.ofNat 64 (j % 4) = x - b.1 := by
+      rw [ev, ← BitVec.ofNat_add, Nat.div_add_mod, ← ej, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    rw [e3] at h6
+    have h7 := hW _ h6
+    rwa [show b.1 + (x - b.1) = x by bv_omega] at h7
+
+theorem ringy_low {ρ : Env} : ∀ {e : E}, ringy e = true → of64 .w (evx e ρ) = e.ev ρ .w
+  | .lit n, _ => by
+    show (BitVec.ofNat 64 n).setWidth 32 = BitVec.ofNat 32 n
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+    omega
+  | .var .w i, _ => by
+    show ((ρ i).at32.setWidth 64).setWidth 32 = (ρ i).at32
+    apply BitVec.eq_of_toNat_eq
+    have := (ρ i).at32.isLt
+    rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+    omega
+  | .var .x _, _ => rfl
+  | .bin .add a b, h =>
+    have h := Bool.and_eq_true_iff.1 h
+    (of64_add .w (evx a ρ) (evx b ρ)).trans (congr (congrArg (fun x y : BitVec 32 => x + y) (ringy_low h.1)) (ringy_low h.2))
+  | .bin .sub a b, h =>
+    have h := Bool.and_eq_true_iff.1 h
+    (of64_sub .w (evx a ρ) (evx b ρ)).trans (congr (congrArg (fun x y : BitVec 32 => x - y) (ringy_low h.1)) (ringy_low h.2))
+  | .bin .mul a b, h =>
+    have h := Bool.and_eq_true_iff.1 h
+    (of64_mul .w (evx a ρ) (evx b ρ)).trans (congr (congrArg (fun x y : BitVec 32 => x * y) (ringy_low h.1)) (ringy_low h.2))
+
+theorem ringy_nat {e : E} {ρ : Env} (h : ringy e = true) : (evx e ρ).toNat % 2 ^ 32 = (e.ev ρ .w).toNat := by
+  rw [← ringy_low h]
+  exact (BitVec.toNat_setWidth ..).symm
+
+theorem counter_low {a : E} {ρ : Env} (h : counter a = true) : (evx a ρ).toNat < 2 ^ 32 := by
+  unfold counter at h
+  split at h
+  · rename_i i
+    show ((ρ i).at32.setWidth 64).toNat < _
+    have := (ρ i).at32.isLt
+    rw [BitVec.toNat_setWidth]
+    omega
+  · cases h
+
+theorem word_at {n s i : Nat} {ρ : Env} {τ : Nat → BitVec 64} (h1 : s % 4 = 0) (h2 : 0 < s) (e1 : (E.var .x n).ev ρ .x = BitVec.ofNat 64 (i / s))
+    (h : Ends rw sk I τ (wordsQ (.bin .mul (.var .x n) (.lit s)) (s / 4) 0) (n + 1) ρ m) : (m (BitVec.ofNat 64 i)).isSome = true := by
+  have hr : i % s < s := Nat.mod_lt _ h2
+  have h6 := words_ok (by simp [ebelow]) h (i % s / 4) (Nat.zero_le _) (by rw [Nat.zero_add]; omega) (i % s % 4) (Nat.mod_lt _ (by decide))
+  have e4 : evx (.bin .mul (.var .x n) (.lit s)) ρ = BitVec.ofNat 64 (i / s) * BitVec.ofNat 64 s := congrArg (fun y : BitVec 64 => y * BitVec.ofNat 64 s) e1
+  rwa [e4, ← BitVec.ofNat_mul, ← BitVec.ofNat_add, ← BitVec.ofNat_add, show i / s * s + 4 * (i % s / 4) + i % s % 4 = i by
+    have := Nat.div_add_mod' i s
+    omega] at h6
+
+theorem times_end (hp : Set_ p args b) (hW : Rep b W m) {n s : Nat} {w : Width} {a B C : E} {ρ ρ' : Env} {τ : Nat → BitVec 64} (hl : Lift args ρ ρ')
+    (hq : p.len = .bin .mul a (.lit s)) (ho : timesOk w s a B C n = true) (h : Ends rw sk I τ (timesQ w s a B C n) n ρ' m) : ∀ x, Area.has b x → W x := by
+  intro x hx
+  have hx : (x - b.1).toNat < b.2 := hx
+  have hz := hp.size
+  have h0 : evx p.len ρ' = BitVec.ofNat 64 b.2 := len_ev hp hl
+  rw [hq] at h0
+  have h0 : evx a ρ' * BitVec.ofNat 64 s = BitVec.ofNat 64 b.2 := h0
+  unfold timesOk at ho
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at ho
+  obtain ⟨⟨⟨hs, h2⟩, hC⟩, ho⟩ := ho
+  have h1 := h.ite
+  cases hc : (Cnd.cmp .eq .x a B).ev ρ' with
+  | false => exact (h1.2 hc).bad.elim
+  | true =>
+    have e0 : evx a ρ' = evx B ρ' := by
+      have h9 : evCmp .eq (evx a ρ') (evx B ρ') = true := hc
+      simpa [evCmp] using h9
+    have h3 := (h1.1 hc).ite
+    cases hd : (Cnd.cmp .ule w B C).ev ρ' with
+    | false => exact (h3.2 hd).bad.elim
+    | true =>
+      have h4 : (B.ev ρ' w).toNat ≤ (C.ev ρ' w).toNat := of_decide_eq_true hd
+      have h5 : (evx a ρ').toNat ≤ (evx C ρ').toNat := by
+        rw [e0]
+        cases w with
+        | x => exact h4
+        | w =>
+          rw [show decide (Width.w = Width.x) = false from rfl, Bool.false_or, Bool.and_eq_true, Bool.and_eq_true] at ho
+          have e1 := counter_low (ρ := ρ') ho.2
+          rw [e0] at e1
+          have e2 := ringy_nat (ρ := ρ') ho.1.1
+          have e3 := ringy_nat (ρ := ρ') ho.1.2
+          have := Nat.mod_le (evx C ρ').toNat (2 ^ 32)
+          rw [Nat.mod_eq_of_lt e1] at e2
+          omega
+      obtain ⟨i, ei⟩ : ∃ i, (x - b.1).toNat = i := ⟨_, rfl⟩
+      rw [ei] at hx
+      have hi : i / s ≤ i := Nat.div_le_self _ _
+      have h6 := (h3.1 hd).hav (BitVec.ofNat 64 (i / s))
+      rw [show zx .x (BitVec.ofNat 64 (i / s)) = BitVec.ofNat 64 (i / s) from BitVec.setWidth_eq (BitVec.ofNat 64 (i / s))] at h6
+      have e4 := var_set ρ' n .x (BitVec.ofNat 64 (i / s))
+      have e5 : evx C (ρ'.set n (Val.mk .x (BitVec.ofNat 64 (i / s)))) = evx C ρ' := ev_agree (Agree.set (fun _ _ => rfl)).1 C hC .x
+      have h7 : i / s < (evx a ρ').toNat := by
+        generalize evx a ρ' = y at h0
+        have h8 := congrArg BitVec.toNat h0
+        rw [BitVec.toNat_mul, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mul_mod_mod, Nat.mod_eq_of_lt hz] at h8
+        refine (Nat.div_lt_iff_lt_mul h2).2 (Nat.lt_of_lt_of_le hx ?_)
+        rw [← h8]
+        exact Nat.mod_le _ _
+      have hg : (Cnd.cmp .ult .x (.var .x n) C).ev (ρ'.set n (Val.mk .x (BitVec.ofNat 64 (i / s)))) = true := by
+        have key : (BitVec.ofNat 64 (i / s)).toNat < (evx C ρ').toNat := by
+          rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+          omega
+        show decide (((E.var .x n).ev (ρ'.set n (Val.mk .x (BitVec.ofNat 64 (i / s)))) .x).toNat < (evx C (ρ'.set n (Val.mk .x (BitVec.ofNat 64 (i / s))))).toNat) = true
+        rw [e4, e5]
+        exact decide_eq_true key
+      have h8 := hW _ (word_at hs h2 e4 (h6.ite.1 hg))
+      rwa [← ei, BitVec.ofNat_toNat, BitVec.setWidth_eq, show b.1 + (x - b.1) = x by bv_omega] at h8
+
+theorem end_ok (hp : Set_ p args b) (hW : Rep b W m) {to : Option Tail} {n : Nat} {ρ ρ' : Env} {τ : Nat → BitVec 64} (hl : Lift args ρ ρ')
+    (h : Ends rw sk I τ (endQ p to (n + args.length)) (n + args.length) ρ' m) : ∀ x, Area.has b x → W x := by
+  cases to with
+  | some t =>
+    cases t with
+    | room L =>
+      have h : Ends rw sk I τ (if fours p.len = true ∧ ebelow (n + args.length) L = true then headQ p.len L (n + args.length) else bad 0) (n + args.length) ρ' m := h
+      split at h
+      · rename_i hc
+        exact head_end hp hW hl hc.1 hc.2 h
+      · exact h.bad.elim
+    | times w B C =>
+      have h : Ends rw sk I τ (tailQ p.len (n + args.length) (.times w B C)) (n + args.length) ρ' m := h
+      unfold tailQ at h
+      dsimp only at h
+      split at h
+      · rename_i a s hq
+        split at h
+        · rename_i ho
+          exact times_end hp hW hl hq ho h
+        · exact h.bad.elim
+      · exact h.bad.elim
+  | none =>
   intro x hx
   have hx : (x - b.1).toNat < b.2 := hx
   have key (h : (m (x - b.1)).isSome = true) : W x := by
@@ -658,23 +909,43 @@ theorem end_ok (hp : Set_ p args b) (hW : Rep b W m) {n : Nat} {ρ ρ' : Env} {�
         rw [BitVec.toNat_mul, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mul_mod_mod, Nat.mod_eq_of_lt hsz] at h6
         rw [← h6]
         exact Nat.mod_le _ _
-      have hr : i % s < s := Nat.mod_lt _ h2
-      have h6 := words_ok (by simp [ebelow]) (h4.ite.1 hc) (i % s / 4) (Nat.zero_le _) (by rw [Nat.zero_add]; omega) (i % s % 4) (Nat.mod_lt _ (by decide))
-      refine key ?_
-      have e4 : evx (.bin .mul (.var .x (n + args.length)) (.lit s)) (ρ'.set (n + args.length) (Val.mk .x (BitVec.ofNat 64 (i / s)))) = BitVec.ofNat 64 (i / s) * BitVec.ofNat 64 s :=
-        congrArg (fun y : BitVec 64 => y * BitVec.ofNat 64 s) e1
-      rw [e4, ← BitVec.ofNat_mul, ← BitVec.ofNat_add, ← BitVec.ofNat_add, show i / s * s + 4 * (i % s / 4) + i % s % 4 = i by
-        have := Nat.div_add_mod' i s
-        omega, BitVec.ofNat_toNat, BitVec.setWidth_eq] at h6
-      exact h6
+      have h6 := word_at h1 h2 e1 (h4.ite.1 hc)
+      rw [show i = (x - b.1).toNat from rfl, BitVec.ofNat_toNat, BitVec.setWidth_eq] at h6
+      exact key h6
     · rw [← hq] at h0
       exact bytes h0
   · rw [← hq] at h0
     exact bytes h0
 
-theorem body_ok (hp : Set_ p args b) {M : Mem} {Z : Exit rw → Prop} (hW : Rep b W m)
+theorem bridge_ok {k : Q} {n : Nat} {ρ : Env} {τ : Nat → BitVec 64} : ∀ {l : List (E × E)}, Ends rw sk I τ (bridgeQ l k) n ρ m → Ends rw sk I τ k n ρ m
+  | [], h => h
+  | (a, b) :: t, h => by
+    unfold bridgeQ at h
+    split at h
+    · rename_i hr
+      have h1 := h.ite
+      cases hc : (Cnd.cmp .ult .w a b).ev ρ with
+      | false => exact bridge_ok (h1.2 hc)
+      | true =>
+        have h2 := (h1.1 hc).ite
+        cases hd : (Cnd.cmp .ult .x a (.lit (2 ^ 32))).ev ρ with
+        | false => exact bridge_ok (h2.2 hd)
+        | true =>
+          have h3 := (h2.1 hd).ite
+          refine bridge_ok (h3.1 ?_)
+          have h4 : (a.ev ρ .w).toNat < (b.ev ρ .w).toNat := of_decide_eq_true hc
+          have h5 : (evx a ρ).toNat < (BitVec.ofNat 64 (2 ^ 32)).toNat := of_decide_eq_true hd
+          have e1 := ringy_nat (ρ := ρ) hr.1
+          have e2 := ringy_nat (ρ := ρ) hr.2
+          have h5 : (evx a ρ).toNat < 2 ^ 32 := h5
+          rw [Nat.mod_eq_of_lt h5] at e1
+          have h6 := Nat.mod_le (evx b ρ).toNat (2 ^ 32)
+          exact decide_eq_true (show (evx a ρ).toNat < (evx b ρ).toNat by omega)
+    · exact bridge_ok h
+
+theorem body_ok (hp : Set_ p args b) {to : Aid} {M : Mem} {Z : Exit rw → Prop} (hW : Rep b W m)
     (h1 : (∀ x, Area.has b x → W x) → ∀ r, Z (.ret r)) (h2 : ∀ h as z, I h (args ++ as) m → Z (.jump h as z)) :
-    ∀ (q : Prog) (n : Nat) {ρ ρ' : Env} {z : Mem} {τ : Nat → BitVec 64}, Lift args ρ ρ' → Ends rw sk I τ (bodyQ p q n) (n + args.length) ρ' m → Body (rw := rw) b W M Z q n ρ z := by
+    ∀ (q : Prog) (n : Nat) {ρ ρ' : Env} {z : Mem} {τ : Nat → BitVec 64}, Lift args ρ ρ' → Ends rw sk I τ (bodyQ p to q n) (n + args.length) ρ' m → Body (rw := rw) b W M Z q n ρ z := by
   have hg := hp.g
   have hav1 {pc : Nat} {w : Width} {k : Q} {ρ1 ρ2 : Env} {j : Nat} {τ : Nat → BitVec 64} {m : Mem} (h : Ends rw sk I τ (hav pc w (j + args.length) k) (j + args.length) ρ1 m) (hl : Lift args ρ2 ρ1) (v : BitVec w.bits) :
       Lift args (ρ2.set j (Val.mk w v)) (ρ1.set (j + args.length) (Val.mk w v)) ∧
@@ -687,7 +958,7 @@ theorem body_ok (hp : Set_ p args b) {M : Mem} {Z : Exit rw → Prop} (hW : Rep 
   | ret e =>
     intro n ρ ρ' z τ hl h
     refine h1 (fun x hx => ?_) _
-    have h : Ends rw sk I τ (endQ p (n + p.ws.length)) (n + args.length) ρ' m := h
+    have h : Ends rw sk I τ (endQ p to.to (n + p.ws.length)) (n + args.length) ρ' m := h
     rw [hg] at h
     exact end_ok hp hW hl h x hx
   | jump h as =>
@@ -702,20 +973,20 @@ theorem body_ok (hp : Set_ p args b) {M : Mem} {Z : Exit rw → Prop} (hW : Rep 
     rwa [h4] at h3
   | bind w r k ih =>
     intro n ρ ρ' z τ hl h
-    have h3 := Ends.bind (h : Ends rw sk I τ (.bind w (upR p.ws.length r) (bodyQ p k (n + 1))) (n + args.length) ρ' m)
+    have h3 := Ends.bind (h : Ends rw sk I τ (.bind w (upR p.ws.length r) (bodyQ p to k (n + 1))) (n + args.length) ρ' m)
     rw [hg, hl.upR, Nat.add_right_comm] at h3
     exact ih (n + 1) (hl.set n _) h3
   | ite c t f iht ihf =>
     intro n ρ ρ' z τ hl h
-    have h3 := Ends.ite (h : Ends rw sk I τ (.ite (upC p.ws.length c) (bodyQ p t n) (bodyQ p f n)) (n + args.length) ρ' m)
+    have h3 := Ends.ite (h : Ends rw sk I τ (.ite (upC p.ws.length c) (bridgeQ to.via (bodyQ p to t n)) (bridgeQ to.via (bodyQ p to f n))) (n + args.length) ρ' m)
     rw [hg, hl.upC] at h3
     unfold Body
     split
-    · rename_i hc; exact iht n hl (h3.1 hc)
-    · rename_i hc; exact ihf n hl (h3.2 (Bool.eq_false_iff.2 hc))
+    · rename_i hc; exact iht n hl (bridge_ok (h3.1 hc))
+    · rename_i hc; exact ihf n hl (bridge_ok (h3.2 (Bool.eq_false_iff.2 hc)))
   | callT w g as k ih =>
     intro n ρ ρ' z τ hl h
-    have h : Ends rw sk I τ (hav 0 w (n + p.ws.length) (bodyQ p k (n + 1))) (n + args.length) ρ' m := h
+    have h : Ends rw sk I τ (hav 0 w (n + p.ws.length) (bodyQ p to k (n + 1))) (n + args.length) ρ' m := h
     rw [hg] at h
     obtain ⟨h3, h4⟩ := hav1 h hl ((noCalls.on M).t w g (argVals ρ as))
     exact ih (n + 1) h3 h4
@@ -728,7 +999,7 @@ theorem body_ok (hp : Set_ p args b) {M : Mem} {Z : Exit rw → Prop} (hW : Rep 
       | [], h => exact (Ends.bad (h : Ends rw sk I τ (bad 0) (n + args.length) ρ' m)).elim
       | (.w, a) :: as, h => exact (Ends.bad (h : Ends rw sk I τ (bad 0) (n + args.length) ρ' m)).elim
       | (.x, a) :: as, h =>
-        have h : Ends rw sk I τ (aside p (askedPc ((.x, a) :: as)) (pullOf w (g - outBase)).mw.bytes a (hav 0 w (n + p.ws.length) (bodyQ p k (n + 1)))) (n + args.length) ρ' m := h
+        have h : Ends rw sk I τ (aside p (askedPc ((.x, a) :: as)) (pullOf w (g - outBase)).mw.bytes a (hav 0 w (n + p.ws.length) (bodyQ p to k (n + 1)))) (n + args.length) ρ' m := h
         have hb := mwb_le (pullOf w (g - outBase)).mw
         obtain ⟨h3, h4⟩ := aside_ok (W := W) hp hl (mwb_pos _).1 (by omega) h
         rw [hg] at h4
@@ -739,7 +1010,7 @@ theorem body_ok (hp : Set_ p args b) {M : Mem} {Z : Exit rw → Prop} (hW : Rep 
     · trivial
   | load w o k ih =>
     intro n ρ ρ' z τ hl h
-    have h : Ends rw sk I τ (hav 0 w (n + p.ws.length) (bodyQ p k (n + 1))) (n + args.length) ρ' m := h
+    have h : Ends rw sk I τ (hav 0 w (n + p.ws.length) (bodyQ p to k (n + 1))) (n + args.length) ρ' m := h
     rw [hg] at h
     unfold Body
     split
@@ -755,7 +1026,7 @@ theorem body_ok (hp : Set_ p args b) {M : Mem} {Z : Exit rw → Prop} (hW : Rep 
     · trivial
   | loadN hf o k ih =>
     intro n ρ ρ' z τ hl h
-    have h : Ends rw sk I τ (hav 0 .w (n + p.ws.length) (bodyQ p k (n + 1))) (n + args.length) ρ' m := h
+    have h : Ends rw sk I τ (hav 0 .w (n + p.ws.length) (bodyQ p to k (n + 1))) (n + args.length) ρ' m := h
     rw [hg] at h
     unfold Body
     split
@@ -774,8 +1045,8 @@ end
 
 def Stands (c : Cfg) (h : Nat) (as : List Val) (m : Mem) : Prop := ∃ ws I, c.ps[h]? = some ws ∧ c.invs[h]? = some I ∧ InvOk ws I as m
 
-theorem runs_ok {rw : Width} {p : Plan} {args : List Val} {b : Area} {bs : List Blk} {c : Cfg} {pre : Ask} (hp : Set_ p args b) (hs : c.sk = []) (hc : c.cs.isEmpty = true)
-    (h1 : passes c (quests p bs c) pre = true) : ∀ (k h : Nat) (as : List Val) (z M : Mem) (ans : List Answer) (hb : HeapB) (W : BitVec 64 → Prop) (m : Mem),
+theorem runs_ok {rw : Width} {p : Plan} {args : List Val} {b : Area} {bs : List Blk} {c : Cfg} {tos : List Aid} {pre : Ask} (hp : Set_ p args b) (hs : c.sk = []) (hc : c.cs.isEmpty = true)
+    (h1 : passes c (quests p bs c tos) pre = true) : ∀ (k h : Nat) (as : List Val) (z M : Mem) (ans : List Answer) (hb : HeapB) (W : BitVec 64 → Prop) (m : Mem),
       Stands c h (args ++ as) m → Rep b W m → Runs rw bs b k h as z M ans hb W
   | 0, _, _, _, _, _, _, _, _, _, _ => True.intro
   | k + 1, h, as, z, M, ans, hb, W, m, ⟨ws, I, e1, e2, e3⟩, hr => by
@@ -785,14 +1056,12 @@ theorem runs_ok {rw : Width} {p : Plan} {args : List Val} {b : Area} {bs : List 
       · rw [List.getElem?_eq_none h'] at e1; cases e1
     have hl : ws.length = as.length + args.length := by
       rw [← e3.1, List.length_map, List.length_append, Nat.add_comm]
-    have hbody : A64Safe.body (quests p bs c) h = quest p (blockAt bs h) as.length := by
+    have hbody : A64Safe.body (quests p bs c tos) h = quest p (tos.getD h {}) (blockAt bs h) as.length := by
       unfold A64Safe.body quests
       rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hh]
-      show quest p (blockAt bs h) ((c.ps.getD h []).length - p.ws.length) = _
-      rw [List.getD_eq_getElem?_getD, e1, hp.g]
-      show quest p _ (ws.length - _) = _
-      rw [hl, Nat.add_sub_cancel]
-    have he : Ends rw c.sk (Stands c) (fun _ => 0#64) (quest p (blockAt bs h) as.length) (as.length + args.length) (envOf (args ++ as)) m := by
+      show quest p (tos.getD h {}) (blockAt bs h) ((c.ps.getD h []).length - p.ws.length) = _
+      rw [show c.ps.getD h [] = ws by rw [List.getD_eq_getElem?_getD, e1]; rfl, hp.g, hl, Nat.add_sub_cancel]
+    have he : Ends rw c.sk (Stands c) (fun _ => 0#64) (quest p (tos.getD h {}) (blockAt bs h) as.length) (as.length + args.length) (envOf (args ++ as)) m := by
       intro σ _
       have h2 := head_ok (rw := rw) (src_ok hc σ) h1 e1 e2 e3
       rw [hbody, List.length_append, Nat.add_comm args.length] at h2
@@ -802,7 +1071,7 @@ theorem runs_ok {rw : Width} {p : Plan} {args : List Val} {b : Area} {bs : List 
         · rw [hs] at hy; cases hy
       · exact .inr ⟨h', a, m', ⟨ws', I', e4, e5, e6⟩, h3⟩
     unfold Runs
-    refine moves_ok (I := Stands c) hp (K := bodyQ p (blockAt bs h).body) (fun q W m ρ' τ hl hr h2 => ?_) _ ⟨as.length, envOf as, M, ans, z, hb⟩ (Lift.start args as) hr he
+    refine moves_ok (I := Stands c) hp (K := bodyQ p (tos.getD h {}) (blockAt bs h).body) (fun q W m ρ' τ hl hr h2 => ?_) _ ⟨as.length, envOf as, M, ans, z, hb⟩ (Lift.start args as) hr he
     refine body_ok (I := Stands c) hp hr (fun h3 _ => h3) (fun h' as' z' h3 => ?_) _ _ hl h2
     exact runs_ok hp hs hc h1 k h' as' z' q.M q.ans q.hp W m h3 hr
 
@@ -984,8 +1253,8 @@ theorem twice {as : List Val} {rs : List Rng} (h : rs.length = as.length) (hi : 
       rfl
     simp only [e2, Nat.le_refl, decide_true, Bool.and_self]
 
-theorem fills {rw : Width} {ws : List Width} {bs : List Blk} {at_ : Nat} {size : Size} {to : List Nat} {c : Cfg} {ap : List (Nat × Size)} {hint : List (Nat × Nat)}
-    (h : ok ws bs at_ size to c ap hint = true) : Fills rw ws bs at_ size ap := by
+theorem fills {rw : Width} {ws : List Width} {bs : List Blk} {at_ : Nat} {size : Size} {to : List Nat} {c : Cfg} {ap : List (Nat × Size)} {hint : List (Nat × Nat)} {tos : List Aid} {near : List (Nat × E)}
+    (h : ok ws bs at_ size to c ap hint tos near = true) : Fills rw ws bs at_ size ap := by
   intro as hw hs a ha hap k M ans
   unfold ok at h
   split at h
@@ -995,7 +1264,7 @@ theorem fills {rw : Width} {ws : List Width} {bs : List Blk} {at_ : Nat} {size :
     subst hw
     obtain ⟨h6, h7⟩ := len_ok hlen
     have hi := (List.getElem?_eq_some_iff.1 ha).1
-    have hp : Set_ ⟨as.map Val.wd, at_, len, to, aps, hint⟩ as (a, size.ev noMem noMem (as.map .val) 0) := by
+    have hp : Set_ ⟨as.map Val.wd, at_, len, to, aps, hint, near⟩ as (a, size.ev noMem noMem (as.map .val) 0) := by
       refine ⟨rfl, hi, ?_, h6, h7, hs, ap_ok haps hap⟩
       show (envOf as at_).at64 = a
       unfold envOf

@@ -167,6 +167,22 @@ def rdE (st : St) (r : Reg) (w : Width) : Option E :=
     | .low e, .w => some e
     | _, _ => none
 
+def nearE (st : St) (r : Reg) (w : Width) : Option E :=
+  match rdE st r w with
+  | some e => some e
+  | none =>
+    match getR st.regs r.toNat with
+    | .frame k => if k % 16 = 0 then none else some (.lit (k % 16))
+    | _ => none
+
+def nearBit (st : St) (r : Reg) (w : Width) (b : Nat) : Option E :=
+  match rdE st r w with
+  | some e => some e
+  | none =>
+    match getR st.regs r.toNat with
+    | .frame k => if b < 4 then some (.lit (k % 16)) else none
+    | _ => none
+
 def lowE (st : St) (r : Reg) (w : Width) (fits : Bool) : Option E :=
   match rdE st r w with
   | some e => some e
@@ -1257,14 +1273,14 @@ def instrI (u : Fn) (pc : Nat) (st : St) (i : Instr) (k : Nat → St → Res) : 
     | some t => k t st
     | none => .error (jumpOut pc (imm.signExtend 64 <<< 2))
   | .bCond c imm => go (known st.fl c) (imm.signExtend 64 <<< 2)
-  | .cbz w rt imm => go ((rdE st rt w).map fun a => .cmp .eq w a (.lit 0)) (imm.signExtend 64 <<< 2)
-  | .cbnz w rt imm => go ((rdE st rt w).map fun a => .cmp .ne w a (.lit 0)) (imm.signExtend 64 <<< 2)
+  | .cbz w rt imm => go ((nearE st rt w).map fun a => .cmp .eq w a (.lit 0)) (imm.signExtend 64 <<< 2)
+  | .cbnz w rt imm => go ((nearE st rt w).map fun a => .cmp .ne w a (.lit 0)) (imm.signExtend 64 <<< 2)
   | .tbz rt b imm =>
     let w := if b.toNat < 32 then Width.w else Width.x
-    go ((rdE st rt w).map fun a => .not (.bit w a b.toNat)) (imm.signExtend 64 <<< 2)
+    go ((nearBit st rt w b.toNat).map fun a => .not (.bit w a b.toNat)) (imm.signExtend 64 <<< 2)
   | .tbnz rt b imm =>
     let w := if b.toNat < 32 then Width.w else Width.x
-    go ((rdE st rt w).map fun a => .bit w a b.toNat) (imm.signExtend 64 <<< 2)
+    go ((nearBit st rt w b.toNat).map fun a => .bit w a b.toNat) (imm.signExtend 64 <<< 2)
   | .pac (.bti _) | .pac .paciasp | .pac .autiasp => k (pc + 1) st
   | i =>
     match valX st i with

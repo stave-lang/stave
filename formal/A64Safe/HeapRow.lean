@@ -1,5 +1,5 @@
 import A64Safe.HeapText
-import A64Safe.HeapOnce
+import A64Safe.HeapCalm
 import A64Safe.HeapDrop
 import A64Safe.OutRow
 
@@ -134,9 +134,11 @@ def apartOf (w : Want) : Bool :=
   let near := (w.args.filter (·.2.isPtr)).length + w.globs.length
   2 ≤ near + (w.shapes.map fun s => s.bufs.length + (s.cells.filter (link ·.2)).length).sum
 
-def tell (r : OutRow.Req) (w : Want) (l : OLifted) (drops : List (Nat × Nat) := []) : R Told1 := do
+def tell (r : OutRow.Req) (w : Want) (l : OLifted) (drops : List (Nat × Nat) := []) (hushed : Option Hushed := none) : R Told1 := do
   let w := { w with lits := OutRow.litsOf l }
   let ns := l.o.u.heads.map (·.params.length)
+  let origin := l.blocks
+  let l := if hushed.isSome then { l with blocks := A64Safe.Chk.hush l.blocks } else l
   let base := l.blocks
   let bs := A64Safe.Chk.onces ns base
   let (ns, l) := if A64Safe.Chk.fitting ns base && bs != base then (ns, { l with blocks := bs }) else ([], l)
@@ -151,8 +153,9 @@ def tell (r : OutRow.Req) (w : Want) (l : OLifted) (drops : List (Nat × Nat) :=
   let names := (if w.args.any (·.2.isPtr) then ["buffers"] else []) ++ (if apartOf w then ["objects:apart"] else []) ++ (if w.shapes.isEmpty then [] else ["fields"]) ++
     (if w.shapes.any fun s => s.cells.any fun (_, c) => match c with | .link _ _ true none => true | _ => false then ["links"] else []) ++
     (if w.globs.isEmpty then [] else ["globals"]) ++ (if OutRow.hasPac l.o.u then ["no_pac"] else []) ++ (if heapy then ["blocks"] else []) ++
-    OutRow.contractNames kept ++ r.unknown.map (fun s => s!"callee:{s}") ++ OutRow.byPointer r l
-  let given := (if names.isEmpty then "" else s!"; [assume {" ".intercalate names}]") ++ mark ++ pac
+    OutRow.contractNames kept ++ r.unknown.map (fun s => s!"callee:{s}") ++ OutRow.byPointer r l ++ (if hushed.isSome then ["addresses"] else [])
+  let quiet := if hushed.isSome then "; no check of the compiler is reached; each pointer argument is aligned for its type, and each pointer lies with all its bytes in the lower 2 ^ 52 addresses" else ""
+  let given := (if names.isEmpty then "" else s!"; [assume {" ".intercalate names}]") ++ quiet ++ mark ++ pac
   let given := if names.contains "links" then given ++ "; following the links ends and no node is reached twice, so a ring, a pair of links in both directions, a link to the parent and a node inside another object are left out" else given
   let seen ← drive1 w l [0, 1, 2, 3, 5, 8, 9, 16, 17, 33] 14 260
   let seen ← if seen.bad.isSome || seen.slip.isSome || seen.maybe.isSome || kept.isEmpty || !w.shapes.isEmpty then pure seen else do
@@ -182,7 +185,7 @@ def tell (r : OutRow.Req) (w : Want) (l : OLifted) (drops : List (Nat × Nat) :=
   let wide := thinned wide
   let kept' := thinned kept'
   let drops ← withDrops kept' drops
-  let tw (s : Study1) (strict : Bool) (mes : Option (Array (List Mes1))) : Tw := ⟨w, s, strict, mes, false, [], ns, base⟩
+  let tw (s : Study1) (strict : Bool) (mes : Option (Array (List Mes1))) : Tw := ⟨w, s, strict, mes, false, [], ns, if hushed.isSome then origin else base, hushed⟩
   let said := String.join ((List.range l.blocks.length).map fun h =>
     s!"{r.name} {hx (4 * (l.o.u.heads.toArray[h]!).pc)} ({", ".intercalate ((l.names.toArray)[h]!)}): {" ∧ ".intercalate (factL (tw st false none) h ((l.names.toArray)[h]!) "L" "A" "N")}\n")
   if !st0.missing.isEmpty then return ⟨[row "" "outside" "unknown" "" s!"no place in the given memory fits all runs of {st0.missing.length} accesses{given}"], "", "", said, ""⟩
@@ -208,7 +211,7 @@ def dropOf (s : String) : Option (Nat × Nat) :=
   | ["drop", h, k] => do return (← h.toNat?, ← k.toNat?)
   | _ => none
 
-def special (l : String) : Option (Told1 × String) :=
+def special (l : String) (calm : OutRow.Req → OLifted → Option Hushed := fun _ _ => none) : Option (Told1 × String) :=
   let ws := (l.splitOn " ").filter (· ≠ "")
   let drops := ws.filterMap dropOf
   let l := if drops.isEmpty then l else " ".intercalate (ws.filter fun s => (dropOf s).isNone)
@@ -220,16 +223,28 @@ def special (l : String) : Option (Told1 × String) :=
     if !r.odd.isEmpty then fail s!"not lifted: {oddsText r.odd}"
     else match planO (OutRow.askOf r []) with
       | .error e => fail s!"not lifted: {e.text}"
-      | .ok l => some ((tell r w l drops).run 0x1234567).1 |>.map fun t => ({ t with rows := OutRow.shiftRows r ++ OutRow.strayRows r ++ OutRow.writeRows r l ++ t.rows }, r.name)
+      | .ok l =>
+        let one (h : Option Hushed) : Told1 := ((tell r w l drops h).run 0x1234567).1
+        let t := match calm r l with
+          | none => one none
+          | some h => let t := one (some h); if t.lean == "" then one none else t
+        some t |>.map fun t => ({ t with rows := OutRow.shiftRows r ++ OutRow.strayRows r ++ OutRow.writeRows r l ++ t.rows }, r.name)
 
-def writeMine (out : String) (facts : Bool) (l : String) : IO (Option String) := do
-  match special l with
+def liftedOf (l : String) : Option (OutRow.Req × OLifted) := do
+  let ws := ((l.splitOn " ").filter (· ≠ "")).filter fun s => (dropOf s).isNone
+  let (r, _) ← requestOf (" ".intercalate ws)
+  if !r.odd.isEmpty then none
+  let l ← (planO (OutRow.askOf r [])).toOption
+  return (r, l)
+
+def writeMine (out : String) (facts : Bool) (l : String) (hushed : Option Hushed := none) : IO (Option String) := do
+  match special l fun _ _ => hushed with
   | none => return none
   | some (_, "") => return some s!"bad request: {l}\n"
   | some (t, name) =>
     if facts then IO.eprint t.facts
     for (s, e) in [(t.lean, ".lean"), (t.more, ".more"), (t.last, ".last")] do if s != "" then
-      IO.FS.writeFile (out ++ "/" ++ name ++ e) ("import A64Safe.HeapOnce\nimport A64Run.KnowTable\nimport A64Safe.HeapTac\nimport A64Safe.OutHit\n\nset_option autoImplicit false\nset_option linter.unusedVariables false\nset_option maxRecDepth 100000\n" ++ (if e == ".last" then "set_option maxHeartbeats 1000000\n" else "") ++ "\nopen A64 A64Run A64Safe.Heap\n\n" ++ s)
+      IO.FS.writeFile (out ++ "/" ++ name ++ e) ((if hushed.isSome then "import A64Safe.HeapCalm\nimport A64Safe.ChkParts\nimport A64Safe.LiveVc\n" else "import A64Safe.HeapOnce\n") ++ "import A64Run.KnowTable\nimport A64Safe.HeapTac\nimport A64Safe.OutHit\n\nset_option autoImplicit false\nset_option linter.unusedVariables false\nset_option maxRecDepth 100000\n" ++ (if e == ".last" then "set_option maxHeartbeats 1000000\n" else "") ++ "\nopen A64 A64Run A64Safe.Heap\n\n" ++ s)
     return some (String.join (t.rows.map (· ++ "\n")))
 
 end A64Safe.HeapRow

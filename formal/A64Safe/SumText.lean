@@ -1,5 +1,5 @@
 import A64Safe.SumFind
-import A64Safe.SumTac
+import A64Safe.SumKept
 import A64Safe.OutRow
 
 set_option autoImplicit false
@@ -47,6 +47,7 @@ def noteTx (ns : Names) : Note → String
   | .div w b => s!"¬ {tx ns w b}.toNat = 0"
   | .sdiv w a b => s!"¬ ({tx ns w a}.toNat = {2 ^ (w.bits - 1)} ∧ {tx ns w b}.toNat = {2 ^ w.bits - 1})"
   | .shift w b => s!"{tx ns w b}.toNat < {w.bits}"
+  | .cross o lo hi => s!"{lo} ≤ {tx ns .x o}.toNat ∧ {tx ns .x o}.toNat < {hi}"
   | _ => "False"
 
 def inTx (x : String) : List (String × String) → String
@@ -88,7 +89,7 @@ def questTx (t : Sx) (ns : Names) (c : List Held) (n : Nat) (w : List (String ×
     let (ns', v) := newVar ns n wd
     if g < outBase then "False"
     else match as with
-      | (_, a) :: _ =>
+      | (.x, a) :: _ =>
         let l := pullOf wd (g - outBase)
         let at_ := tx ns .x a
         let num := s!"{v}.toNat"
@@ -152,10 +153,12 @@ def cutAt (s a : String) : String × String := match s.splitOn a with
 
 def termTx (argc ng : Nat) (ps : Array String) (t : Term) : String :=
   let p := linTx argc ps t.pos ng
+  if t.ring != 0 then s!"(min ({p}) ({t.ring} - ({p})))" else
   if t.neg.ts.isEmpty && t.neg.c == 0 then (if t.pos.ts.isEmpty then p else s!"({p})") else s!"(({p}) - ({linTx argc ps t.neg ng}))"
 
-def sumText (f : String) (k : Sketch) (globs : List Nat) (gmap : List (Nat × Nat × Nat)) (strange : List String) : String := Id.run do
+def sumText (f : String) (k : Sketch) (globs : List Nat) (gmap : List (Nat × Nat × Nat)) (strange : List String) (a : Asm := {}) : String := Id.run do
   let s := k.s
+  let tied := !a.cross.isEmpty
   let whole := (Paper.mk f s globs gmap [] []).src strange
   let (fnDef, r) := cutAt whole s!"def {f}.blocks"
   let (_, r) := cutAt r s!"def {f}.bufs"
@@ -217,6 +220,7 @@ def sumText (f : String) (k : Sketch) (globs : List Nat) (gmap : List (Nat × Na
   out := out ++ s!"def {f}.marked : List A64Safe.SBlk :=\n  [{",\n   ".intercalate (k.bs.toList.map sblkS)}]\n\n"
   out := out ++ s!"theorem {f}.agrees : {f}.fn.checkG ({f}.marked.map A64Safe.SBlk.strip) = true := by kernel_rfl\n\n"
   out := out ++ s!"theorem {f}.marks : A64Safe.marksOk {f}.fn {f}.marked = true := by kernel_rfl\n\n"
+  if tied then out := out ++ s!"def {f}.areas : A64Safe.Asm := {All.asmSrc a}\n\n"
   out := out ++ s!"def {f}.bufs" ++ bufDef
   out := out ++ s!"def {f}.inv{binds} : Nat → List Val → Prop\n"
   for h in hs do out := out ++ s!"  | {h}, {pat h} => {factOf h (names h)}\n"
@@ -234,7 +238,7 @@ def sumText (f : String) (k : Sketch) (globs : List Nat) (gmap : List (Nat × Na
   for h in hs do
     let ps := names h
     let ns : Names := (ps.zip (wids h)).zipIdx.map fun ((y, w), i) => (i, ⟨y, w, 2⟩)
-    let b := k.bs[h]!
+    let b := if tied then All.fenced a k.bs[h]! else k.bs[h]!
     let now := rankOf h ps
     let t : Sx := ⟨{ bufs := bufs, invs := factOf, fields := fieldsRef, slots := if useFields then fspecs.map (fun (_, oi, fs) => s!"({argName oi} + {fs.off}#64)") else [] }, spanOf, rankOf, now⟩
     let hbs := String.join ((ps.zip (wids h)).map fun (y, w) => s!" \{{y} : {tyOf w}}")
@@ -242,7 +246,7 @@ def sumText (f : String) (k : Sketch) (globs : List Nat) (gmap : List (Nat × Na
     let hn := String.join ((List.range nf).map fun i => s!"h{i}, ")
     let small := String.join (now.map fun r => s!"{r} < {2 ^ 80} ∧ ")
     out := out ++ s!"theorem {f}.vc{h}{binds'}{roomH}{hbs} (h : {factOf h ps}) :\n  ({small}True) ∧\n  ({beatsTx t ns [] ps.length (spanOf h ps) b.body b.moves}) := by\n  obtain ⟨{hn}_⟩ := h\n{proof (ties h ps argc ng) (offs h ps argc ng)}\n"
-  out := out ++ s!"theorem {f}.holds{binds}{roomH} : ∀ h as, ({f}.plan{apps}).I h as → A64Safe.SBlkP ({f}.bufs{apps}) ({f}.plan{apps}) (A64Safe.sblkAt {f}.marked h) h as{fieldArg} := by\n  intro h as hi\n  replace hi : {f}.inv{apps} h as := hi\n  unfold {f}.inv at hi\n  split at hi\n"
+  out := out ++ s!"theorem {f}.holds{binds}{roomH} : ∀ h as, ({f}.plan{apps}).I h as → A64Safe.SBlkP ({f}.bufs{apps}) ({f}.plan{apps}) (A64Safe.sblkAt {if tied then s!"({f}.marked.map (A64Safe.All.fenced {f}.areas))" else s!"{f}.marked"} h) h as{fieldArg} := by\n  intro h as hi\n  replace hi : {f}.inv{apps} h as := hi\n  unfold {f}.inv at hi\n  split at hi\n"
   for h in hs do
     let ps := names h
     let given := String.join ((argNames ++ ps).map fun y => s!" ({y} := {y})")
@@ -257,10 +261,15 @@ def sumText (f : String) (k : Sketch) (globs : List Nat) (gmap : List (Nat × Na
   let common := s!"{f}.agrees {f}.marks"
   let rest := s!"(by kernel_rfl) ⟨data, hl, hd, {gm}⟩ hp rfl ha hM ({f}.holds{apps}{roomA}) {h0} rfl hB {hF}"
   let gsArg := s!"(gs := {globList}) (P := {f}.plan{apps}) (F := {fieldsRef.getD "[]"})"
+  let or_ := if backs k.bs.toList then "" else "Or"
+  let kept (ans : String) := if tied then s!" ∧ A64Safe.All.Kept{or_} {f}.fn {f}.marked {f}.areas ({vals}) M {ans}" else ""
+  let by_ := if tied then "All.kept_" else "safe_"
+  let gsArg := if tied then s!"(a := {f}.areas) {gsArg}" else gsArg
   if strange.isEmpty && !s.l.o.free && dry s.l.blocks then
-    out := out ++ s!"theorem {f}.safe {head} :\n    A64Safe.Safe {f}.fn {f}.marked s ({vals}) M [] := by\n  kernel_exact A64Safe.safe_plain {gsArg} {common} (by kernel_rfl) {rest}\n\n"
+    out := out ++ s!"theorem {f}.safe {head} :\n    A64Safe.Safe {f}.fn {f}.marked s ({vals}) M []{kept "[]"} := by\n  kernel_exact A64Safe.{by_}plain {gsArg} {common} (by kernel_rfl) {rest}\n\n"
   else
-    out := out ++ s!"theorem {f}.safe {head} :\n    ∃ ans, (dry ({f}.marked.map A64Safe.SBlk.strip) = true → ans = []) ∧ Heard {f}.fn.u base s ans ∧ A64Safe.Safe{if backs k.bs.toList then "" else "Or"} {f}.fn {f}.marked s ({vals}) M ans := by\n  kernel_exact A64Safe.safe_{if backs k.bs.toList then "ask" else "or"} {gsArg} {common} {rest} {if strange.isEmpty && !s.l.o.free then "(A64Safe.no_calls (by kernel_rfl))" else "hs"}\n\n"
+    let told := s!"(dry ({f}.marked.map A64Safe.SBlk.strip) = true → ans = []) ∧ Heard {f}.fn.u base s ans"
+    out := out ++ s!"theorem {f}.safe {head} :\n    ∃ ans, {if tied then s!"({told})" else told} ∧ A64Safe.Safe{or_} {f}.fn {f}.marked s ({vals}) M ans{kept "ans"} := by\n  kernel_exact A64Safe.{by_}{if backs k.bs.toList then "ask" else "or"} {gsArg} {common} {rest} {if strange.isEmpty && !s.l.o.free then "(A64Safe.no_calls (by kernel_rfl))" else "hs"}\n\n"
   return out ++ s!"#print axioms {f}.safe\n\n"
 where
   nameOf (argc ng b : Nat) : String := if b < argc then argName b else if b < argc + ng then s!"g{b - argc}" else s!"f{b - argc - ng}"
@@ -290,18 +299,37 @@ where
     | 0 => "True.intro"
     | n + 1 => s!"⟨rfl, {ands n}⟩"
 
-def freeAt : Q → List Nat
+def ownPlaces : Q → List (Nat × E × Nat)
   | .ret _ | .jump _ _ => []
-  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ _ k | .note _ _ k => freeAt k
-  | .load pc _ _ o k => (match o with | .lit _ => [] | _ => [pc]) ++ freeAt k
-  | .store pc _ _ o _ k => (match o with | .lit _ => [] | _ => [pc]) ++ freeAt k
-  | .loadN pc _ _ o k => (match o with | .lit _ => [] | _ => [pc]) ++ freeAt k
-  | .storeN pc _ _ o _ k => (match o with | .lit _ => [] | _ => [pc]) ++ freeAt k
-  | .ite _ t f => freeAt t ++ freeAt f
+  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ _ k | .note _ _ k => ownPlaces k
+  | .load pc w _ o k | .store pc w _ o _ k => (pc, o, widthBytes w) :: ownPlaces k
+  | .loadN pc h _ o k | .storeN pc h _ o _ k => (pc, o, nBytes h) :: ownPlaces k
+  | .ite _ t f => ownPlaces t ++ ownPlaces f
 
-def besideText (name : String) (bs : Array SBlk) : String :=
-  String.join ((bs.toList.flatMap fun b => freeAt b.body).eraseDups.map fun pc =>
-    s!"{name}\t{hx (4 * pc)}\tbeside\tif_one_array\t\tan index into the own frame area stays inside the area; no error only if the area is one array\n")
+def freeAt (bs : Array SBlk) : List Nat :=
+  ((bs.toList.flatMap fun b => ownPlaces b.body).filterMap fun (pc, o, _) => match o with | .lit _ => none | _ => some pc).eraseDups
+
+def areasOf (r : Req) (u : Fn) (bs : Array SBlk) : Asm :=
+  if !Border.armed r.edges then {} else
+  { cross := (freeAt bs).filterMap fun pc => match r.edges.filter fun e => e.use == some pc && e.arg.isNone with
+      | [e] => if r.strays.contains pc then none else (Border.spot u e).map fun p => (pc, p)
+      | _ => none }
+
+def strayed (r : Req) (u : Fn) (bs : Array SBlk) : List Nat :=
+  if !Border.armed r.edges then [] else
+  (r.strays ++ (bs.toList.flatMap fun b => ownPlaces b.body).filterMap fun (pc, o, n) => match o with
+    | .lit b => if Border.held u r.edges { pc := pc, lo := b, hi := b + n, at_ := b, base := b, fixed := true } then none else some pc
+    | _ => none).eraseDups
+
+def ownRows (r : Req) (u : Fn) (bs : Array SBlk) (a : Asm) : String :=
+  let at_ (pc : Nat) := s!"{r.name}\t{hx (4 * pc)}\t"
+  String.join ((strayed r u bs).map fun pc => at_ pc ++ s!"crosses\tunknown\t\t{Border.oddText}\n") ++
+  String.join (a.cross.map fun (pc, p) =>
+    at_ pc ++ s!"crosses\topen\t{r.name}.safe\tfor all inputs the index stays in bytes {p.1} to {p.2 - 1} of the frame area{Border.owned true (((Border.used r.edges pc).map (·.read)).getD 0)}\n") ++
+  String.join (((freeAt bs).filter fun pc => !a.cross.any (·.1 == pc)).map fun pc =>
+    at_ pc ++ "beside\tif_one_array\t\tan index into the own frame area stays inside the area; no error only if the area is one array\n")
+
+def without_ (a : Asm) (out : List Nat) : Asm := { a with cross := a.cross.filter fun p => !out.contains p.1 }
 
 def whyText : List (String × Nat × String) → String → String
   | [], _ => ""
@@ -330,7 +358,7 @@ def unsettled (r : Req) (l : OLifted) (kind : String) : String :=
     if near != "" then near
     else if loose.isEmpty then "" else "; the answers of the callee are invented, so it decides nothing"
 
-def sumRow (r0 : Req) : String × List String := Id.run do
+def sumRow (r0 : Req) (firm : Bool := false) : String × List String := Id.run do
   let r := { r0 with strangers := r0.callees ++ r0.strangers, callees := [] }
   let head := r.name ++ "\t"
   let idle (why : String) : String × List String := (s!"{head}\tall\thint\t\tno plan for the whole function was tried: {why}\n", [])
@@ -350,7 +378,10 @@ def sumRow (r0 : Req) : String × List String := Id.run do
       let marked := (List.range l.blocks.length).map fun h => sblock l.o h (l.blocks.toArray[h]!)
       if marked.any Option.isNone then return (s!"{head}\tall\tunknown\t\tthe marks of a division or a shift do not fit the blocks\n", [])
       let bs := (marked.filterMap id).toArray
-      let t ← tour l bs args lvls 12 160
+      let areas := areasOf r l.o.u bs
+      let t ← tour l (bs.map (All.fenced areas)) args lvls 12 160
+      let areas := without_ areas (t.broke.filterMap fun ((y, pc), _) => if y == Why.cross then some pc else none)
+      let t := { t with broke := t.broke.filter fun ((y, _), _) => y != Why.cross }
       let kept := keptOf l
       let wild := l.blocks.any fun b => b.moves.any fun m => match m with | .ask _ g => g ≥ regBase | _ => false
       let named := contractNames kept ++ r.unknown.map (fun n => "callee:" ++ n) ++ byPointer r l ++ r.names
@@ -369,22 +400,29 @@ def sumRow (r0 : Req) : String × List String := Id.run do
         return (s!"{head}{hx (4 * pc)}\t{if kind == "frame" then "outside" else kind}\t{if vague == "" then "input" else "unknown"}\t\t{if vague == "" then "seen in a run of the model, no theorem" else "a run of the model comes here"}; arguments {countText args r.args.length c}{vague}{mark}{pac}\n", [])
       | [] =>
       if !noTls l.o.u.code then return idle "a variable of a thread; the rows outside and whole speak about it"
-      match ← study2 l bs args t with
+      let first ← study2 l (bs.map (All.fenced areas)) args t firm
+      let far := match first with
+        | .no why => if why.all (fun p => p.1 == "crosses" || p.1 == "end") then why.filterMap fun p => if p.1 == "crosses" then some p.2.1 else none else []
+        | .ok _ => []
+      let areas := without_ areas far
+      let last ← if far.isEmpty then pure first else study2 l (bs.map (All.fenced areas)) args t firm
+      match last with
       | .no l => return (whyText l r.name, [])
       | .ok plans =>
-        let file (k : Sketch) : String := "import A64Safe.SumTac\nimport A64Run.KnowTable\n\nset_option autoImplicit false\nset_option linter.unusedVariables false\nset_option maxRecDepth 100000\nset_option maxHeartbeats 6000000\n\nopen A64 A64Run\n\n" ++ sumText r.name k r.globs r.gmap r.strangers
+        let file (k : Sketch) : String := "import A64Safe.SumKept\nimport A64Run.KnowTable\n\nset_option autoImplicit false\nset_option linter.unusedVariables false\nset_option maxRecDepth 100000\nset_option maxHeartbeats 6000000\n\nopen A64 A64Run\n\n" ++ sumText r.name { k with bs := bs } r.globs r.gmap r.strangers areas
         let own := if l.blocks.all fun b => plain b.body then "" else ", every access to the own frame area is inside and reads only bytes that were written"
         let texts := (plans.map fun k => file { k with s := nearby k.s }).eraseDups
-        return (s!"{head}\tall\topen\t{r.name}.safe\tevery run ends{let last := All.lastS bs.toList; if last.isEmpty then " and returns" else ", returns" ++ last}, no access outside the buffers{own}, no divisor 0, no smallest number / -1, no shift amount past the width, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote (String.join texts)}\n" ++ besideText r.name bs, texts) : R (String × List String)).run 0x7654321).1
+        return (s!"{head}\tall\topen\t{r.name}.safe\tevery run ends{let last := All.lastS bs.toList; if last.isEmpty then " and returns" else ", returns" ++ last}, no access outside the buffers{own}, no divisor 0, no smallest number / -1, no shift amount past the width, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote (String.join texts)}\n" ++ ownRows r l.o.u bs areas, texts) : R (String × List String)).run (if firm then 0x2345671 else 0x7654321)).1
 
 def sumAll (argv : List String) (lines : List String) : IO UInt32 := do
   let out := argv.headD "."
+  let firm := argv.contains "firm"
   for l in lines do
     match reqOf l with
     | none => IO.println s!"bad request: {l}"
     | some r =>
-      let (row, texts) := sumRow r
-      for (t, i) in texts.zipIdx do IO.FS.writeFile (out ++ "/" ++ r.name ++ (if i == 0 then ".safe" else s!".more{i}") ++ ".lean") t
+      let (row, texts) := sumRow r firm
+      for (t, i) in texts.zipIdx do IO.FS.writeFile (out ++ "/" ++ r.name ++ (if firm then s!".firm{i}" else if i == 0 then ".safe" else s!".more{i}") ++ ".lean") t
       IO.print row
   return 0
 

@@ -58,6 +58,52 @@ example : True := by
 
 end
 
+section
+
+variable (x y p q r t : BitVec 32) (a b c : BitVec 64)
+
+example (hb : b = x.setWidth 64 * 3435973837#64) (hq : q = (b >>> 34).setWidth 32) (ht : t = x - q * 5#32) : t.toNat < 5 := by out_vc
+example (hb : b = x.setWidth 64 * 3435973837#64) (hq : q = (b >>> 35).setWidth 32) (h : x.toNat < 200) : q.toNat < 20 := by out_vc
+example (hb : b = x.setWidth 64 * 613566757#64) (hq : q = (b >>> 32).setWidth 32) (ht : t = ((x - q) >>> 1) + q) (hr : r = x - ((t >>> 2) <<< 3 - t >>> 2)) :
+    r.toNat < 7 := by out_vc
+example (hb : b = x.setWidth 64 * 613566757#64) (hq : q = (b >>> 32).setWidth 32) (ht : t = ((x - q) >>> 1) + q) (hr : r = x + ((t >>> 2) - (t >>> 2) <<< 3)) :
+    r.toNat < 7 := by out_vc
+example (hb : b = umulh a 14757395258967641293#64) (hc : c = a - ((b >>> 3) * 10#64)) : c.toNat < 10 := by out_vc
+example (hy : y = 7#32) (hq : q = x / y) (hr : r = x - q * y) : r.toNat < 7 := by out_vc
+example (hb : b = x.signExtend 64 * 1717986919#64) (hq : q = (b.sshiftRight 34).setWidth 32) (hr : r = q - x.sshiftRight 31) (h : x.toNat < 100) : r.toNat < 10 := by out_vc
+example (hb : b = x.signExtend 64 * 1717986919#64) (hq : q = (b.sshiftRight 34).setWidth 32) (hp : p = (b >>> 63).setWidth 32) (hr : r = q + p) (h : x.toNat < 100) :
+    r.toNat < 10 := by out_vc
+example (h : x.toNat < 100) : (sdiv x 10#32).toNat < 10 := by out_vc
+example (h : x.toNat < 1024) : 22 ≤ (evBit .clz .w x : BitVec 32).toNat := by out_vc
+example : 24 ≤ (evBit .clz .w (y >>> 24) : BitVec 32).toNat := by out_vc
+example : 32 ≤ (evBit .clz .x (y.setWidth 64) : BitVec 64).toNat := by out_vc
+example (h : x.saddOverflow 1#32 = false) (g : x.toNat < 2147483648) : (x + 1#32).toNat < 2147483648 := by out_vc
+example (h : ¬ (0#32).ssubOverflow x = true) : x.toNat ≠ 2147483648 := by out_vc
+example (h : a.saddOverflow b = false) (g : a.toNat < 9223372036854775808) (g' : b.toNat < 9223372036854775808) : a.toNat + b.toNat < 9223372036854775808 := by out_vc
+
+example : True := by
+  fail_if_success have (_ : b = x.setWidth 64 * 3435973837#64) (_ : q = (b >>> 34).setWidth 32) (_ : t = x - q * 5#32) : t.toNat < 4 := by out_vc
+  fail_if_success have (_ : b = x.setWidth 64 * 3435973837#64) (_ : q = (b >>> 34).setWidth 32) (_ : t = x - q * 6#32) : t.toNat < 6 := by out_vc
+  fail_if_success have (_ : b = x.setWidth 64 * 3435973829#64) (_ : q = (b >>> 34).setWidth 32) (_ : t = x - q * 5#32) : t.toNat < 5 := by out_vc
+  fail_if_success have (_ : b = x.setWidth 64 * 613566757#64) (_ : q = (b >>> 32).setWidth 32) (_ : t = ((x - q) >>> 1) + q) (_ : r = x - ((t >>> 2) <<< 3 - t >>> 2)) :
+    r.toNat < 6 := by out_vc
+  fail_if_success have (_ : b = x.setWidth 64 * 613566757#64) (_ : q = (b >>> 32).setWidth 32) (_ : t = ((x - q) >>> 1) + q) (_ : r = x - ((t >>> 2) <<< 3 + t >>> 2)) :
+    r.toNat < 8 := by out_vc
+  fail_if_success have (_ : b = x.signExtend 64 * 1717986919#64) (_ : q = (b.sshiftRight 34).setWidth 32) (_ : r = q - x.sshiftRight 31) (_ : x.toNat < 101) :
+    r.toNat < 10 := by out_vc
+  fail_if_success have (_ : b = x.signExtend 64 * 1717986919#64) (_ : q = (b.sshiftRight 34).setWidth 32) (_ : r = q - x.sshiftRight 31) : r.toNat < 214748365 := by out_vc
+  fail_if_success have (_ : b = x.signExtend 64 * 1717986919#64) (_ : q = (b >>> 34).setWidth 32) (_ : r = q - x.sshiftRight 31) : r.toNat ≠ 1073741823 := by out_vc
+  fail_if_success have (_ : b = x.signExtend 64 * 1717986919#64) (_ : q = (b.sshiftRight 34).setWidth 32) (_ : r = q - y.sshiftRight 31) (_ : x.toNat < 100) :
+    r.toNat < 10 := by out_vc
+  fail_if_success have (_ : x.toNat < 110) : (sdiv x 10#32).toNat < 10 := by out_vc
+  fail_if_success have (_ : x.toNat < 1025) : 22 ≤ (evBit .clz .w x : BitVec 32).toNat := by out_vc
+  fail_if_success have : 25 ≤ (evBit .clz .w (y >>> 24) : BitVec 32).toNat := by out_vc
+  fail_if_success have (_ : (0#32).ssubOverflow x = true) : x.toNat ≠ 2147483648 := by out_vc
+  fail_if_success have (_ : x.saddOverflow 1#32 = false) : (x + 1#32).toNat < 2147483648 := by out_vc
+  trivial
+
+end
+
 example : isBand 0xfffffffc = true ∧ lowOf 0xfffffffc = 2 ∧ runOf 0xfffffffc = 30 := by decide
 example : isBand 0xfffffffa = false ∧ isBand 0 = false ∧ isBand 0x101 = false := by decide
 
@@ -111,5 +157,9 @@ example : All.certAll (clip 31 (.lit 5) 48) single {} = false := by kernel_rfl
 #print axioms nat_band
 #print axioms maskR_on
 #print axioms parts
+#print axioms Recip.rest
+#print axioms Recip.signed
+#print axioms Arith.lead_low_w
+#print axioms Arith.over_sub_w
 
 end A64Safe.ArithTest
