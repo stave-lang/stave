@@ -17,13 +17,14 @@ def bytesOfWords (l : List (BitVec 32)) : List (BitVec 8) :=
   l.flatMap fun w => [w.extractLsb' 0 8, w.extractLsb' 8 8, w.extractLsb' 16 8, w.extractLsb' 24 8]
 
 def poised (base sp : BitVec 64) (depth : Nat) (regs : List (BitVec 64)) (code : List (BitVec 32)) (bufs : List (BitVec 64 × List (BitVec 8)))
-    (floats : List (BitVec 64) := []) : State :=
+    (floats : List (BitVec 64) := []) (unsaid : Unsaid := {}) : State :=
   { State.empty with
     pc := base
     sp := sp
     gprs := fun r => regs.getD r.val 0#64
     vregs := fun r => (floats.getD r.val 0#64).setWidth 128
-    mem := layout ((base, bytesOfWords code) :: (sp - BitVec.ofNat 64 depth, List.replicate depth 0#8) :: bufs) }
+    mem := layout ((base, bytesOfWords code) :: (sp - BitVec.ofNat 64 depth, List.replicate depth 0#8) :: bufs)
+    unsaid := unsaid }
 
 def stopsAt : Nat → State → Option (BitVec 64)
   | 0, _ => none

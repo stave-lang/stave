@@ -1,4 +1,5 @@
 import A64Run.Rel
+import A64Run.Narrow
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -29,7 +30,7 @@ theorem move_ok {depth k t : Nat} {d : BitVec 64} (h : moveOff depth k d = some 
     rw [BitVec.ofNat_toNat, BitVec.setWidth_eq, BitVec.add_assoc]
   · cases h
 
-theorem base_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (h : Core u ρ s0 st s) {r : Reg} {k : Nat}
+theorem base_ok {rbase : Nat → BitVec 64} {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (h : Core u ρ s0 st s rbase) {r : Reg} {k : Nat}
     (hb : frameBase st r = some k) : s.readGprSp r .x = bot u s0 + BitVec.ofNat 64 k := by
   unfold frameBase at hb
   split at hb
@@ -47,8 +48,8 @@ theorem base_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (h : Core
       exact hv
     · cases hb
 
-theorem setBase_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (h : Core u ρ s0 st s) (r : Reg) {k : Nat}
-    (hk : k ≤ u.sig.depth) : Core u ρ s0 (setBase st r k) (s.writeGprSp r .x (bot u s0 + BitVec.ofNat 64 k)) := by
+theorem setBase_ok {rbase : Nat → BitVec 64} {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (h : Core u ρ s0 st s rbase) (r : Reg) {k : Nat}
+    (hk : k ≤ u.sig.depth) : Core u ρ s0 (setBase st r k) (s.writeGprSp r .x (bot u s0 + BitVec.ofNat 64 k)) rbase := by
   unfold setBase
   split
   · rename_i h31
@@ -70,16 +71,16 @@ theorem setBase_n (st : St) (r : Reg) (k : Nat) : (setBase st r k).n = st.n := b
   unfold setBase
   split <;> rfl
 
-theorem frameI_ok {u : Fn} {s0 : State} {ρ : Env} {st st' : St} {m : Mem} {s : State} {i : Instr}
-    (h : frameI u.sig.depth st i = some st') (hr : Rel u s0 ρ st m s) (raw : BitVec 32) :
-    ∃ s', execInstr s raw i = .next (advance s') ∧ s'.pc = s.pc ∧ Rel u s0 ρ st' m s' ∧ st'.n = st.n := by
+theorem frameI_ok {rbase : Nat → BitVec 64} {u : Fn} {s0 : State} {ρ : Env} {st st' : St} {m : Mem} {s : State} {i : Instr}
+    (h : frameI u.sig.depth st i = some st') (hr : Rel u s0 ρ st m s rbase) (raw : BitVec 32) :
+    ∃ s', execInstr s raw i = .next (advance s') ∧ s'.pc = s.pc ∧ Rel u s0 ρ st' m s' rbase ∧ st'.n = st.n := by
   unfold frameI at h
   split at h
   · rename_i op rd rn imm sh
     dsimp only at h
     have key (k t : Nat) (d : BitVec 64) (hb : frameBase st rn = some k) (hm : moveOff u.sig.depth k d = some t) :
         s.readGprSp rn .x + d = bot u s0 + BitVec.ofNat 64 t ∧
-        Rel u s0 ρ (setBase st rd t) m (s.writeGprSp rd .x (s.readGprSp rn .x + d)) := by
+        Rel u s0 ρ (setBase st rd t) m (s.writeGprSp rd .x (s.readGprSp rn .x + d)) rbase := by
       have h0 := base_ok (hr.core ρ (Agree.refl _ _)) hb
       obtain ⟨h1, h2⟩ := move_ok hm (bot u s0)
       have h3 : s.readGprSp rn .x + d = bot u s0 + BitVec.ofNat 64 t := by rw [h0, h1]
@@ -142,14 +143,7 @@ def whereA (u : Fn) (s0 : State) (ρ : Env) : Where → BitVec 64
   | .at o => bot u s0 + BitVec.ofNat 64 o
   | .dyn b i => bot u s0 + BitVec.ofNat 64 b + ev64 ρ i
 
-def mwOf : Width → MemWidth
-  | .w => .w
-  | .x => .x
-
-theorem widthOf_eq {mw : MemWidth} {w : Width} (h : widthOf mw = some w) : mw = mwOf w := by
-  cases mw <;> cases h <;> rfl
-
-theorem sp_aligned {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st : St} {s : State} (h : Core u ρ s0 st s)
+theorem sp_aligned {rbase : Nat → BitVec 64} {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st : St} {s : State} (h : Core u ρ s0 st s rbase)
     (hs : st.sp % 16 = 0) (r : Reg) (b : Bool) :
     (b && r == Reg.sp && !isAligned (s.readGprSp r .x) 16) = false := by
   by_cases hr : r = 31#5
@@ -174,11 +168,12 @@ theorem noAlias (rt b : Reg) (v : BitVec 64) (h : b = 31#5) : wbHasAlias rt (som
   rfl
 
 structure AddrOk (u : Fn) (s0 : State) (ρ : Env) (st1 : St) (m : Mem) (s : State) (a : Where)
-    (r : Except FaultKind (BitVec 64 × Option (Reg × BitVec 64))) (eff : BitVec 64) (wb : Option (Reg × BitVec 64)) : Prop where
+    (r : Except FaultKind (BitVec 64 × Option (Reg × BitVec 64))) (eff : BitVec 64) (wb : Option (Reg × BitVec 64))
+    (rbase : Nat → BitVec 64 := fun _ => 0#64) : Prop where
   eq : r = .ok (eff, wb)
   alias : ∀ rt, wbHasAlias rt wb = false
   addr : ∀ ρ', Agree st1.n ρ' ρ → eff = whereA u s0 ρ' a
-  rel : Rel u s0 ρ st1 m (applyWb s wb)
+  rel : Rel u s0 ρ st1 m (applyWb s wb) rbase
   mem : (applyWb s wb).mem = s.mem
 
 theorem applyWb_mem (s : State) (wb : Option (Reg × BitVec 64)) : (applyWb s wb).mem = s.mem := by
@@ -195,8 +190,8 @@ theorem applyWb_pc (s : State) (wb : Option (Reg × BitVec 64)) : (applyWb s wb)
     split <;> rfl
   · rfl
 
-theorem writeBase {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} (hr : Rel u s0 ρ st m s) (b : Reg) {o : Nat}
-    (ho : o ≤ u.sig.depth) : Rel u s0 ρ (setBase st b o) m (applyWb s (some (b, bot u s0 + BitVec.ofNat 64 o))) := by
+theorem writeBase {rbase : Nat → BitVec 64} {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} (hr : Rel u s0 ρ st m s rbase) (b : Reg) {o : Nat}
+    (ho : o ≤ u.sig.depth) : Rel u s0 ρ (setBase st b o) m (applyWb s (some (b, bot u s0 + BitVec.ofNat 64 o))) rbase := by
   refine ⟨fun ρ' hρ => setBase_ok (hr.core ρ' (by rwa [setBase_n] at hρ)) b ho, hr.zone.of_mem ?_⟩
   exact applyWb_mem _ _
 
@@ -206,12 +201,10 @@ theorem spOnly_some {r : Reg} {α : Type} {a : Option α} {x : α} (h : spOnly r
   · rename_i hr; exact ⟨hr, h⟩
   · cases h
 
-theorem addrI_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st st1 : St} {m : Mem} {s : State} {w : Width}
-    {addr : AddrMode} {a : Where} (h : addrI u.sig.depth st w addr = some (a, st1)) (hr : Rel u s0 ρ st m s)
-    (hs : st.sp % 16 = 0) : ∃ eff wb, AddrOk u s0 ρ st1 m s a (evalAddr s (mwOf w) addr) eff wb := by
+theorem addrI_ok {rbase : Nat → BitVec 64} {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st st1 : St} {m : Mem} {s : State} {w : MemWidth}
+    {addr : AddrMode} {a : Where} (h : addrI u.sig.depth st w addr = some (a, st1)) (hr : Rel u s0 ρ st m s rbase)
+    (hs : st.sp % 16 = 0) : ∃ eff wb, AddrOk u s0 ρ st1 m s a (evalAddr s w addr) eff wb rbase := by
   have hcore := hr.core ρ (Agree.refl _ _)
-  have hsc : (if (w == .w) = true then 2 else 3) = (mwOf w).scale := by cases w <;> rfl
-  have hsc' : (if w == .w then 2 else 3) = (mwOf w).scale := hsc
   have al (b : Reg) := sp_aligned hw hcore hs b true
   cases addr with
   | unsignedOff b imm =>
@@ -222,7 +215,7 @@ theorem addrI_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st st1 : St
     refine ⟨bot u s0 + BitVec.ofNat 64 o, none, ?_, fun _ => rfl, fun _ _ => rfl, hr, rfl⟩
     unfold evalAddr
     dsimp only
-    rw [al b, base_ok hcore hb, ← hsc, ← h1]
+    rw [al b, base_ok hcore hb, ← h1]
     rfl
   | unscaledOff b imm =>
     simp only [addrI, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
@@ -264,19 +257,18 @@ theorem addrI_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st st1 : St
     simp only [addrI, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
     obtain ⟨k, hb, e, he, h⟩ := h
     cases h
-    refine ⟨bot u s0 + BitVec.ofNat 64 k + (priv_step% applyExtend) (s.readGpr i .x) ext (if sc = true then (mwOf w).scale else 0),
+    refine ⟨bot u s0 + BitVec.ofNat 64 k + (priv_step% applyExtend) (s.readGpr i .x) ext (if sc = true then w.scale else 0),
       none, ?_, fun _ => rfl, fun ρ' hρ => ?_, hr, rfl⟩
     · unfold evalAddr
       dsimp only
       rw [al b, base_ok hcore hb]
       rfl
     · have he' := ext_ok (hr.core ρ' hρ).regs he
-      rw [hsc] at he'
       exact congrArg (fun x => bot u s0 + BitVec.ofNat 64 k + x) he'
 
-theorem pairI_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st st1 : St} {m : Mem} {s : State} {w : Width}
-    {addr : PairAddrMode} {o : Nat} (h : pairI u.sig.depth st w addr = some (o, st1)) (hr : Rel u s0 ρ st m s)
-    (hs : st.sp % 16 = 0) : ∃ eff wb, AddrOk u s0 ρ st1 m s (.at o) (evalPairAddr s w addr) eff wb := by
+theorem pairI_ok {rbase : Nat → BitVec 64} {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st st1 : St} {m : Mem} {s : State} {w : Width}
+    {addr : PairAddrMode} {o : Nat} (h : pairI u.sig.depth st w addr = some (o, st1)) (hr : Rel u s0 ρ st m s rbase)
+    (hs : st.sp % 16 = 0) : ∃ eff wb, AddrOk u s0 ρ st1 m s (.at o) (evalPairAddr s w addr) eff wb rbase := by
   have hcore := hr.core ρ (Agree.refl _ _)
   have al (b : Reg) : (b == Reg.sp && !isAligned (s.readGprSp b .x) 16) = false := sp_aligned hw hcore hs b true
   cases addr with

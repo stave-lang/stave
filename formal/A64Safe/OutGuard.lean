@@ -122,12 +122,12 @@ def bufHasNoLen (args : List Arg) (i : Nat) : Bool :=
     | none => true
 
 def accessRows (name : String) (ask : Ask) (l : OLifted) (args : List Arg) (argc : Nat) (seen : Seen) : R (List String) := do
-  let ns := (ask.code.zipIdx.map fun (s, i) => nodeO [] ask.code.length ask.fret i s).toArray
+  let ns := nodesO [] ask.deals false ask.code ask.fret
   let on := reachFrom ns [0] fun _ => false
   let mut forcedRuns : List ((Nat × Nat) × Option Seen) := []
   let mut out : List String := []
   for (pc, b, w, st) in accesses ns on do
-    if b == 29 && (seen.reach args pc).isNone then continue
+    if (b == 29 || isTabLoad ask.code pc) && (seen.reach args pc).isNone then continue
     let some (i, r) := seen.reach args pc |
       out := out ++ [if seen.deepPcs.contains pc then
           s!"{name}\t{hx (4 * pc)}\taccess\thint\t\t{if st then "store" else "load"} of {w} bytes at [x{b}] through a pointer loaded from memory"

@@ -25,6 +25,12 @@ def Ram.store (m : Ram) (size : Nat) (o : BitVec 64) (w : Width) (v : BitVec w.b
   let e := o.toNat + widthBytes w
   if e ≤ size then some ((if m.size < e then m ++ Array.replicate (e - m.size) 256 else m).put o.toNat v.toNat (widthBytes w)) else none
 
+def Ram.loadN (m : Ram) (o : BitVec 64) (h : Bool) : Option (BitVec 32) := (m.get o.toNat (nBytes h)).map (BitVec.ofNat 32)
+
+def Ram.storeN (m : Ram) (size : Nat) (o : BitVec 64) (h : Bool) (v : BitVec 32) : Option Ram :=
+  let e := o.toNat + nBytes h
+  if e ≤ size then some ((if m.size < e then m ++ Array.replicate (e - m.size) 256 else m).put o.toNat v.toNat (nBytes h)) else none
+
 inductive Reply (w : Width) where
   | val (v : BitVec w.bits)
   | stop
@@ -79,6 +85,12 @@ def exec (C : Asked) (T : Touch) (rw : Width) (tw : Nat) : Q → Nat → Env →
     match m.store size a w x with
     | some m' => exec C T rw tw k n ρ m' l
     | none => (.stop .wild pc, l)
+  | .loadN pc h size o k, n, ρ, m, l => match m.loadN (o.ev ρ .x) h with
+    | some v => exec C T rw tw k (n + 1) (ρ.set n (Val.mk .w v)) m l
+    | none => (.stop (missedN size h (o.ev ρ .x)) pc, l)
+  | .storeN pc h size o v k, n, ρ, m, l => match m.storeN size (o.ev ρ .x) h (v.ev ρ .w) with
+    | some m' => exec C T rw tw k n ρ m' l
+    | none => (.stop .wild pc, l)
   | .note pc c k, n, ρ, m, l =>
     let x := code c.why pc
     let b := bad ρ c; let l := if !l.contains x && b then x :: l else l
@@ -124,6 +136,8 @@ def steer (keep : Nat → List Nat) : Nat → Q → List Nat
   | n, .callP _ _ _ as k => as.flatMap (fun a => varsE a.2) ++ (steer keep (n + 1) k).filter (· != n)
   | n, .load _ _ _ o k => let s := steer keep (n + 1) k; varsE o ++ (if s.contains n then [dark] else []) ++ s.filter (· != n)
   | n, .store _ _ _ o _ k => varsE o ++ steer keep n k
+  | n, .loadN _ _ _ o k => let s := steer keep (n + 1) k; varsE o ++ (if s.contains n then [dark] else []) ++ s.filter (· != n)
+  | n, .storeN _ _ _ o _ k => varsE o ++ steer keep n k
   | n, .note _ _ k => steer keep n k
 
 def steers (qs : List Q) (ns : List Nat) : Array (List Nat) :=
@@ -185,7 +199,7 @@ def floats (ks : List Nat) : List Nat :=
 
 def usesFloat : Prog → Bool
   | .callT _ g _ k => 1000 ≤ g || usesFloat k
-  | .callP _ _ _ k | .bind _ _ k | .load _ _ k | .store _ _ _ _ k => usesFloat k
+  | .callP _ _ _ k | .bind _ _ k | .load _ _ k | .store _ _ _ _ k | .loadN _ _ k | .storeN _ _ _ _ k => usesFloat k
   | .ite _ t f => usesFloat t || usesFloat f
   | _ => false
 
@@ -242,6 +256,8 @@ def multiplies : Prog → Bool
   | .callP _ _ _ _ => true
   | .load _ o k => mulE o || multiplies k
   | .store _ _ o v k => mulE o || mulE v || multiplies k
+  | .loadN _ o k => mulE o || multiplies k
+  | .storeN _ _ o v k => mulE o || mulE v || multiplies k
   | .ret e => mulE e
   | .jump _ as => as.any fun a => mulE a.2
 
@@ -298,6 +314,8 @@ def isGoal (x : Goal) : Q → Bool
   | .callP pc _ g _ _ => x.gs.contains g || code .callee pc == x.code
   | .load pc _ _ _ _ => code .wild pc == x.code || code .raw pc == x.code
   | .store pc _ _ _ _ _ => code .wild pc == x.code
+  | .loadN pc _ _ _ _ => code .wild pc == x.code || code .raw pc == x.code
+  | .storeN pc _ _ _ _ _ => code .wild pc == x.code
   | .note pc c _ => code c.why pc == x.code
   | _ => false
 
@@ -313,6 +331,8 @@ def aim (x : Goal) (R : List Nat) : Q → Q × Bool
   | q@(.callP pc w g as k) => let (k, b) := aim x R k; if b || isGoal x q then (.callP pc w g as k, true) else (nowhere, false)
   | q@(.load pc w s o k) => let (k, b) := aim x R k; if b || isGoal x q then (.load pc w s o k, true) else (nowhere, false)
   | q@(.store pc w s o v k) => let (k, b) := aim x R k; if b || isGoal x q then (.store pc w s o v k, true) else (nowhere, false)
+  | q@(.loadN pc h s o k) => let (k, b) := aim x R k; if b || isGoal x q then (.loadN pc h s o k, true) else (nowhere, false)
+  | q@(.storeN pc h s o v k) => let (k, b) := aim x R k; if b || isGoal x q then (.storeN pc h s o v k, true) else (nowhere, false)
   | q@(.note pc c k) => let (k, b) := aim x R k; if b || isGoal x q then (.note pc c k, true) else (nowhere, false)
 
 def aims (x : Goal) (qs : List Q) : Array Q :=
@@ -408,6 +428,12 @@ def trail (C : Asked) (x : Goal) (seed : Nat) : Q → Nat → Env → Ram → Wa
     | some v => trail C x seed k (n + 1) (ρ.set n (Val.mk w v)) m l z
     | none => .inl (if code .wild pc == x.code || code .raw pc == x.code then .hit else .lost)
   | .store pc w size o v k, n, ρ, m, l, z => match m.store size (o.ev ρ .x) w (v.ev ρ w) with
+    | some m' => trail C x seed k n ρ m' l z
+    | none => .inl (if code .wild pc == x.code then .hit else .lost)
+  | .loadN pc h _ o k, n, ρ, m, l, z => match m.loadN (o.ev ρ .x) h with
+    | some v => trail C x seed k (n + 1) (ρ.set n (Val.mk .w v)) m l z
+    | none => .inl (if code .wild pc == x.code || code .raw pc == x.code then .hit else .lost)
+  | .storeN pc h size o v k, n, ρ, m, l, z => match m.storeN size (o.ev ρ .x) h (v.ev ρ .w) with
     | some m' => trail C x seed k n ρ m' l z
     | none => .inl (if code .wild pc == x.code then .hit else .lost)
   | .note pc c k, n, ρ, m, l, z =>

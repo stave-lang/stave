@@ -128,6 +128,8 @@ def mark (cs : List Callee) (ls : List (List Bool)) (hs : List Nat) (wss : List 
   | .load w o k, m, f, n => closed m o && (bif wd.on then farE f w o && mark cs ls hs wss rw rc wd k (openSet m n true) (zSet f n 0) (n + 1)
       else mark cs ls hs wss rw rc wd k m f (n + 1))
   | .store w _ o v k, m, f, n => closed m o && ((bif wd.on then farE f w o && (markE m w v).isSome else closed m v) && mark cs ls hs wss rw rc wd k m f n)
+  | .loadN _ _ _, _, _, _ => false
+  | .storeN _ _ _ _ _, _, _, _ => false
 
 def bitsAt : Nat → List Bool → Nat
   | _, [] => 0
@@ -167,6 +169,8 @@ def flow (cs : List Callee) (wd : Bool) : Prog → Nat → Nat → List (Nat × 
   | .callP _ g _ k, m, n => flow cs wd k (openSet m n (((cs[g]?).map fun c => isOpen (resCls c.sig)).getD false)) (n + 1)
   | .load _ _ k, m, n => flow cs wd k (openSet m n wd) (n + 1)
   | .store _ _ _ _ k, m, n => flow cs wd k m n
+  | .loadN _ _ k, m, n => flow cs wd k m (n + 1)
+  | .storeN _ _ _ _ k, m, n => flow cs wd k m n
 
 def flowStep (u : A64Run.Fn) (ps : List Prog) (wd : Bool) (hs : List Nat) : List Nat :=
   let js := ((ps.zip hs).zip (u.heads.map (·.params.length))).flatMap fun ((p, m), n) => flow u.callees wd p m n
@@ -188,6 +192,8 @@ def zFlow : Prog → (Nat → Nat) → Nat → List (Nat × List Nat)
   | .callP _ _ _ k, f, n => zFlow k (zSet f n 0) (n + 1)
   | .load _ _ k, f, n => zFlow k (zSet f n 0) (n + 1)
   | .store _ _ _ _ k, f, n => zFlow k f n
+  | .loadN _ _ k, f, n => zFlow k (zSet f n 0) (n + 1)
+  | .storeN _ _ _ _ k, f, n => zFlow k f n
 
 def zStep (ps : List Prog) (zs : List (List Nat)) (ns : List Nat) : List (List Nat) :=
   let js := ((ps.zip zs).zip ns).flatMap fun ((p, l), n) => zFlow p (zAt l) n
@@ -230,6 +236,8 @@ def markWhy (cs : List Callee) (ls : List (List Bool)) (rw : Width) (rc : Cls) :
     | none => some s!"v{n}"
   | .load _ o k, m, n => if closed m o then markWhy cs ls rw rc k m (n + 1) else some s!"v{n}"
   | .store _ _ o v k, m, n => if closed m o && closed m v then markWhy cs ls rw rc k m n else some "a value written to the stack area"
+  | .loadN _ _ _, _, _ => some "a byte or halfword of the stack area"
+  | .storeN _ _ _ _ _, _, _ => some "a byte or halfword of the stack area"
   | .jump _ _, _, _ => none
 
 def markText (u : A64Run.Fn) (ps : List Prog) (k : Marks) : String :=

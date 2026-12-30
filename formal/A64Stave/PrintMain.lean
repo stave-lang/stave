@@ -56,6 +56,8 @@ def wideRet (B : List (Nat × Nat)) : Prog → Bool
   | .callP w _ _ k => wideRet (B ++ [(0, full w)]) k
   | .load w _ k => wideRet (B ++ [(0, full w)]) k
   | .store _ _ _ _ k => wideRet B k
+  | .loadN _ _ k => wideRet (B ++ [(0, full .w)]) k
+  | .storeN _ _ _ _ k => wideRet B k
 
 def cuts (code : List A64Run.Slot) (args : List Width) (cs : List Callee) (locs : List Nat) (data : List (BitVec 64)) : Bool :=
   match Plan.plan code args .x cs (locs := locs) (data := data) with
@@ -82,7 +84,7 @@ def readFn (done : List Item) (bad : List (String × String)) : List String → 
       | none => .error (match bad.find? (·.1 == g) with
         | some (_, w) => s!"callee {g} is refused: {w}"
         | none => s!"callee {g} is refused")
-    let some code := (raw.filter (!isDatum ·)).mapM slot? | .error (oddsText raw)
+    let some code := (raw.filter fun s => !isDatum s && !isEdge s).mapM slot? | .error (oddsText raw)
     let cs := ds.map fun d => ⟨d.src.u.sig, d.total⟩
     match Plan.plan code args ret cs (locs := locs) (fret := fret) (data := dataOf raw) with
     | .error e => .error e.text

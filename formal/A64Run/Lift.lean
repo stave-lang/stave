@@ -1,4 +1,6 @@
 import A64Run.FloatE
+import A64Run.Any
+import A64Run.Know
 import A64Run.Sign
 
 set_option autoImplicit false
@@ -7,6 +9,15 @@ set_option linter.constructorNameAsVariable false
 namespace A64Run
 
 open A64
+
+inductive Spot where
+  | code (t : Nat)
+  | tab (i j : Nat)
+  | rel (i j t : Nat)
+  | tp
+  | tpHi (i : Nat)
+  | pg (i : Nat)
+  deriving DecidableEq, Repr
 
 inductive RV where
   | full (e : E)
@@ -18,12 +29,14 @@ inductive RV where
   | roPage (k b off : Nat)
   | ro (b : Nat) (e : E)
   | gpage (k : Nat) (e : E)
+  | quad (a b : E)
+  | spot (a : Spot)
   | junk
   deriving DecidableEq, Repr
 
 structure Cell where
   off : Nat
-  wd : Width
+  wd : MemWidth
   rv : RV
   deriving DecidableEq, Repr
 
@@ -56,6 +69,8 @@ structure Fn where
   data : List (BitVec 64) := []
   blobs : List (List (BitVec 8)) := []
   rmap : List (Nat × Nat × Nat) := []
+  deals : List (Nat × Deal) := []
+  outs : List Nat := []
   deriving DecidableEq, Repr
 
 inductive Stop where
@@ -70,6 +85,7 @@ inductive Stop where
   | float (pc : Nat) (word : BitVec 32)
   | vector (pc : Nat) (word : BitVec 32)
   | badHead (pc : Nat) (head : Nat)
+  | stuck (pc : Nat)
   | badCall (pc : Nat)
   | badData (pc : Nat)
   | badRo (pc : Nat)
@@ -447,17 +463,16 @@ def bytesOf : Width → Nat
   | .w => 4
   | .x => 8
 
-def widthOf : MemWidth → Option Width
-  | .w => some .w
-  | .x => some .x
-  | _ => none
+def mwOf : Width → MemWidth
+  | .w => .w
+  | .x => .x
 
 def spOnly (r : Reg) {α : Type} (a : Option α) : Option α :=
   if r = 31#5 then a else none
 
-def addrI (depth : Nat) (st : St) (w : Width) : AddrMode → Option (Where × St)
+def addrI (depth : Nat) (st : St) (w : MemWidth) : AddrMode → Option (Where × St)
   | .unsignedOff b imm =>
-    (frameBase st b).bind fun k => (moveOff depth k (imm.setWidth 64 <<< (if w == .w then 2 else 3))).map fun o => (.at o, st)
+    (frameBase st b).bind fun k => (moveOff depth k (imm.setWidth 64 <<< w.scale)).map fun o => (.at o, st)
   | .unscaledOff b imm =>
     (frameBase st b).bind fun k => (moveOff depth k (imm.signExtend 64)).map fun o => (.at o, st)
   | .preIdx b imm =>
@@ -465,7 +480,7 @@ def addrI (depth : Nat) (st : St) (w : Width) : AddrMode → Option (Where × St
   | .postIdx b imm =>
     spOnly b <| (frameBase st b).bind fun k => (moveOff depth k (imm.signExtend 64)).map fun o => (.at k, setBase st b o)
   | .regOff b i ext sc =>
-    (frameBase st b).bind fun k => (extE st i ext (if sc then (if w == .w then 2 else 3) else 0)).map fun e => (.dyn k e, st)
+    (frameBase st b).bind fun k => (extE st i ext (if sc then w.scale else 0)).map fun e => (.dyn k e, st)
 
 def pairI (depth : Nat) (st : St) (w : Width) : PairAddrMode → Option (Nat × St)
   | .off b imm =>
@@ -489,6 +504,7 @@ def rvOf (st : St) (r : Reg) (w : Width) : RV :=
     | .init k, .x => .init k
     | .frame k, .x => .frame k
     | .ptr k s e, .x => .ptr k s e
+    | .spot a, .x => .spot a
     | _, _ => .junk
 
 def rvE (w : Width) : RV → Option E
@@ -501,100 +517,136 @@ structure Zone where
   size : Nat
   depth : Nat
 
-def putCell (z : Zone) (st : St) (w : Width) (at_ : Where) (v : RV) (k : St → Res) (bad : Stop) : Res :=
+def storeAt (mw : MemWidth) (size : Nat) (off v : E) (k : Prog) : Prog :=
+  match mw with
+  | .b => .storeN false size off v k
+  | .h => .storeN true size off v k
+  | .w => .store .w size off v k
+  | .x => .store .x size off v k
+
+def loadAt (mw : MemWidth) (off : E) (k : Prog) : Prog :=
+  match mw with
+  | .b => .loadN false off k
+  | .h => .loadN true off k
+  | .w => .load .w off k
+  | .x => .load .x off k
+
+def fromLo (b lo : Nat) : Nat := if lo ≤ b then b - lo else (b + (2 ^ 64 - lo % 2 ^ 64)) % 2 ^ 64
+
+def putCell (z : Zone) (st : St) (w : MemWidth) (at_ : Where) (v : RV) (k : St → Res) (bad : Stop) : Res :=
   match at_ with
   | .at o =>
-    if apart o (bytesOf w) z.lo z.size then
-      if o + bytesOf w ≤ z.depth then
-        k { st with cells := ⟨o, w, v⟩ :: st.cells.filter fun c => apart o (bytesOf w) c.off (bytesOf c.wd) }
+    if apart o w.bytes z.lo z.size then
+      if o + w.bytes ≤ z.depth then
+        k { st with cells := ⟨o, w, v⟩ :: st.cells.filter fun c => apart o w.bytes c.off c.wd.bytes }
       else .error bad
     else
-      match rvE w v with
-      | some e => if z.lo ≤ o ∧ z.size ≠ 0 then (k st).map (.store w z.size (.lit (o - z.lo)) e) else .error bad
+      match rvE w.toWidth v with
+      | some e => if z.lo ≤ o ∧ z.size ≠ 0 then (k st).map (storeAt w z.size (.lit (o - z.lo)) e) else .error bad
       | none => .error bad
   | .dyn b i =>
-    match rvE w v with
-    | some e => if z.lo ≤ b ∧ z.size ≠ 0 then (k st).map (.store w z.size (E.trim (.bin .add (.lit (b - z.lo)) i)) e) else .error bad
+    match rvE w.toWidth v with
+    | some e => if z.size ≠ 0 then (k st).map (storeAt w z.size (E.trim (.bin .add (.lit (fromLo b z.lo)) i)) e) else .error bad
     | none => .error bad
 
-def findCell (o : Nat) (w : Width) : List Cell → Option RV
+def findCell (o : Nat) (w : MemWidth) : List Cell → Option RV
   | [] => none
   | c :: t => if c.off = o ∧ c.wd = w then some c.rv else findCell o w t
 
-def partCell (o : Nat) (cs : List Cell) : Option E :=
-  match (findCell o .x cs).or (findCell o .w cs) with
-  | some (.full e) => some e
-  | some (.low e) => some e
+def coverCell (o n : Nat) : List Cell → Option Cell
+  | [] => none
+  | c :: t => if c.off ≤ o ∧ o + n ≤ c.off + c.wd.bytes then some c else coverCell o n t
+
+def valOf : RV → Option E
+  | .full e => some e
+  | .low e => some e
   | _ => none
+
+def trimE : MemWidth → E → E
+  | .b, e => .bin .and e (.lit 0xff)
+  | .h, e => .bin .and e (.lit 0xffff)
+  | _, e => e
+
+def cutCell (rt : Reg) (w : MemWidth) (d : Nat) : RV → Option VI
+  | .full e =>
+    if d = 0 then some ⟨rt, .w, .val (trimE w e), .keep⟩
+    else some ⟨rt, .x, .val (.bin .and (.shi .lsr e (8 * d)) (.lit (2 ^ (8 * w.bytes) - 1))), .keep⟩
+  | .low e =>
+    if d = 0 then some ⟨rt, .w, .val (trimE w e), .keep⟩
+    else if d + w.bytes ≤ 4 then some ⟨rt, .w, .val (.bin .and (.shi .lsr e (8 * d)) (.lit (2 ^ (8 * w.bytes) - 1))), .keep⟩
+    else none
+  | _ => none
+
+def readCell (st : St) (w : MemWidth) (rt : Reg) (o : Nat) (c : Cell) (k : St → Res) (bad : Stop) : Res :=
+  if w = .x then k { st with regs := putR st.regs rt.toNat c.rv }
+  else
+    match cutCell rt w (o - c.off) c.rv with
+    | some v => commit st v k
+    | none => .error bad
+
+def joinCell (rt : Reg) (o : Nat) (cs : List Cell) : Option VI :=
+  match (findCell o .w cs).bind valOf, (findCell (o + 4) .w cs).bind valOf with
+  | some a, some b => some ⟨rt, .x, .val (.bin .or a.mkLow (.shi .lsl b.mkLow 32)), .keep⟩
+  | _, _ => none
 
 def fromZone (st : St) (w : Width) (rt : Reg) : St :=
   { st with n := st.n + 1, regs := putR st.regs rt.toNat (.full (.var w st.n)) }
 
-def getCell (z : Zone) (st : St) (w : Width) (at_ : Where) (rt : Reg) (k : St → Res) (bad : Stop) : Res :=
+def getCell (z : Zone) (st : St) (w : MemWidth) (at_ : Where) (rt : Reg) (k : St → Res) (bad : Stop) : Res :=
   match at_ with
   | .at o =>
-    if apart o (bytesOf w) z.lo z.size then
-      match findCell o w st.cells with
-      | some v =>
-        match w, v with
-        | .x, v => k { st with regs := putR st.regs rt.toNat v }
-        | .w, .low e => commit st ⟨rt, .w, .val e, .keep⟩ k
-        | _, _ => .error bad
+    if apart o w.bytes z.lo z.size then
+      match coverCell o w.bytes st.cells with
+      | some c => readCell st w rt o c k bad
       | none =>
-        match w, partCell o st.cells with
-        | .w, some e => commit st ⟨rt, .w, .val e, .keep⟩ k
+        match w, joinCell rt o st.cells with
+        | .x, some v => commit st v k
         | _, _ => .error bad
-    else if z.lo ≤ o ∧ z.size ≠ 0 then (k (fromZone st w rt)).map (.load w (.lit (o - z.lo))) else .error bad
+    else if z.lo ≤ o ∧ z.size ≠ 0 then (k (fromZone st w.toWidth rt)).map (loadAt w (.lit (o - z.lo))) else .error bad
   | .dyn b i =>
-    if z.lo ≤ b ∧ z.size ≠ 0 then (k (fromZone st w rt)).map (.load w (E.trim (.bin .add (.lit (b - z.lo)) i))) else .error bad
+    if z.size ≠ 0 then (k (fromZone st w.toWidth rt)).map (loadAt w (E.trim (.bin .add (.lit (fromLo b z.lo)) i))) else .error bad
 
-def lowMask : MemWidth → Option Nat
-  | .b => some 0xff
-  | .h => some 0xffff
-  | _ => none
+def sextE (mw : MemWidth) (wd : Width) (e : E) : E :=
+  match mw with
+  | .b => narrowE wd (widen wd e) .sxtb
+  | .h => narrowE wd (widen wd e) .sxth
+  | _ => .sx e
 
-def spotI (depth : Nat) (st : St) (mw : MemWidth) : AddrMode → Option Nat
-  | .unsignedOff b imm => (frameBase st b).bind fun k => moveOff depth k (imm.setWidth 64 <<< mw.scale)
-  | .unscaledOff b imm => (frameBase st b).bind fun k => moveOff depth k (imm.signExtend 64)
-  | _ => none
-
-def partI (z : Zone) (pc : Nat) (st : St) (mw : MemWidth) (rt : Reg) (addr : AddrMode) (k : St → Res) : Res :=
-  match lowMask mw, (spotI z.depth st mw addr).bind fun o => partCell o st.cells with
-  | some n, some e =>
-    if st.sp % 16 = 0 ∧ rt ≠ 31#5 then commit st ⟨rt, .w, .val (.bin .and e (.lit n)), .keep⟩ k else .error (.badFrame pc)
-  | _, _ => .error (.unsupported pc (.ldr mw rt addr))
+def signed (mw : MemWidth) (wd : Width) (rt : Reg) (k : St → Res) (bad : Stop) (st : St) : Res :=
+  match rdE st rt .w with
+  | some e => commit st ⟨rt, wd, .val (sextE mw wd e), .keep⟩ k
+  | none => .error bad
 
 def memI (z : Zone) (pc : Nat) (st : St) (i : Instr) (k : St → Res) : Res :=
   match i with
   | .str mw rt addr =>
-    match widthOf mw with
-    | none => .error (.unsupported pc i)
-    | some w =>
-      match addrI z.depth st w addr with
-      | none => .error (.unknownValue pc i)
-      | some (a, st1) => if st.sp % 16 = 0 then putCell z st1 w a (rvOf st rt w) k (.badFrame pc) else .error (.badFrame pc)
+    match addrI z.depth st mw addr with
+    | none => .error (.unknownValue pc i)
+    | some (a, st1) => if st.sp % 16 = 0 then putCell z st1 mw a (rvOf st rt mw.toWidth) k (.badFrame pc) else .error (.badFrame pc)
   | .ldr mw rt addr =>
-    match widthOf mw with
-    | none => partI z pc st mw rt addr k
-    | some w =>
-      match addrI z.depth st w addr with
-      | none => .error (.unknownValue pc i)
-      | some (a, st1) => if st.sp % 16 = 0 ∧ rt ≠ 31#5 then getCell z st1 w a rt k (.badFrame pc) else .error (.badFrame pc)
+    match addrI z.depth st mw addr with
+    | none => .error (.unknownValue pc i)
+    | some (a, st1) => if st.sp % 16 = 0 ∧ rt ≠ 31#5 then getCell z st1 mw a rt k (.badFrame pc) else .error (.badFrame pc)
+  | .ldrs mw wd rt addr =>
+    match addrI z.depth st mw addr with
+    | none => .error (.unknownValue pc i)
+    | some (a, st1) =>
+      if st.sp % 16 = 0 ∧ rt ≠ 31#5 ∧ mw ≠ .x then getCell z st1 mw a rt (signed mw wd rt k (.badFrame pc)) (.badFrame pc) else .error (.badFrame pc)
   | .stp w r1 r2 addr =>
     match pairI z.depth st w addr with
     | none => .error (.unknownValue pc i)
     | some (o, st1) =>
       if st.sp % 16 = 0 then
-        putCell z st1 w (.at o) (rvOf st r1 w)
-          (fun st2 => putCell z st2 w (.at (o + bytesOf w)) (rvOf st r2 w) k (.badFrame pc)) (.badFrame pc)
+        putCell z st1 (mwOf w) (.at o) (rvOf st r1 w)
+          (fun st2 => putCell z st2 (mwOf w) (.at (o + bytesOf w)) (rvOf st r2 w) k (.badFrame pc)) (.badFrame pc)
       else .error (.badFrame pc)
   | .ldp w r1 r2 addr =>
     match pairI z.depth st w addr with
     | none => .error (.unknownValue pc i)
     | some (o, st1) =>
       if st.sp % 16 = 0 ∧ r1 ≠ 31#5 ∧ r2 ≠ 31#5 ∧ r1 ≠ r2 then
-        getCell z st1 w (.at o) r1
-          (fun st2 => getCell z st2 w (.at (o + bytesOf w)) r2 k (.badFrame pc)) (.badFrame pc)
+        getCell z st1 (mwOf w) (.at o) r1
+          (fun st2 => getCell z st2 (mwOf w) (.at (o + bytesOf w)) r2 k (.badFrame pc)) (.badFrame pc)
       else .error (.badFrame pc)
   | _ => .error (.unsupported pc i)
 
@@ -642,6 +694,7 @@ def vecI (z : Zone) (pc : Nat) (w : BitVec 32) (st : St) (k : St → Res) : V �
   | .fix _ _ _ => .error (.vector pc w)
   | .mask _ _ _ _ => .error (.vector pc w)
   | .ldq _ _ _ => .error (.vector pc w)
+  | .mem _ => .error (.vector pc w)
   | .st rs q rn off =>
     match wordsI st q rs, (frameBase st rn).bind fun b => moveOff z.depth b off with
     | some ns, some o => if st.sp % 16 = 0 then putCells z st o ns k (.badFrame pc) else .error (.badFrame pc)
@@ -660,11 +713,17 @@ def ptrArg (k s k' s' : Nat) (e : E) : E :=
 def okPtr (as : List (Width × E)) (k s j k' s' : Nat) (e : E) : Bool :=
   decide (s ≤ s') && decide (ptrGap k k' % 2 ^ s = 0) && decide (as[j]? = some (.x, ptrArg k s k' s' e))
 
+def okBase (as : List (Width × E)) : E → E → Bool
+  | .var .x j, e => decide (as[j]? = some (.x, e))
+  | .bin .add (.var .x j) (.lit c), .bin .add a (.lit c') => c == c' && decide (as[j]? = some (.x, a))
+  | _, _ => false
+
 def okRV (as : List (Width × E)) : RV → RV → Bool
   | .junk, _ => true
   | .init r, .init r' => r == r'
   | .frame k, .frame k' => k == k'
   | .page i, .page i' => i == i'
+  | .spot a, .spot a' => a == a'
   | .ptr k s (.var .x j), .frame k' => okPtr as k s j k' s (.lit 0)
   | .ptr k s (.var .x j), .ptr k' s' e => okPtr as k s j k' s' e
   | .full (.lit n), .full (.lit n') => n == n'
@@ -672,6 +731,7 @@ def okRV (as : List (Width × E)) : RV → RV → Bool
   | .full (.var .w j), .full e => e.isW && decide (as[j]? = some (.w, e))
   | .low (.var .w j), .low e => decide (as[j]? = some (.w, e))
   | .low (.var .w j), .full e => decide (as[j]? = some (.w, e))
+  | .gpage k e, .gpage k' e' => k == k' && okBase as e e'
   | _, _ => false
 
 def isParam (j : Nat) : RV → Bool
@@ -680,11 +740,6 @@ def isParam (j : Nat) : RV → Bool
   | .ptr _ _ (.var _ i) => i == j
   | .ro _ (.var _ i) => i == j
   | _ => false
-
-def valOf : RV → Option E
-  | .full e => some e
-  | .low e => some e
-  | _ => none
 
 def valIn : RV → RV → Option E
   | .ptr k s _, .frame k' => some (ptrArg k s k' s (.lit 0))
@@ -844,15 +899,19 @@ def mkPtr (k s : Nat) (e : E) : RV := if e = .lit 0 then .frame k else .ptr k s 
 
 def ptrAdd (p : Nat × Nat × E) (d : BitVec 64) : Nat := (BitVec.ofNat 64 p.1 + d).toNat
 
+def ptrMix (p : Nat × Nat × E) (i : E) (s : Nat) : RV :=
+  let m := min p.2.1 s
+  .ptr p.1 m (E.trim (.bin .add (shlE p.2.2 (p.2.1 - m)) (shlE i (s - m))))
+
 def ptrIdx (p : Nat × Nat × E) (i : E) (s : Nat) : Option RV :=
   match i with
   | .lit n => some (mkPtr (ptrAdd p (BitVec.ofNat 64 n <<< s)) p.2.1 p.2.2)
-  | i => if p.2.2 = .lit 0 then some (.ptr p.1 s i) else none
+  | i => some (if p.2.2 = .lit 0 then .ptr p.1 s i else ptrMix p i s)
 
 def ptrBack (p : Nat × Nat × E) (i : E) (s : Nat) : Option RV :=
   match i with
   | .lit n => some (mkPtr (ptrAdd p (0#64 - BitVec.ofNat 64 n <<< s)) p.2.1 p.2.2)
-  | i => if p.2.2 = .lit 0 then some (.ptr p.1 s (.bin .sub (.lit 0) i)) else none
+  | i => some (if p.2.2 = .lit 0 then .ptr p.1 s (.bin .sub (.lit 0) i) else ptrMix p (.bin .sub (.lit 0) i) s)
 
 def ptrWhere (k s : Nat) (e : E) : Where := if e = .lit 0 then .at k else .dyn k (shlE e s)
 
@@ -892,9 +951,9 @@ def ptrI (st : St) : Instr → Option St
       | _, _ => none
   | _ => none
 
-def ptrAddr (st : St) (w : Width) (rt : Reg) : AddrMode → Option (Where × St)
+def ptrAddr (st : St) (w : MemWidth) (rt : Reg) : AddrMode → Option (Where × St)
   | .unsignedOff b imm =>
-    (ptrOf st b).map fun p => (ptrWhere (ptrAdd p (imm.setWidth 64 <<< (if w == .w then 2 else 3))) p.2.1 p.2.2, st)
+    (ptrOf st b).map fun p => (ptrWhere (ptrAdd p (imm.setWidth 64 <<< w.scale)) p.2.1 p.2.2, st)
   | .unscaledOff b imm => (ptrOf st b).map fun p => (ptrWhere (ptrAdd p (imm.signExtend 64)) p.2.1 p.2.2, st)
   | .preIdx b imm =>
     if rt = b then none
@@ -908,24 +967,108 @@ def ptrAddr (st : St) (w : Width) (rt : Reg) : AddrMode → Option (Where × St)
       (ptrOf st b).map fun p =>
         (ptrWhere p.1 p.2.1 p.2.2, { st with regs := putR st.regs b.toNat (mkPtr (ptrAdd p (imm.signExtend 64)) p.2.1 p.2.2) })
   | .regOff b i ext sc =>
-    (ptrOf st b).bind fun p =>
+    match ptrOf st b with
+    | some p =>
       if p.2.2 = .lit 0 then none
-      else (extE st i ext (if sc then (if w == .w then 2 else 3) else 0)).map fun e =>
+      else (extE st i ext (if sc then w.scale else 0)).map fun e =>
         (.dyn p.1 (E.trim (.bin .add (shlE p.2.2 p.2.1) e)), st)
+    | none =>
+      if b = 31#5 ∨ (ext ≠ .uxtx ∧ ext ≠ .sxtx) ∨ (if sc then w.scale else 0) ≠ 0 then none
+      else (ptrOf st i).bind fun p => (rdE st b .x).map fun e => (.dyn p.1 (E.trim (.bin .add (shlE p.2.2 p.2.1) e)), st)
+
+def ptrPair (st : St) (w : Width) (r1 r2 : Reg) : PairAddrMode → Option (Where × Where × St)
+  | .off b imm => (ptrOf st b).map fun p => two (ptrAdd p (imm.signExtend 64 <<< (if w == .w then 2 else 3))) p st
+  | .preIdx b imm =>
+    if r1 = b ∨ r2 = b then none
+    else
+      (ptrOf st b).map fun p =>
+        let k := ptrAdd p (imm.signExtend 64 <<< (if w == .w then 2 else 3))
+        two k p { st with regs := putR st.regs b.toNat (mkPtr k p.2.1 p.2.2) }
+  | .postIdx b imm =>
+    if r1 = b ∨ r2 = b then none
+    else
+      (ptrOf st b).map fun p =>
+        two p.1 p { st with regs := putR st.regs b.toNat (mkPtr (ptrAdd p (imm.signExtend 64 <<< (if w == .w then 2 else 3))) p.2.1 p.2.2) }
+where
+  two (k : Nat) (p : Nat × Nat × E) (st1 : St) : Where × Where × St :=
+    (ptrWhere k p.2.1 p.2.2, ptrWhere (k + bytesOf w) p.2.1 p.2.2, st1)
 
 def ptrMem (z : Zone) (pc : Nat) (st : St) (i : Instr) (k : St → Res) : Option Res :=
   match i with
   | .str mw rt addr =>
-    (widthOf mw).bind fun w => (ptrAddr st w rt addr).map fun (a, st1) => putCell z st1 w a (rvOf st rt w) k (.badFrame pc)
+    (ptrAddr st mw rt addr).map fun (a, st1) => putCell z st1 mw a (rvOf st rt mw.toWidth) k (.badFrame pc)
   | .ldr mw rt addr =>
     if rt = 31#5 then none
-    else (widthOf mw).bind fun w => (ptrAddr st w rt addr).map fun (a, st1) => getCell z st1 w a rt k (.badFrame pc)
+    else (ptrAddr st mw rt addr).map fun (a, st1) => getCell z st1 mw a rt k (.badFrame pc)
+  | .ldrs mw wd rt addr =>
+    if rt = 31#5 ∨ mw = .x then none
+    else (ptrAddr st mw rt addr).map fun (a, st1) => getCell z st1 mw a rt (signed mw wd rt k (.badFrame pc)) (.badFrame pc)
+  | .stp w r1 r2 addr =>
+    (ptrPair st w r1 r2 addr).map fun (a, b, st1) =>
+      putCell z st1 (mwOf w) a (rvOf st r1 w) (fun st2 => putCell z st2 (mwOf w) b (rvOf st r2 w) k (.badFrame pc)) (.badFrame pc)
+  | .ldp w r1 r2 addr =>
+    if r1 = 31#5 ∨ r2 = 31#5 ∨ r1 = r2 then none
+    else (ptrPair st w r1 r2 addr).map fun (a, b, st1) =>
+      getCell z st1 (mwOf w) a r1 (fun st2 => getCell z st2 (mwOf w) b r2 k (.badFrame pc)) (.badFrame pc)
   | _ => none
+
+def capE : E → Nat
+  | .lit n => n
+  | .low a => capE a
+  | .bin .and a b => min (capE a) (capE b)
+  | _ => 2 ^ 64
+
+def ptrLow (p : Nat × Nat × E) : Nat := if p.2.2 = .lit 0 then 4 else min 4 p.2.1
+
+def orLow (p : Nat × Nat × E) (b : Nat) : Bool := p.1 % 2 ^ ptrLow p == 0 && decide (b < 2 ^ ptrLow p)
+
+def orI (st : St) : Instr → Option St
+  | .logicReg .orr .x rd rn rm .lsl k =>
+    if rd = 31#5 then none
+    else
+      match ptrOf st rn, rdE st rm .x with
+      | some p, some i =>
+        if orLow p (capE i * 2 ^ (k.toNat % 64)) then (ptrIdx p i (k.toNat % 64)).map fun v => { st with regs := putR st.regs rd.toNat v } else none
+      | _, _ => none
+  | .logicImm .orr .x rd rn n immr imms =>
+    if rd = 31#5 then none
+    else
+      match ptrOf st rn, decodeBitMasks n imms immr true .x with
+      | some p, some (m, _) =>
+        if orLow p m.toNat then some { st with regs := putR st.regs rd.toNat (mkPtr (ptrAdd p m) p.2.1 p.2.2) } else none
+      | _, _ => none
+  | _ => none
+
+def stuckP : Prog := .store .w 0 (.lit 0) (.lit 0) (.ret (.lit 0))
+
+def tested : Prog → Bool
+  | .ite _ a b => b == stuckP || tested a || tested b
+  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ k | .load _ _ k | .store _ _ _ _ k | .loadN _ _ k | .storeN _ _ _ _ k => tested k
+  | _ => false
+
+def orT (z : Zone) (st : St) : Instr → Option (Cnd × St)
+  | .logicReg .orr .x rd rn rm .lsl k =>
+    if rd = 31#5 ∨ z.size = 0 then none
+    else
+      match ptrOf st rn, rdE st rm .x with
+      | some p, some i =>
+        if p.1 % 2 ^ ptrLow p = 0 ∧ k.toNat % 64 < ptrLow p then
+          (ptrIdx p i (k.toNat % 64)).map fun v => (.cmp .ult .x i (.lit (2 ^ (ptrLow p - k.toNat % 64))), { st with regs := putR st.regs rd.toNat v })
+        else none
+      | _, _ => none
+  | _ => none
+
+def orRes (z : Zone) (pc : Nat) (st : St) (i : Instr) (k : St → Res) : Option Res :=
+  match orT z st i with
+  | some (c, st') => some ((k st').map fun p => .ite c p stuckP)
+  | none => ptrMem z pc st i k
 
 def ptrRes (z : Zone) (pc : Nat) (st : St) (i : Instr) (k : St → Res) : Option Res :=
   match ptrI st i with
   | some st' => some (k st')
-  | none => ptrMem z pc st i k
+  | none => match orI st i with
+    | some st' => some (k st')
+    | none => orRes z pc st i k
 
 def jumpOut (pc : Nat) (d : BitVec 64) : Stop :=
   .badTarget pc (BitVec.ofNat 64 (4 * pc) + d).toInt
@@ -1167,32 +1310,150 @@ def getCellD (z : Zone) (st : St) (at_ : Where) (r : Reg) (k : St → Res) (bad 
       | none => .error bad
     else if z.lo ≤ o ∧ z.size ≠ 0 then (k (fromZoneD st r)).map (.load .x (.lit (o - z.lo))) else .error bad
   | .dyn b i =>
-    if z.lo ≤ b ∧ z.size ≠ 0 then (k (fromZoneD st r)).map (.load .x (E.trim (.bin .add (.lit (b - z.lo)) i))) else .error bad
+    if z.size ≠ 0 then (k (fromZoneD st r)).map (.load .x (E.trim (.bin .add (.lit (fromLo b z.lo)) i))) else .error bad
+
+def dAddr (depth : Nat) (st : St) (addr : AddrMode) : Option (Where × St) :=
+  match if st.sp % 16 = 0 then addrI depth st .x addr else none with
+  | some a => some a
+  | none => ptrAddr st .x 31#5 addr
+
+def dPair (depth : Nat) (st : St) (addr : PairAddrMode) : Option (Where × Where × St) :=
+  match if st.sp % 16 = 0 then pairI depth st .x addr else none with
+  | some (o, st1) => some (.at o, .at (o + 8), st1)
+  | none => ptrPair st .x 31#5 31#5 addr
 
 def dmI (z : Zone) (pc : Nat) (w : BitVec 32) (st : St) (k : St → Res) : DM → Res
   | .str r addr =>
-    match addrI z.depth st .x addr with
+    match dAddr z.depth st addr with
     | none => .error (.dmem pc w)
-    | some (a, st1) => if st.sp % 16 = 0 then putCell z st1 .x a (dRead st r) k (.badFrame pc) else .error (.badFrame pc)
+    | some (a, st1) => putCell z st1 .x a (dRead st r) k (.badFrame pc)
   | .ldr r addr =>
-    match addrI z.depth st .x addr with
+    match dAddr z.depth st addr with
     | none => .error (.dmem pc w)
-    | some (a, st1) => if st.sp % 16 = 0 then getCellD z st1 a r k (.badFrame pc) else .error (.badFrame pc)
+    | some (a, st1) => getCellD z st1 a r k (.badFrame pc)
   | .stp r1 r2 addr =>
-    match pairI z.depth st .x addr with
+    match dPair z.depth st addr with
     | none => .error (.dmem pc w)
-    | some (o, st1) =>
-      if st.sp % 16 = 0 then
-        putCell z st1 .x (.at o) (dRead st r1)
-          (fun st2 => putCell z st2 .x (.at (o + 8)) (dRead st r2) k (.badFrame pc)) (.badFrame pc)
-      else .error (.badFrame pc)
+    | some (a, b, st1) =>
+      putCell z st1 .x a (dRead st r1) (fun st2 => putCell z st2 .x b (dRead st r2) k (.badFrame pc)) (.badFrame pc)
   | .ldp r1 r2 addr =>
-    match pairI z.depth st .x addr with
+    match dPair z.depth st addr with
     | none => .error (.dmem pc w)
-    | some (o, st1) =>
-      if st.sp % 16 = 0 ∧ r1 ≠ r2 then
-        getCellD z st1 (.at o) r1 (fun st2 => getCellD z st2 (.at (o + 8)) r2 k (.badFrame pc)) (.badFrame pc)
+    | some (a, b, st1) =>
+      if r1 ≠ r2 then getCellD z st1 a r1 (fun st2 => getCellD z st2 b r2 k (.badFrame pc)) (.badFrame pc)
       else .error (.badFrame pc)
+
+def vmAll : V → Option VM
+  | .mem m => some m
+  | .ldq rt rn off => some ⟨false, VSz.q.chunks rt, .imm rn off⟩
+  | .st rs q rn off => some ⟨true, rs.flatMap fun r => (if q then VSz.q else .d).chunks r, .imm rn off⟩
+  | _ => none
+
+def lits (st : St) : V → Bool
+  | .st rs q _ _ => (wordsI st q rs).isSome
+  | _ => false
+
+def vmOf (st : St) (v : V) : Option VM := if lits st v then none else vmAll v
+
+def chunkRV (st : St) (c : Chunk) : RV :=
+  if c.hi then
+    match getR st.regs (vkey c.r) with
+    | .full (.lit n) => .full (.lit (n / 2 ^ 64 % 2 ^ 64))
+    | .quad _ b => if b.atom .x then .full b else .junk
+    | _ => .junk
+  else
+    match getR st.regs (vkey c.r) with
+    | .quad a _ => if a.atom .x then .full a else .junk
+    | _ => dRead st c.r
+
+def chunkTo (old : RV) (hi : Bool) (e : Option E) : RV :=
+  match hi, e with
+  | false, some e => .low e
+  | true, some e =>
+    match old with
+    | .low a => .quad a e
+    | .full (.lit n) => .quad (.lit (n % 2 ^ 64)) e
+    | _ => .junk
+  | _, none => .junk
+
+def setChunk (st : St) (n : Nat) (c : Chunk) (e : Option E) : St :=
+  { st with n := n, regs := putR st.regs (vkey c.r) (chunkTo (getR st.regs (vkey c.r)) c.hi e) }
+
+def holdsPtr : RV → Bool
+  | .frame _ => true
+  | .ptr _ _ _ => true
+  | .page _ => true
+  | .roPage _ _ _ => true
+  | .ro _ _ => true
+  | .gpage _ _ => true
+  | _ => false
+
+def cellE (mw : MemWidth) (o : Nat) (cs : List Cell) : Option (Option E) :=
+  match mw, findCell o mw cs with
+  | .x, some (.full e) => some (some e)
+  | .w, some (.full e) => some (some e.mkLow)
+  | .w, some (.low e) => some (some e.mkLow)
+  | _, _ =>
+    if (List.range mw.bytes).all (fun i => cs.any fun c => Nat.ble c.off (o + i) && Nat.blt (o + i) (c.off + c.wd.bytes) && !holdsPtr c.rv) then some none
+    else none
+
+def getChunk (z : Zone) (st : St) (at_ : Where) (c : Chunk) (k : St → Res) (bad : Stop) : Res :=
+  match at_ with
+  | .at o =>
+    if apart o c.mw.bytes z.lo z.size then
+      if o + c.mw.bytes ≤ z.depth then
+        match cellE c.mw o st.cells with
+        | some e => k (setChunk st st.n c e)
+        | none => .error bad
+      else .error bad
+    else if z.lo ≤ o ∧ z.size ≠ 0 then
+      (k (setChunk st (st.n + 1) c (some (.var c.mw.toWidth st.n)))).map (loadAt c.mw (.lit (o - z.lo)))
+    else .error bad
+  | .dyn b i =>
+    if z.size ≠ 0 then
+      (k (setChunk st (st.n + 1) c (some (.var c.mw.toWidth st.n)))).map (loadAt c.mw (E.trim (.bin .add (.lit (fromLo b z.lo)) i)))
+    else .error bad
+
+def whereAdd (a : Where) (d : Nat) : Where :=
+  match a with
+  | .at o => .at (o + d)
+  | .dyn b i => .dyn (b + d) i
+
+def loadsI (z : Zone) (st : St) (a : Where) (cs : List Chunk) (k : St → Res) (bad : Stop) : Res :=
+  match cs with
+  | [] => k st
+  | c :: cs => getChunk z st a c (fun st2 => loadsI z st2 (whereAdd a c.mw.bytes) cs k bad) bad
+
+def storesI (z : Zone) (st : St) (a : Where) (cs : List Chunk) (k : St → Res) (bad : Stop) : Res :=
+  match cs with
+  | [] => k st
+  | c :: cs => putCell z st c.mw a (chunkRV st c) (fun st2 => storesI z st2 (whereAdd a c.mw.bytes) cs k bad) bad
+
+def vAddr (depth : Nat) (st : St) : VAddr → Option (Where × St)
+  | .imm b off =>
+    if b = 31#5 then (if st.sp % 16 = 0 then (moveOff depth st.sp off).map fun o => (.at o, st) else none)
+    else (ptrOf st b).map fun p => (ptrWhere (ptrAdd p off) p.2.1 p.2.2, st)
+  | .pre b off =>
+    if b = 31#5 then (if st.sp % 16 = 0 then (moveOff depth st.sp off).map fun o => (.at o, { st with sp := o }) else none)
+    else (ptrOf st b).map fun p =>
+      (ptrWhere (ptrAdd p off) p.2.1 p.2.2, { st with regs := putR st.regs b.toNat (mkPtr (ptrAdd p off) p.2.1 p.2.2) })
+  | .post b off =>
+    if b = 31#5 then (if st.sp % 16 = 0 then (moveOff depth st.sp off).map fun o => (.at st.sp, { st with sp := o }) else none)
+    else (ptrOf st b).map fun p =>
+      (ptrWhere p.1 p.2.1 p.2.2, { st with regs := putR st.regs b.toNat (mkPtr (ptrAdd p off) p.2.1 p.2.2) })
+  | .reg b i ext k =>
+    if b = 31#5 then (if st.sp % 16 = 0 then (extE st i ext k).map fun e => (.dyn st.sp e, st) else none)
+    else (ptrOf st b).bind fun p => (extE st i ext k).map fun e => (.dyn p.1 (E.trim (.bin .add (shlE p.2.2 p.2.1) e)), st)
+
+def vmI (z : Zone) (pc : Nat) (w : BitVec 32) (st : St) (k : St → Res) (m : VM) : Res :=
+  match vAddr z.depth st m.addr with
+  | none => .error (.vector pc w)
+  | some (a, st1) => if m.st then storesI z st1 a m.cs k (.badFrame pc) else loadsI z st1 a m.cs k (.badFrame pc)
+
+def vecJ (z : Zone) (pc : Nat) (w : BitVec 32) (st : St) (k : St → Res) (v : V) : Res :=
+  match vmOf st v with
+  | some m => vmI z pc w st k m
+  | none => vecI z pc w st k v
 
 def putF (st : St) (e : E) : FDst → St
   | .d r => { st with regs := putR st.regs (vkey r) (dRV e) }
@@ -1231,16 +1492,20 @@ def pageKey (u : Fn) (i : Nat) : Option Nat :=
   | some (.page _ k) => some k
   | _ => none
 
+def pgOf : RV → Option Nat
+  | .page i | .spot (.pg i) => some i
+  | _ => none
+
 def dataI (u : Fn) (pc : Nat) (st : St) (rt rn : Reg) (k : Nat) (go : St → Res) : Res :=
-  match getR st.regs rn.toNat, u.data[k]? with
-  | .page i, some v =>
+  match pgOf (getR st.regs rn.toNat), u.data[k]? with
+  | some i, some v =>
     if pageKey u i = some k ∧ rn ≠ 31#5 then go { st with regs := putR st.regs (vkey rt) (.full (.lit v.toNat)) }
     else .error (.badData pc)
   | _, _ => .error (.badData pc)
 
 def dataQ (u : Fn) (pc : Nat) (st : St) (rt rn : Reg) (k : Nat) (go : St → Res) : Res :=
-  match getR st.regs rn.toNat, u.data[k]?, u.data[k + 1]? with
-  | .page i, some lo, some hi =>
+  match pgOf (getR st.regs rn.toNat), u.data[k]?, u.data[k + 1]? with
+  | some i, some lo, some hi =>
     if pageKey u i = some k ∧ rn ≠ 31#5 then go { st with regs := putR st.regs (vkey rt) (.full (.lit (hi ++ lo).toNat)) }
     else .error (.badData pc)
   | _, _, _ => .error (.badData pc)
@@ -1315,6 +1580,185 @@ def tailI (u : Fn) (pc : Nat) (st : St) (g : Nat) : Res :=
       | some as => .ok ((if c.total then Prog.callT c.sig.ret g as else .callP c.sig.ret g as) (.ret (.var c.sig.ret st.n)))
     else .error (.badCall pc)
 
+def setDst (st : St) : Arm64.Dst → St
+  | .none => st
+  | .vec r => { st with regs := putR st.regs (vkey r) .junk }
+  | .gpr r _ => { st with regs := putR st.regs r.toNat .junk }
+  | .flags => { st with fl := .junk }
+  | .both r _ => { st with regs := putR st.regs r.toNat .junk, fl := .junk }
+
+def hides : RV → Bool
+  | .frame _ | .ptr _ _ _ => true
+  | .full _ | .low _ | .init _ | .page _ | .roPage _ _ _ | .ro _ _ | .gpage _ _ | .quad _ _ | .spot _ | .junk => false
+
+def fullSt (st : St) : St :=
+  { st with regs := (List.range 31).map fun r => (r, .full (.var .x 0)), fl := .log .x (.var .x 0) }
+
+def exactN (depth : Nat) (st : St) (i : Instr) : Bool :=
+  (valX st i).isSome || (valX (fullSt st) i).isSome || (frameI depth st i).isSome || (ptrI st i).isSome
+
+def exactV (st : St) : V → Bool
+  | .fold op _ rn =>
+    match getR st.regs (vkey rn) with
+    | .full (.lit _) => true
+    | _ => op == .not && markOf st rn == some 1
+  | .pair .eq4 _ rn rm =>
+    match getR st.regs (vkey rm) with
+    | .full (.lit c) => markOf st rn == some 0 && splits (BitVec.ofNat 128 c)
+    | _ => false
+  | .pair .maxp4 _ rn rm => rn == rm && markOf st rn == some 2
+  | .fix _ rn k => (rdE st rn .w).isSome && decide (k ≤ 64)
+  | .mask _ _ rn rm => (rdD st rn).isSome && (rdD st rm).isSome
+  | _ => true
+
+def exactF (st : St) (i : Arm64.SimdFpInst) : Bool :=
+  match floatV (rdE st) (rdD st) (known st.fl) i with
+  | none => false
+  | some (.atom e, _) => e.atom .x
+  | some _ => true
+
+def spSrc : Instr → Bool
+  | .addSubImm _ _ _ rn _ _ | .addSubExt _ _ _ rn _ _ _ => rn == 31#5
+  | _ => false
+
+def simdGpr : Arm64.SimdFpInst → List Reg
+  | .dupGpr _ _ rn | .insGpr _ _ rn _ | .scvtf _ _ _ rn | .ucvtf _ _ _ rn => [rn]
+  | .fmovGpr k _ rn => match k with
+    | .sFromW | .dFromX | .hFromW | .hFromX | .d1FromX => [rn]
+    | _ => []
+  | _ => []
+
+def anyGpr (w : BitVec 32) : List Reg :=
+  match Arm64.decodeInst w with
+  | some (.simdFp i) => simdGpr i
+  | some (.dataProcReg _) => [w.extractLsb' 5 5, w.extractLsb' 16 5]
+  | _ => if w &&& 0x7f000000#32 = 0x1e000000#32 then [w.extractLsb' 5 5] else []
+
+def bares (st : St) (rs : List Reg) : Bool := rs.any fun r => hides (getR st.regs r.toNat)
+
+def deny (depth : Nat) (st : St) (w : BitVec 32) : Bool :=
+  match decode w with
+  | some i => exactN depth st i || spSrc i || bares st [w.extractLsb' 5 5, w.extractLsb' 16 5, w.extractLsb' 10 5]
+  | none =>
+    match decodeDM w with
+    | some _ => true
+    | none =>
+      match decodeV w with
+      | some v => exactV st v || bares st (match v with | .fix _ rn _ | .dup4 _ rn => [rn] | _ => [])
+      | none => (match decodeFp w with | some i => exactF st i | none => false) || bares st (anyGpr w)
+
+def noAddr (st : St) (w : BitVec 32) : Bool :=
+  match decode w with
+  | some i => !(spSrc i || bares st [w.extractLsb' 5 5, w.extractLsb' 16 5, w.extractLsb' 10 5])
+  | none => (decodeDM w).isNone && !bares st (match decodeV w with | some (.fix _ rn _) | some (.dup4 _ rn) => [rn] | some _ => [] | none => anyGpr w)
+
+def effAny (st : St) (w : BitVec 32) : Option St :=
+  if noAddr st w then (effOf w).map (setDst st) else none
+
+def effAt (depth : Nat) (st : St) (w : BitVec 32) : Option St :=
+  if deny depth st w then none else (effOf w).map (setDst st)
+
+def tabLo (u : Fn) (pc : Nat) (st : St) (rd rn : Reg) (k : Nat) (go : St → Res) : Res :=
+  match pgOf (getR st.regs rn.toNat) with
+  | some i =>
+    if pageKey u i = some k ∧ rn ≠ 31#5 ∧ rd ≠ 31#5 then go { st with regs := putR st.regs rd.toNat (.spot (.tab i pc)) }
+    else .error (.badData pc)
+  | _ => .error (.badData pc)
+
+structure Tab where
+  mw : MemWidth
+  rel : Bool
+  ents : List Nat
+  deriving DecidableEq, Repr
+
+def tabOf (u : Fn) (i j : Nat) : Option Tab :=
+  match pageKey u i, u.code[j]? with
+  | some k, some (.tabLo _ _ k' mw rel ents) => if k = k' then some ⟨mw, rel, ents⟩ else none
+  | _, _ => none
+
+def spotOf (st : St) (r : Reg) : Option Spot :=
+  if r = 31#5 then none
+  else
+    match getR st.regs r.toNat with
+    | .spot a => some a
+    | _ => none
+
+def regLit (st : St) (r : Reg) : Option (BitVec 64) :=
+  match rdE st r .x with
+  | some (.lit v) => some (BitVec.ofNat 64 v)
+  | _ => none
+
+def entVal (mw : MemWidth) (sg : Bool) (wd : Width) (e : Nat) : BitVec 64 :=
+  if sg then
+    match mw with
+    | .b => State.maskWidth wd ((BitVec.ofNat 8 e).signExtend 64)
+    | .h => State.maskWidth wd ((BitVec.ofNat 16 e).signExtend 64)
+    | .w => State.maskWidth wd ((BitVec.ofNat 32 e).signExtend 64)
+    | .x => BitVec.ofNat 64 e
+  else BitVec.ofNat 64 e
+
+def tabRV (len : Nat) (t : Tab) (i j : Nat) (sg : Bool) (wd : Width) (e : Nat) : Option RV :=
+  if t.rel then (targetI len j (BitVec.ofNat 64 e)).map fun x => .spot (.rel i j x)
+  else some (.full (.lit (entVal t.mw sg wd e).toNat))
+
+def pick (i : E) (bad : Prog) (go : Nat → Res) : Nat → List Nat → Res
+  | _, [] => .ok bad
+  | n, e :: t =>
+    if t.head? = some e then pick i bad go (n + 1) t
+    else branch (.cmp .ule .x i (.lit n)) (go e) (pick i bad go (n + 1) t)
+
+def tabGo (len pc : Nat) (t : Tab) (i j : Nat) (sg : Bool) (wd : Width) (rt : Reg) (st : St) (go : St → Res) (e : Nat) : Res :=
+  match tabRV len t i j sg wd e with
+  | some v => go { st with regs := putR st.regs rt.toNat v }
+  | none => .error (.badData pc)
+
+def tabRead (u : Fn) (pc : Nat) (st : St) (bad : Prog) (mw : MemWidth) (sg : Bool) (wd : Width) (rt b x : Reg) (ext : ExtendKind) (sc : Bool)
+    (go : St → Res) : Option Res :=
+  match spotOf st b, extE st x ext 0 with
+  | some (.tab i j), some e =>
+    (tabOf u i j).bind fun t =>
+      if t.mw = mw ∧ rt ≠ 31#5 ∧ (sc = true ∨ mw = .b) ∧ (t.rel = true → mw = .w ∧ sg = true ∧ wd = .x) ∧ (sg = true → mw ≠ .x) ∧ t.ents.length < 65536 then
+        some (pick e bad (tabGo u.code.length pc t i j sg wd rt st go) 0 t.ents)
+      else none
+  | _, _ => none
+
+def spotAdd (len : Nat) (a : Option Spot) (b : Option Spot) (d : Option (BitVec 64)) : Option Spot :=
+  match a, b, d with
+  | some (.code t), _, some d => (targetI len t d).map .code
+  | some (.tab i j), some (.rel i' j' t), _ => if i = i' ∧ j = j' then some (.code t) else none
+  | some (.rel i' j' t), some (.tab i j), _ => if i = i' ∧ j = j' then some (.code t) else none
+  | _, _, _ => none
+
+def codeI (len pc : Nat) (st : St) : Instr → Option St
+  | .adr rd imm =>
+    if rd = 31#5 then none
+    else (targetI len pc (imm.signExtend 64)).map fun t => { st with regs := putR st.regs rd.toNat (.spot (.code t)) }
+  | .addSubReg .add .x rd rn rm sh k =>
+    if rd = 31#5 then none
+    else
+      let flat := sh = .lsl ∧ k = 0#6
+      ((spotAdd len (spotOf st rn) (if flat then spotOf st rm else none) ((regLit st rm).map fun d => applyShift .x sh d k.toNat)).or
+        (if flat then spotAdd len (spotOf st rm) none (regLit st rn) else none)).map fun a =>
+        { st with regs := putR st.regs rd.toNat (.spot a) }
+  | .addSubExt .add .x rd rn rm ext k =>
+    if rd = 31#5 then none
+    else
+      (spotAdd len (spotOf st rn) none ((regLit st rm).map fun d => applyExtend d ext k.toNat)).map fun a =>
+        { st with regs := putR st.regs rd.toNat (.spot a) }
+  | _ => none
+
+def tabI (u : Fn) (bad : Prog) (pc : Nat) (st : St) (i : Instr) (k : Nat → St → Res) : Option Res :=
+  match i with
+  | .ldr mw rt (.regOff b x ext sc) => if u.sig.exact then none else tabRead u pc st bad mw false mw.toWidth rt b x ext sc (k (pc + 1))
+  | .ldrs mw wd rt (.regOff b x ext sc) => if u.sig.exact then none else tabRead u pc st bad mw true wd rt b x ext sc (k (pc + 1))
+  | .br rn =>
+    match spotOf st rn with
+    | some (.code t) => some (k t st)
+    | _ => none
+  | i => (codeI u.code.length pc st i).map (k (pc + 1))
+
+def lost : Prog := .store .x 0 (.lit 0) (.lit 0) (.ret (.lit 0))
+
 def Fn.noRo (u : Fn) : Fn := { u with blobs := [], rmap := [] }
 
 def liftCore (u : Fn) (arrive : Nat → Nat → St → Res) : Nat → Bool → Nat → St → Res
@@ -1331,10 +1775,16 @@ def liftCore (u : Fn) (arrive : Nat → Nat → St → Res) : Nat → Bool → N
       | some (.loadQ rt rn k) => dataQ u pc st rt rn k (liftCore u arrive f false (pc + 1))
       | some (.tail g) => tailI u pc st g
       | some (.addLo rd rn k) => addLoI u pc st rd rn k (liftCore u arrive f false (pc + 1))
+      | some (.tabLo rd rn k _ _ _) => tabLo u pc st rd rn k (liftCore u arrive f false (pc + 1))
       | some (.adrAt rd k) => adrAtI u pc st rd k (liftCore u arrive f false (pc + 1))
       | some (.memLo op rt rn k) => memLoI u pc st op rt rn k (liftCore u arrive f false (pc + 1))
       | some (.litAt op rt k) => litAtI u pc st op rt k (liftCore u arrive f false (pc + 1))
+      | some (.tls ..) => .error (.badData pc)
+      | some (.gotLo ..) => .error (.badData pc)
       | some (.word w) =>
+        match effAt u.sig.depth st w with
+        | some st' => liftCore u arrive f false (pc + 1) st'
+        | none =>
         match decode w with
         | none =>
           match decodeDM w with
@@ -1347,8 +1797,11 @@ def liftCore (u : Fn) (arrive : Nat → Nat → St → Res) : Nat → Bool → N
             | none => floatI pc w st (liftCore u arrive f false (pc + 1))
             | some (.fix rd rn k) => fixI pc w st (liftCore u arrive f false (pc + 1)) rd rn k
             | some (.mask gt rd rn rm) => maskI pc w st (liftCore u arrive f false (pc + 1)) gt rd rn rm
-            | some v => vecI u.zone pc w st (liftCore u arrive f false (pc + 1)) v
-        | some i => instrIRo u pc st i (liftCore u arrive f false)
+            | some v => vecJ u.zone pc w st (liftCore u arrive f false (pc + 1)) v
+        | some i =>
+          match tabI u lost pc st i (liftCore u arrive f false) with
+          | some r => r
+          | none => instrIRo u pc st i (liftCore u arrive f false)
 
 def lift (u : Fn) (arrive : Nat → Nat → St → Res) (f : Nat) (first : Bool) (pc : Nat) (st : St) : Res :=
   liftCore u.noRo arrive f first pc st
@@ -1408,6 +1861,8 @@ def jumps : Prog → List (Nat × List Width)
   | .callP _ _ _ k => jumps k
   | .load _ _ k => jumps k
   | .store _ _ _ _ k => jumps k
+  | .loadN _ _ k => jumps k
+  | .storeN _ _ _ _ k => jumps k
 
 def Fn.check (u : Fn) (ps : List Prog) : Bool :=
   u.shapeOk && ps.length == u.heads.length && (List.range u.heads.length).all fun h =>

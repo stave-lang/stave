@@ -18,7 +18,7 @@ def digest(*parts):
 def scripts():
     here = os.path.dirname(os.path.abspath(__file__))
     out = []
-    for p in [*sorted(os.path.join(here, f) for f in os.listdir(here) if f.endswith('.py')), os.path.join(here, '..', 'A64Run', 'lift.py')]:
+    for p in [*sorted(os.path.join(here, f) for f in os.listdir(here) if f.endswith('.py')), *(os.path.join(here, '..', 'A64Run', f) for f in ('lift.py', 'tables.py'))]:
         with open(p, 'rb') as f:
             out.append(f.read())
     return digest(*out)
@@ -251,9 +251,14 @@ class Safety:
                 self.broken.append(f'{n}: Lean {why}')
         return left
 
+    def rests(self, n):
+        names = sorted({w[2:] for c in self.closure([n]) for w in self.order[c][2] if w.startswith('&?')})
+        return f'; [assume {" ".join(names)}]' if names else ''
+
     def table(self, keys):
         out, lost = [], {}
         for n in self.order:
+            rests = self.rests(n)
             done = self.checked.rows.get(keys.get(n), {}) if keys is not None else {}
             if self.state[n]['state'] == 'stopped':
                 lost[n] = self.state[n]['rows'][0][5]
@@ -265,6 +270,8 @@ class Safety:
                         if keys is not None:
                             lost.setdefault(n, t[5])
                     t[4] = ''
+                if t[3] in ('proved', 'input', ONE_ARRAY):
+                    t[5] += rests
                 out.append(t)
             for c in self.order[n][3]:
                 if c in lost:

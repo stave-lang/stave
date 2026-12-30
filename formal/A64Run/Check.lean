@@ -169,6 +169,16 @@ partial def build (s : Side) (t p : Expr) (n : Nat) (ρ m : Expr) : MetaM Expr :
         let q ← build s (body.instantiate1 m') a[4]! n ρ m'
         mkLambdaFVars #[m'] q
       return mkAppN (mkConst ``pf_store) (pre ++ #[a[0]!, a[1]!, a[2]!, a[3]!, a[4]!, x, b, reflE (optE memE) x, q])
+    else if fn == ``Prog.loadN then
+      let w := mkConst ``Width.w
+      let (lam, q) ← under w b a[2]!
+      return mkAppN (mkConst ``pf_loadN) (pre ++ #[a[0]!, a[1]!, a[2]!, x, lam, reflE (optE (bvE w)) x, q])
+    else if fn == ``Prog.storeN then
+      let .lam nm _ body _ := b | throwError "lift_check: a function was expected in {b}"
+      let q ← withLocalDeclD nm memE fun m' => do
+        let q ← build s (body.instantiate1 m') a[4]! n ρ m'
+        mkLambdaFVars #[m'] q
+      return mkAppN (mkConst ``pf_storeN) (pre ++ #[a[0]!, a[1]!, a[2]!, a[3]!, a[4]!, x, b, reflE (optE memE) x, q])
     else throwError "lift_check: unknown program {fn}"
 
 def addThm (n : Name) (type value : Expr) : MetaM Unit := do

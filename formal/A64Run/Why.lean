@@ -49,6 +49,7 @@ def Stop.text : Stop → String
     else s!"word {hexW w} {place pc} is {kindOf w}"
   | .vector pc w => s!"word {hexW w} {place pc} works on a vector register: only constants are lifted, and stores of them into the function's own stack frame"
   | .badHead pc h => s!"the values at the jump {place pc} do not fit block {h}"
+  | .stuck pc => s!"the word {place pc} has no rule in front of a block: it goes to the function's own stack frame, or needs a value that is not known here"
   | .badCall pc => s!"call {place pc}: an argument without a known value, or a callee that does not fit the frame"
   | .badData pc => s!"load of a constant {place pc}: its address does not come from one adrp of the same constant on every way to this place"
   | .badRo pc => s!"read-only data access {place pc}: out of bounds, unsupported form, or bad pointer"
@@ -57,7 +58,7 @@ def Stop.text : Stop → String
 
 def Stop.pc : Stop → Nat
   | .unmodeled pc _ | .unsupported pc _ | .unknownValue pc _ | .badFlags pc | .badFrame pc | .badReturn pc _ | .badTarget pc _
-  | .vector pc _ | .dmem pc _ | .float pc _ | .badHead pc _ | .badCall pc | .badData pc | .badRo pc | .outside pc => pc
+  | .vector pc _ | .dmem pc _ | .float pc _ | .badHead pc _ | .stuck pc | .badCall pc | .badData pc | .badRo pc | .outside pc => pc
   | .fuel => 0
 
 def oddText (t : String) : String :=
@@ -69,6 +70,7 @@ def oddText (t : String) : String :=
   | ["!write", n] => s!"{n} is in a writable section: its bytes can change"
   | ["!moved", n] => s!"the bytes of {n} hold an address that the linker fills in"
   | ["!other", n] => s!"{n} is defined in another file, or can be replaced by one"
+  | ["!both", _] => "one address would stand for a constant of the image and for lent memory"
   | ["!call"] => "a call to a place without a function symbol"
   | _ => s!"relocation {(t.drop 1).toString}"
 

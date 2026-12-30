@@ -14,6 +14,19 @@ def pageAt (s0 : State) (i : Nat) : BitVec 64 :=
   | some (.adrp _ imm) => pageOf (pcOf s0.pc i) + (imm.signExtend 64 <<< 12)
   | _ => 0#64
 
+def lowAt (s0 : State) (i : Nat) : BitVec 64 :=
+  match (s0.readU32 (pcOf s0.pc i)).bind decode with
+  | some (.addSubImm _ _ _ _ imm _) => imm.setWidth 64
+  | _ => 0#64
+
+def spotV (s0 : State) : Spot → BitVec 64
+  | .code t => pcOf s0.pc t
+  | .tab i j => pageAt s0 i + lowAt s0 j
+  | .rel i j t => pcOf s0.pc t - (pageAt s0 i + lowAt s0 j)
+  | .tp => tpOf s0
+  | .tpHi i => tpOf s0 + (lowAt s0 i <<< 12)
+  | .pg i => pageAt s0 i
+
 def RVok (ρ : Env) (s0 : State) (bt : BitVec 64) (rv : RV) (v : BitVec 64)
     (rbase : Nat → BitVec 64 := fun _ => 0#64) : Prop :=
   match rv with
@@ -23,9 +36,11 @@ def RVok (ρ : Env) (s0 : State) (bt : BitVec 64) (rv : RV) (v : BitVec 64)
   | .frame k => v = bt + BitVec.ofNat 64 k
   | .ptr k s e => v = bt + BitVec.ofNat 64 k + ev64 ρ e <<< s
   | .page i => v = pageAt s0 i
+  | .spot a => v = spotV s0 a
   | .roPage _ b off => v = pageOf (rbase b + BitVec.ofNat 64 off)
   | .ro b e => v = rbase b + ev64 ρ e
   | .gpage _ e => v = pageOf (e.ev ρ .x)
+  | .quad _ _ => True
   | .junk => True
 
 def RegsOk (ρ : Env) (s0 : State) (bt : BitVec 64) (regs : List (Nat × RV)) (s : State)
@@ -36,6 +51,7 @@ def RegsOk (ρ : Env) (s0 : State) (bt : BitVec 64) (regs : List (Nat × RV)) (s
 def VOk (ρ : Env) (s0 : State) : RV → BitVec 128 → Prop
   | .full (.lit n), v => v = BitVec.ofNat 128 n
   | .low e, v => v.setWidth 64 = e.ev ρ .x
+  | .quad a b, v => v.setWidth 64 = a.ev ρ .x ∧ (v >>> 64).setWidth 64 = b.ev ρ .x
   | .init k, v => v.setWidth 64 = low64 s0 (k - 64)
   | _, _ => True
 
@@ -122,6 +138,8 @@ theorem rdE_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {rbase : Nat → BitVec 
     | roPage k b off => rw [hg] at h; cases w <;> cases h
     | ro b e => rw [hg] at h; cases w <;> cases h
     | gpage _ _ => rw [hg] at h; cases w <;> cases h
+    | quad _ _ => rw [hg] at h; cases w <;> cases h
+    | spot _ => rw [hg] at h; cases w <;> cases h
     | junk => rw [hg] at h; cases w <;> cases h
 
 theorem rdD_ok {ρ : Env} {s0 : State} {st : St} {s : State} (hv : VecOk ρ s0 st.regs s) {r : Reg} {e : E}

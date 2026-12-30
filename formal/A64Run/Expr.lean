@@ -21,10 +21,6 @@ def of32 : (w : Width) → BitVec 32 → BitVec w.bits
   | .w, v => v
   | .x, v => v.setWidth 64
 
-def of64 : (w : Width) → BitVec 64 → BitVec w.bits
-  | .w, v => v.setWidth 32
-  | .x, v => v
-
 def Val.mk : (w : Width) → BitVec w.bits → Val
   | .w, v => .w v
   | .x, v => .x v
@@ -153,6 +149,8 @@ inductive Prog where
   | callP (w : Width) (g : Nat) (as : List (Width × E)) (k : Prog)
   | load (w : Width) (off : E) (k : Prog)
   | store (w : Width) (size : Nat) (off v : E) (k : Prog)
+  | loadN (h : Bool) (off : E) (k : Prog)
+  | storeN (h : Bool) (size : Nat) (off v : E) (k : Prog)
   deriving DecidableEq, Repr
 
 def ld32 (m : Mem) (o : BitVec 64) : Option (BitVec 32) :=
@@ -174,6 +172,19 @@ def ldW (m : Mem) (o : BitVec 64) : (w : Width) → Option (BitVec w.bits)
 def stW (size : Nat) (m : Mem) (o : BitVec 64) : (w : Width) → BitVec w.bits → Option Mem
   | .w, v => st32 size m o v
   | .x, v => st64 size m o v
+
+def nBytes (h : Bool) : Nat := if h then 2 else 1
+
+def ldN (m : Mem) (o : BitVec 64) : Bool → Option (BitVec 32)
+  | false => (State.readU8 { State.empty with mem := m } o).map (·.setWidth 32)
+  | true => (State.readU16 { State.empty with mem := m } o).map (·.setWidth 32)
+
+def stN (size : Nat) (m : Mem) (o : BitVec 64) (h : Bool) (v : BitVec 32) : Option Mem :=
+  if o.toNat + nBytes h ≤ size then
+    some (match h with
+      | false => State.writeU8 { State.empty with mem := m } o (v.setWidth 8)
+      | true => State.writeU16 { State.empty with mem := m } o (v.setWidth 16)).mem
+  else none
 
 def noMem : Mem := fun _ => none
 
@@ -202,6 +213,10 @@ def Prog.run {rw : Width} (C : Calls) (F : Blocks rw) : Prog → Nat → Env →
     (ldW m (off.ev ρ .x) w).bind fun v => k.run C F (n + 1) (ρ.set n (Val.mk w v)) m
   | .store w size off v k, n, ρ, m =>
     (stW size m (off.ev ρ .x) w (v.ev ρ w)).bind fun m' => k.run C F n ρ m'
+  | .loadN h off k, n, ρ, m =>
+    (ldN m (off.ev ρ .x) h).bind fun v => k.run C F (n + 1) (ρ.set n (Val.mk .w v)) m
+  | .storeN h size off v k, n, ρ, m =>
+    (stN size m (off.ev ρ .x) h (v.ev ρ .w)).bind fun m' => k.run C F n ρ m'
 
 def Prog.runT {rw : Width} (C : Calls) (T : Nat → List Val → BitVec rw.bits) : Prog → Nat → Env → BitVec rw.bits
   | .ret e, _, ρ => e.ev ρ rw
@@ -234,5 +249,7 @@ theorem Prog.run_total {rw : Width} (C : Calls) (T : Nat → List Val → BitVec
   | callP w g as k ih => cases h
   | load w off k ih => cases h
   | store w size off v k ih => cases h
+  | loadN h' off k ih => cases h
+  | storeN h' size off v k ih => cases h
 
 end A64Run

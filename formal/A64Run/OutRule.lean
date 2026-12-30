@@ -28,19 +28,13 @@ theorem Agree.le {n k : Nat} {ρ' ρ : Env} (h : Agree k ρ' ρ) (hn : n ≤ k) 
 theorem Agree.trans {n : Nat} {ρ'' ρ' ρ : Env} (h : Agree n ρ'' ρ') (h' : Agree n ρ' ρ) : Agree n ρ'' ρ :=
   fun i hi => (h i hi).trans (h' i hi)
 
-theorem ldrs_exec {s : State} {mw : MemWidth} {wd : Width} {rt : Reg} {addr : AddrMode} {eff v : BitVec 64} {wb : Option (Reg × BitVec 64)}
-    (h : evalAddr s mw addr = .ok (eff, wb)) (ha : wbHasAlias rt wb = false) (hm : readMemSigned s mw wd eff = some v)
-    (raw : BitVec 32) : execInstr s raw (.ldrs mw wd rt addr) =
-      .next (advance ((applyWb s wb).writeGpr rt wd v)) := by
-  simp only [execInstr, h, ha, hm, Bool.false_eq_true, ite_false]
-
-def Moved (img : Mem) (u : Fn) (s0 : State) (free : Bool) (mj M : Mem) (ρ : Env) (st : St) (m : Mem) (l : List Move) (st' : St)
+def Moved (img : Mem) (u : Fn) (s0 : State) (free : Loose) (mj M : Mem) (ρ : Env) (st : St) (m : Mem) (l : List Move) (st' : St)
     (s' : State) : Prop :=
-  ∃ ρ' M' mj', (∀ ans, runs l ⟨st.n, ρ, M, ans⟩ = .ok ⟨st'.n, ρ', M', ans⟩) ∧ Rel u (onMem s0 mj') ρ' st' m s' ∧
-    Lent img s0.sp u.sig.depth M' mj' ∧ Same free M mj M' mj'
+  ∃ ρ' M' mj' m', (∀ ans hp, runs l ⟨st.n, ρ, M, ans, m, hp⟩ = .ok ⟨st'.n, ρ', M', ans, m', hp⟩) ∧ Rel u (onMem s0 mj') ρ' st' m' s' ∧
+    Lent img s0.sp u.sig.depth M' mj' ∧ ∀ W, Same W free M mj M' mj'
 
 def Fails (M : Mem) (ρ : Env) (n : Nat) (l : List Move) : Prop :=
-  ∀ ans, ∃ pc, runs l ⟨n, ρ, M, ans⟩ = .error (.outside pc)
+  ∀ ans z hp, ∃ pc, runs l ⟨n, ρ, M, ans, z, hp⟩ = .error (.outside pc)
 
 theorem addr_same {st : St} {ρ : Env} {m : Mem} {s : State} (hr : Rel u (onMem s0 mj) ρ st m s) {mw : MemWidth} {addr : AddrMode}
     {a : E} {wb : Option (Reg × E)} (ho : outAddr st mw.scale addr = some (a, wb)) (ρ' : Env) (h : Agree st.n ρ' ρ) :
@@ -62,7 +56,7 @@ theorem pair_same {st : St} {ρ : Env} {m : Mem} {s : State} (hr : Rel u (onMem 
   injection h2 with h3 h4
   exact ⟨h3, h4⟩
 
-theorem load_one (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St} {ρ : Env} {m : Mem} {s : State}
+theorem load_one (hl : Lent img s0.sp u.sig.depth M mj) (free : Loose) {st : St} {ρ : Env} {m : Mem} {s : State}
     (hr : Rel u (onMem s0 mj) ρ st m s) {wb : Option (Reg × E)} {l : Pull} {a : E} {rt : Reg} (pc : Nat)
     (hb : ∀ b e, wb = some (b, e) → b ≠ 31#5) (hs : ∀ ρ', Agree st.n ρ' ρ → ev64 ρ' a = ev64 ρ a ∧ wbVal ρ' wb = wbVal ρ wb) :
     (∃ x, l.raw s (ev64 ρ a) = some x ∧
@@ -74,7 +68,7 @@ theorem load_one (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St} 
   cases hg : l.get M (ev64 ρ1 a) with
   | none =>
     right
-    intro ans
+    intro ans z hp
     refine ⟨pc, ?_⟩
     rw [runs_append, h1]
     simp only [runs, Move.run, hg]
@@ -82,12 +76,12 @@ theorem load_one (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St} 
     left
     obtain ⟨x, h5, h6⟩ := get_raw hg (lent_reads hl hr)
     rw [h4] at h5
-    refine ⟨x, h5, ρ1.set (commits st (wbVI wb)).1.n (Val.mk l.wd (of64 l.wd x)), M, mj, fun ans => ?_, got_ok h2 rt l.wd x, hl, Same.refl _ _ _⟩
+    refine ⟨x, h5, ρ1.set (commits st (wbVI wb)).1.n (Val.mk l.wd (of64 l.wd x)), M, mj, _, fun ans hp => ?_, got_ok h2 rt l.wd x, hl, fun _ => Same.refl _ _ _⟩
     rw [runs_append, h1]
     simp only [runs, Move.run, hg, h6]
     rfl
 
-theorem load_two (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St} {ρ : Env} {m : Mem} {s : State}
+theorem load_two (hl : Lent img s0.sp u.sig.depth M mj) (free : Loose) {st : St} {ρ : Env} {m : Mem} {s : State}
     (hr : Rel u (onMem s0 mj) ρ st m s) {wb : Option (Reg × E)} {l : Pull} {a : E} {r1 r2 : Reg} (pc : Nat) (d : BitVec 64)
     (hb : ∀ b e, wb = some (b, e) → b ≠ 31#5) (hs : ∀ ρ', Agree st.n ρ' ρ → ev64 ρ' a = ev64 ρ a ∧ wbVal ρ' wb = wbVal ρ wb) :
     (∃ x y, l.raw s (ev64 ρ a) = some x ∧ l.raw s (ev64 ρ a + d) = some y ∧
@@ -100,7 +94,7 @@ theorem load_two (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St} 
   cases hg : l.get M (ev64 ρ1 a) with
   | none =>
     right
-    intro ans
+    intro ans z hp
     refine ⟨pc, ?_⟩
     rw [runs_append, h1]
     simp only [runs, Move.run, hg]
@@ -117,7 +111,7 @@ theorem load_two (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St} 
     cases hg2 : l.get M (ev64 (ρ1.set n (Val.mk l.wd v)) (plus a d)) with
     | none =>
       right
-      intro ans
+      intro ans z hp
       refine ⟨pc, ?_⟩
       rw [runs_append, h1]
       simp only [runs, Move.run, hg, hg2]
@@ -127,7 +121,7 @@ theorem load_two (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St} 
       rw [h8] at h9
       have g1 := got_ok h2 r1 l.wd x
       have g2 := got_ok g1 r2 l.wd y
-      refine ⟨x, y, h5, h9, _, M, mj, fun ans => ?_, g2, hl, Same.refl _ _ _⟩
+      refine ⟨x, y, h5, h9, _, M, mj, _, fun ans hp => ?_, g2, hl, fun _ => Same.refl _ _ _⟩
       rw [runs_append, h1]
       simp only [runs, Move.run, hg, hg2, h6, h10, got, hn]
 
@@ -140,7 +134,7 @@ theorem gotD_ok {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} (hr : Re
   rw [low_up]
   exact (var_ev (w := .x) h2).1
 
-theorem load_oneD (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St} {ρ : Env} {m : Mem} {s : State}
+theorem load_oneD (hl : Lent img s0.sp u.sig.depth M mj) (free : Loose) {st : St} {ρ : Env} {m : Mem} {s : State}
     (hr : Rel u (onMem s0 mj) ρ st m s) {wb : Option (Reg × E)} {a : E} {rt : Reg} (pc : Nat)
     (hb : ∀ b e, wb = some (b, e) → b ≠ 31#5) (hs : ∀ ρ', Agree st.n ρ' ρ → ev64 ρ' a = ev64 ρ a ∧ wbVal ρ' wb = wbVal ρ wb) :
     (∃ x, bits8.raw s (ev64 ρ a) = some x ∧
@@ -152,7 +146,7 @@ theorem load_oneD (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St}
   cases hg : bits8.get M (ev64 ρ1 a) with
   | none =>
     right
-    intro ans
+    intro ans z hp
     refine ⟨pc, ?_⟩
     rw [runs_append, h1]
     simp only [runs, Move.run, hg]
@@ -160,12 +154,12 @@ theorem load_oneD (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St}
     left
     obtain ⟨x, h5, h6⟩ := get_raw hg (lent_reads hl hr)
     rw [h4] at h5
-    refine ⟨x, h5, ρ1.set (commits st (wbVI wb)).1.n (Val.mk .x x), M, mj, fun ans => ?_, gotD_ok h2 rt x, hl, Same.refl _ _ _⟩
+    refine ⟨x, h5, ρ1.set (commits st (wbVI wb)).1.n (Val.mk .x x), M, mj, _, fun ans hp => ?_, gotD_ok h2 rt x, hl, fun _ => Same.refl _ _ _⟩
     rw [runs_append, h1]
     simp only [runs, Move.run, hg, ← h6]
     rfl
 
-theorem load_twoD (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St} {ρ : Env} {m : Mem} {s : State}
+theorem load_twoD (hl : Lent img s0.sp u.sig.depth M mj) (free : Loose) {st : St} {ρ : Env} {m : Mem} {s : State}
     (hr : Rel u (onMem s0 mj) ρ st m s) {wb : Option (Reg × E)} {a : E} {r1 r2 : Reg} (pc : Nat) (d : BitVec 64)
     (hb : ∀ b e, wb = some (b, e) → b ≠ 31#5) (hs : ∀ ρ', Agree st.n ρ' ρ → ev64 ρ' a = ev64 ρ a ∧ wbVal ρ' wb = wbVal ρ wb) :
     (∃ x y, bits8.raw s (ev64 ρ a) = some x ∧ bits8.raw s (ev64 ρ a + d) = some y ∧
@@ -178,7 +172,7 @@ theorem load_twoD (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St}
   cases hg : bits8.get M (ev64 ρ1 a) with
   | none =>
     right
-    intro ans
+    intro ans z hp
     refine ⟨pc, ?_⟩
     rw [runs_append, h1]
     simp only [runs, Move.run, hg]
@@ -195,7 +189,7 @@ theorem load_twoD (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St}
     cases hg2 : bits8.get M (ev64 (ρ1.set n (Val.mk bits8.wd v)) (plus a d)) with
     | none =>
       right
-      intro ans
+      intro ans z hp
       refine ⟨pc, ?_⟩
       rw [runs_append, h1]
       simp only [runs, Move.run, hg, hg2]
@@ -205,7 +199,7 @@ theorem load_twoD (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St}
       rw [h8] at h9
       have g1 := gotD_ok h2 r1 x
       have g2 := gotD_ok g1 r2 y
-      refine ⟨x, y, h5, h9, _, M, mj, fun ans => ?_, g2, hl, Same.refl _ _ _⟩
+      refine ⟨x, y, h5, h9, _, M, mj, _, fun ans hp => ?_, g2, hl, fun _ => Same.refl _ _ _⟩
       subst h6 h10
       rw [runs_append, h1]
       simp only [runs, Move.run, hg, hg2, gotD, hn]
@@ -223,14 +217,15 @@ theorem checked (hl : Lent img s0.sp u.sig.depth M mj) {st : St} {ρ : Env} {m :
   rw [lent_reads hl hr _ _ hb]
   rfl
 
-theorem poke_ok (hw : World u (onMem s0 mj)) (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {st : St} {ρ : Env} {m : Mem} {s : State}
-    (hr : Rel u (onMem s0 mj) ρ st m s) (hp : noPage st = true) {mw : MemWidth} {a v : BitVec 64} {M' : Mem} (h : push M mw a v = some M') :
+theorem poke_ok (hw : World u (onMem s0 mj)) (hl : Lent img s0.sp u.sig.depth M mj) (free : Loose) {st : St} {ρ : Env} {m : Mem} {s : State}
+    (hr : Rel u (onMem s0 mj) ρ st m s) (hp : noPage st = true) (hst : Spots img s0.pc st) {mw : MemWidth} {a v : BitVec 64} {M' : Mem} (h : push M mw a v = some M') :
     Rel u (onMem s0 (wr mj a mw.bytes v)) ρ st m (writeMem s mw a v) ∧ Lent img s0.sp u.sig.depth M' (wr mj a mw.bytes v) ∧
-      Same free M mj M' (wr mj a mw.bytes v) ∧ World u (onMem s0 (wr mj a mw.bytes v)) := by
-  obtain ⟨h1, h2, h3⟩ := lent_push hl h free
+      (∀ W, Same W free M mj M' (wr mj a mw.bytes v)) ∧ World u (onMem s0 (wr mj a mw.bytes v)) := by
+  obtain ⟨h1, _, h3⟩ := lent_push (W := fun _ => True) hl h free
+  have h2 := fun W => (lent_push (W := W) hl h free).2.1
   have hc := hr.core ρ (Agree.refl _ _)
-  refine ⟨rel_swap hw hr hp (same_writeMem s mw a v) (fun x hx => ?_) (fun x hx => ?_) (fun x hx => ?_), h1, h2,
-    ⟨hw.spAl, fun x hx => h2.mapped x (hw.stack x hx), hw.depthLt, hw.depthAl, hw.zoneLe, hw.exact⟩⟩
+  refine ⟨rel_swap hw hl.code h1.code hst hr hp (same_writeMem s mw a v) (fun x hx => ?_) (fun x hx => ?_) (fun x hx => ?_), h1, h2,
+    ⟨hw.spAl, fun x hx => (h2 fun _ => True).mapped x (hw.stack x hx), hw.depthLt, hw.depthAl, hw.zoneLe, hw.exact⟩⟩
   · rw [writeMem_all]
     refine wr_out fun i hi hh => ?_
     subst hh
@@ -252,9 +247,9 @@ theorem mask_same (l : Pull) (s : State) (a : BitVec 64) : l.sg = false → l.ra
   unfold Pull.raw
   rw [h, ite_eq_right Bool.false_ne_true]
 
-theorem movesOf_ok (hw : World u (onMem s0 mj)) (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {ρ : Env} {st : St} {m : Mem}
+theorem movesOf_ok (hw : World u (onMem s0 mj)) (hl : Lent img s0.sp u.sig.depth M mj) (free : Loose) {ρ : Env} {st : St} {m : Mem}
     {s : State} (hr : Rel u (onMem s0 mj) ρ st m s) {pc : Nat} {i : Instr} {st' : St} {l : List Move}
-    (h : movesOf u.zone pc st i = some (st', l)) (raw : BitVec 32) :
+    (h : movesOf u.zone pc st i = some (st', l)) (hst : Spots img s0.pc st') (raw : BitVec 32) :
     (∃ s', execInstr s raw i = .next (advance s') ∧ s'.pc = s.pc ∧ Moved img u s0 free mj M ρ st m l st' s') ∨ Fails M ρ st.n l := by
   have hcore := hr.core ρ (Agree.refl _ _)
   have rest (h : (match valX st i with
@@ -282,12 +277,12 @@ theorem movesOf_ok (hw : World u (onMem s0 mj)) (hl : Lent img s0.sp u.sig.depth
       have e1 : (commitSt st v).1 = st' := by rw [h]
       have e2 : (commitSt st v).2 = l := by rw [h]
       subst e1 e2
-      exact ⟨_, h1, write_pc _ _ _ _, ρ', M, mj, fun ans => g1 M ans, g2, hl, Same.refl _ _ _⟩
+      exact ⟨_, h1, write_pc _ _ _ _, ρ', M, mj, _, fun ans hp => g1 M ans _ hp, g2, hl, fun _ => Same.refl _ _ _⟩
     · rw [Option.map_eq_some_iff] at h
       obtain ⟨st1, hf, h⟩ := h
       cases h
       obtain ⟨s', h1, h2, h3, h4⟩ := frameI_ok hf hr raw
-      exact ⟨s', h1, h2, ρ, M, mj, fun ans => by rw [h4]; rfl, h3, hl, Same.refl _ _ _⟩
+      exact ⟨s', h1, h2, ρ, M, mj, _, fun ans hp => by rw [h4]; rfl, h3, hl, fun _ => Same.refl _ _ _⟩
   have wpc (b : Option (Reg × BitVec 64)) (r : Reg) (w : Width) (x : BitVec 64) : ((applyWb s b).writeGpr r w x).pc = s.pc :=
     (write_pc _ _ _ _).trans (applyWb_pc _ _)
   unfold movesOf at h
@@ -346,15 +341,15 @@ theorem movesOf_ok (hw : World u (onMem s0 mj)) (hl : Lent img s0.sp u.sig.depth
         obtain ⟨ρ1, k1, k2, k3⟩ := commits_ok hr g2 fun ρ' h => (addr_same hr h1 ρ' h).2
         have hval := store_reg hr h2
         cases hpu : push M mw (ev64 ρ a) (zx mw.toWidth (v.ev ρ mw.toWidth)) with
-        | none => exact .inr fun ans => ⟨pc, by simp only [runs, Move.run, hpu]⟩
+        | none => exact .inr fun ans z hp => ⟨pc, by simp only [runs, Move.run, hpu]⟩
         | some M' =>
           left
           have hmap := (push_some hpu).1
-          obtain ⟨p1, p2, p3, _⟩ := poke_ok hw hl free k2 hnp hpu
+          obtain ⟨p1, p2, p3, _⟩ := poke_ok hw hl free k2 hnp hst hpu
           refine ⟨_, str_exec g1 (no_clash (Bool.eq_false_iff.2 hcl) ρ) (checked hl hr hmap) raw, (writeMem_pc _ _ _ _).trans (applyWb_pc _ _),
-            ρ1, M', _, fun ans => ?_, ?_, p2, p3⟩
+            ρ1, M', _, m, fun ans hp => ?_, ?_, p2, p3⟩
           · simp only [runs, Move.run, hpu]
-            exact k1 M' ans
+            exact k1 M' ans _ hp
           · rw [← hval]
             exact p1
       · cases h
@@ -377,26 +372,26 @@ theorem movesOf_ok (hw : World u (onMem s0 mj)) (hl : Lent img s0.sp u.sig.depth
         have hpl : ev64 ρ (plus a (BitVec.ofNat 64 (bytesOf w))) = (ev64 ρ a : BitVec 64) + BitVec.ofNat 64 (bytesOf w) := plus_ev _ _ _
         rw [hmw]
         cases hpu : push M (mwOf w) (ev64 ρ a) (zx w (v1.ev ρ w)) with
-        | none => exact .inr fun ans => ⟨pc, by simp only [runs, Move.run, hpu]⟩
+        | none => exact .inr fun ans z hp => ⟨pc, by simp only [runs, Move.run, hpu]⟩
         | some M1 =>
           cases hpu2 : push M1 (mwOf w) (ev64 ρ (plus a (BitVec.ofNat 64 (bytesOf w)))) (zx w (v2.ev ρ w)) with
-          | none => exact .inr fun ans => ⟨pc, by simp only [runs, Move.run, hpu, hpu2]⟩
+          | none => exact .inr fun ans z hp => ⟨pc, by simp only [runs, Move.run, hpu, hpu2]⟩
           | some M2 =>
             left
             have hmap := (push_some hpu).1
-            obtain ⟨p1, p2, p3, p4⟩ := poke_ok hw hl free k2 hnp hpu
-            obtain ⟨q1, q2, q3, _⟩ := poke_ok p4 p2 free p1 hnp hpu2
+            obtain ⟨p1, p2, p3, p4⟩ := poke_ok hw hl free k2 hnp hst hpu
+            obtain ⟨q1, q2, q3, _⟩ := poke_ok p4 p2 free p1 hnp hst hpu2
             have hmap2 := (push_some hpu2).1
             have hmap2 : ∀ i, i < (mwOf w).bytes → (M (ev64 ρ a + BitVec.ofNat 64 (bytesOf w) + BitVec.ofNat 64 i)).isSome = true := by
               intro i hi
               have := hmap2 i hi
-              rw [p3.dom, hpl] at this
+              rw [(push_some hpu).2, wr_isSome (push_some hpu).1, hpl] at this
               exact this
             rw [mw_bytes] at hmap hmap2
             refine ⟨_, stp_exec g1 (no_clash hcl.1 ρ) (no_clash hcl.2 ρ) (checked hl hr hmap) (checked hl hr hmap2) raw,
-              (writeMem_pc _ _ _ _).trans ((writeMem_pc _ _ _ _).trans (applyWb_pc _ _)), ρ1, M2, _, fun ans => ?_, ?_, q2, p3.trans q3⟩
+              (writeMem_pc _ _ _ _).trans ((writeMem_pc _ _ _ _).trans (applyWb_pc _ _)), ρ1, M2, _, m, fun ans hp => ?_, ?_, q2, fun W => (p3 W).trans (q3 W) fun _ h => h⟩
             · simp only [runs, Move.run, hpu, hpu2]
-              exact k1 M2 ans
+              exact k1 M2 ans _ hp
             · rw [← hval1, ← hval2, ← hpl]
               exact q1
       · cases h
@@ -415,13 +410,13 @@ theorem know_ok {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} (hr : Re
 
 theorem store_d {st : St} {ρ : Env} {m : Mem} {s : State} (hr : Rel u (onMem s0 mj) ρ st m s) {r : Reg} {v : E}
     (h : rvE .x (dRead st r) = some v) : zx .x (v.ev ρ .x) = getD64 s r := by
-  have h1 := rvE_ok h (dRead_ok (bt := bot u (onMem s0 mj)) (hr.core ρ (Agree.refl _ _)).vec r)
+  have h1 := rvE_ok h (dRead_ok (rbase := fun _ => 0#64) (bt := bot u (onMem s0 mj)) (hr.core ρ (Agree.refl _ _)).vec r)
   rw [← h1]
   rfl
 
-theorem movesD_ok (hw : World u (onMem s0 mj)) (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {ρ : Env} {st : St} {m : Mem}
+theorem movesD_ok (hw : World u (onMem s0 mj)) (hl : Lent img s0.sp u.sig.depth M mj) (free : Loose) {ρ : Env} {st : St} {m : Mem}
     {s : State} (hr : Rel u (onMem s0 mj) ρ st m s) {pc : Nat} {d : DM} {st' : St} {l : List Move}
-    (h : movesD pc st d = some (st', l)) :
+    (h : movesD pc st d = some (st', l)) (hst : Spots img s0.pc st') :
     (∃ s', execDM s d = some (advance s') ∧ s'.pc = s.pc ∧ Moved img u s0 free mj M ρ st m l st' s') ∨ Fails M ρ st.n l := by
   have hcore := hr.core ρ (Agree.refl _ _)
   cases d with
@@ -461,17 +456,17 @@ theorem movesD_ok (hw : World u (onMem s0 mj)) (hl : Lent img s0.sp u.sig.depth 
       obtain ⟨ρ1, k1, k2, k3⟩ := commits_ok hr g2 fun ρ' h => (addr_same (mw := .x) hr h1 ρ' h).2
       have hval := store_d hr h2
       cases hpu : push M .x (ev64 ρ a) (zx .x (v.ev ρ .x)) with
-      | none => exact .inr fun ans => ⟨pc, by simp only [runs, Move.run, hpu]⟩
+      | none => exact .inr fun ans z hp => ⟨pc, by simp only [runs, Move.run, hpu]⟩
       | some M' =>
         left
         have hmap := (push_some hpu).1
-        obtain ⟨p1, p2, p3, _⟩ := poke_ok hw hl free k2 hnp hpu
+        obtain ⟨p1, p2, p3, _⟩ := poke_ok hw hl free k2 hnp hst hpu
         have hck : checkMapped s (ev64 ρ a) 8 = true := checked hl hr hmap
         refine ⟨writeMem (applyWb s (wbVal ρ wb)) .x (ev64 ρ a) (getD64 s r), ?_, (writeMem_pc _ _ _ _).trans (applyWb_pc _ _),
-          ρ1, M', _, fun ans => ?_, ?_, p2, p3⟩
+          ρ1, M', _, m, fun ans hp => ?_, ?_, p2, p3⟩
         · simp only [execDM, g1, hck, ite_true]
         · simp only [runs, Move.run, hpu]
-          exact k1 M' ans
+          exact k1 M' ans _ hp
         · rw [← hval]
           exact p1
     · cases h
@@ -488,33 +483,33 @@ theorem movesD_ok (hw : World u (onMem s0 mj)) (hl : Lent img s0.sp u.sig.depth 
       have hval2 := store_d hr h3
       have hpl : ev64 ρ (plus a 8#64) = (ev64 ρ a : BitVec 64) + 8#64 := plus_ev _ _ _
       cases hpu : push M .x (ev64 ρ a) (zx .x (v1.ev ρ .x)) with
-      | none => exact .inr fun ans => ⟨pc, by simp only [runs, Move.run, hpu]⟩
+      | none => exact .inr fun ans z hp => ⟨pc, by simp only [runs, Move.run, hpu]⟩
       | some M1 =>
         cases hpu2 : push M1 .x (ev64 ρ (plus a 8#64)) (zx .x (v2.ev ρ .x)) with
-        | none => exact .inr fun ans => ⟨pc, by simp only [runs, Move.run, hpu, hpu2]⟩
+        | none => exact .inr fun ans z hp => ⟨pc, by simp only [runs, Move.run, hpu, hpu2]⟩
         | some M2 =>
           left
           have hmap := (push_some hpu).1
-          obtain ⟨p1, p2, p3, p4⟩ := poke_ok hw hl free k2 hnp hpu
-          obtain ⟨q1, q2, q3, _⟩ := poke_ok p4 p2 free p1 hnp hpu2
+          obtain ⟨p1, p2, p3, p4⟩ := poke_ok hw hl free k2 hnp hst hpu
+          obtain ⟨q1, q2, q3, _⟩ := poke_ok p4 p2 free p1 hnp hst hpu2
           have hmap2 := (push_some hpu2).1
           have hmap2 : ∀ i, i < MemWidth.x.bytes → (M (ev64 ρ a + 8#64 + BitVec.ofNat 64 i)).isSome = true := by
             intro i hi
             have := hmap2 i hi
-            rw [p3.dom, hpl] at this
+            rw [(push_some hpu).2, wr_isSome (push_some hpu).1, hpl] at this
             exact this
           have hck : checkMapped s (ev64 ρ a) 8 = true := checked hl hr hmap
           have hck2 : checkMapped s (ev64 ρ a + 8#64) 8 = true := checked hl hr hmap2
           refine ⟨writeMem (writeMem (applyWb s (wbVal ρ wb)) .x (ev64 ρ a) (getD64 s r1)) .x (ev64 ρ a + 8#64) (getD64 s r2), ?_,
-            (writeMem_pc _ _ _ _).trans ((writeMem_pc _ _ _ _).trans (applyWb_pc _ _)), ρ1, M2, _, fun ans => ?_, ?_, q2, p3.trans q3⟩
+            (writeMem_pc _ _ _ _).trans ((writeMem_pc _ _ _ _).trans (applyWb_pc _ _)), ρ1, M2, _, m, fun ans hp => ?_, ?_, q2, fun W => (p3 W).trans (q3 W) fun _ h => h⟩
           · simp only [execDM, g1, hck, hck2, Bool.and_true, ite_true]
           · simp only [runs, Move.run, hpu, hpu2]
-            exact k1 M2 ans
+            exact k1 M2 ans _ hp
           · rw [← hval1, ← hval2, ← hpl]
             exact q1
     · cases h
 
-theorem movesF_ok (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {ρ : Env} {st : St} {m : Mem} {s : State}
+theorem movesF_ok (hl : Lent img s0.sp u.sig.depth M mj) (free : Loose) {ρ : Env} {st : St} {m : Mem} {s : State}
     (hr : Rel u (onMem s0 mj) ρ st m s) {w : BitVec 32} {st' : St} {l : List Move} (h : movesF st w = some (st', l)) :
     ∃ s', (decodeFp w).bind (execFp s) = some (advance s') ∧ s'.pc = s.pc ∧ Moved img u s0 free mj M ρ st m l st' s' := by
   unfold movesF at h
@@ -550,8 +545,8 @@ theorem movesF_ok (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {ρ : Env
     split at h
     · rename_i ha
       cases h
-      refine ⟨_, floatV_ok hcore hv, effF_pc _ _ _ _, ρ, M, mj, fun ans => by rw [putF_n]; rfl,
-        ⟨fun ρ' hρ => ?_, hr.zone.of_mem (mem _ _)⟩, hl, Same.refl _ _ _⟩
+      refine ⟨_, floatV_ok hcore hv, effF_pc _ _ _ _, ρ, M, mj, _, fun ans hp => by rw [putF_n]; rfl,
+        ⟨fun ρ' hρ => ?_, hr.zone.of_mem (mem _ _)⟩, hl, fun _ => Same.refl _ _ _⟩
       rw [putF_n] at hρ
       have hc := hr.core ρ' hρ
       have h1 := floatV_ok hcore hv
@@ -570,10 +565,10 @@ theorem movesF_ok (hl : Lent img s0.sp u.sig.depth M mj) (free : Bool) {ρ : Env
     · cases h
   · rename_i r t hv
     cases h
-    exact ⟨_, floatV_ok hcore hv, effF_pc _ _ _ _, _, M, mj, fun ans => by rw [putF_n]; rfl, fresh hv (v := .x) rfl, hl, Same.refl _ _ _⟩
+    exact ⟨_, floatV_ok hcore hv, effF_pc _ _ _ _, _, M, mj, _, fun ans hp => by rw [putF_n]; rfl, fresh hv (v := .x) rfl, hl, fun _ => Same.refl _ _ _⟩
   · rename_i v g as t hv
     cases h
-    exact ⟨_, floatV_ok hcore hv, effF_pc _ _ _ _, _, M, mj, fun ans => by rw [putF_n]; rfl, fresh hv (v := v) rfl, hl, Same.refl _ _ _⟩
+    exact ⟨_, floatV_ok hcore hv, effF_pc _ _ _ _, _, M, mj, _, fun ans hp => by rw [putF_n]; rfl, fresh hv (v := v) rfl, hl, fun _ => Same.refl _ _ _⟩
 
 end
 

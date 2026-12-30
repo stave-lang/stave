@@ -1,0 +1,592 @@
+== kv_num | | el=u8 pl=arglen ac=walk+sentinel ct=while+short+exit ca=none id=parser+numtext | nocheck
+sig: p:u8@1; u32 -> u32
+u32 @(const u8 *s, u32 n) { const u8 *p = s, *e = s + n; u32 v = 0; while («p < e && *p¦*p» != '=') p++; if (p == e) return 0; p++; while (p < e && *p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0'); return v; }
+== skip_ws | C:32,9 | el=u8 pl=arglen ac=index ct=while+short ca=none id=parser | offbyone
+sig: p:u8@1; u32; u32 -> u32
+u32 @(const u8 *s, u32 n, u32 at) { while (at «<¦<=» n && (s[at] == $C || s[at] == 10)) at++; return at; }
+== csv_count | | el=u8+bool pl=arglen ac=index ct=for+ifs ca=none id=parser+state | offbyone
+sig: p:u8@1; u32 -> u32
+u32 @(const u8 *s, u32 n) { u32 c = n != 0; bool q = 0; for (u32 i = 0; i < n; i++) { if (s[i] == '"') { if (q && «i + 1 < n¦i < n» && s[i + 1] == '"') i++; else q = !q; } else if (s[i] == ',' && !q) c++; } return c; }
+== ini_line | | el=u8+struct pl=arglen+field ac=index ct=for+exit ca=lib id=parser+search | nocheck
+sig: p:u8@1; u32; p:u32*4!cut -> u32
+struct cut# { u32 key, klen, val, vlen; };
+--
+u32 @(const u8 *s, u32 n, struct cut# *o) { u32 i = 0; for (; i < n; i++) if (s[i] == '=') break; «if (i == n) return 0;¦» o->key = 0; o->klen = i; o->val = i + 1; o->vlen = n - i - 1; return s[i] + i; }
+== expr_rec | D:8,16,32 | el=u8+i64+struct pl=arglen+field ac=walk+sentinel ct=rec+switchs+while ca=own id=parser+state | nocheck
+sig: p:u8@1; u32 -> i64
+sig f_@: j:{'ptr':'u64','count':3,'type':'struct in','fields':[{'at':0,'ptr':'u8','len_at':8,'len_type':'u32','mul':1}]}; u32 -> i64
+struct in# { const u8 *s; u32 n, at; bool bad; };
+--
+static i64 f_@(struct in# *p, u32 depth) { i64 v = 0; if (p->at >= p->n || depth > $D) { p->bad = 1; return 0; } if (p->s[p->at] == '(') { p->at++; v = f_@(p, depth + 1); while («p->at < p->n && ¦»p->s[p->at] == '+') { p->at++; v = (i64)((u64)v + (u64)f_@(p, depth + 1)); } if (p->at < p->n && p->s[p->at] == ')') p->at++; else p->bad = 1; return v; } while (p->at < p->n && p->s[p->at] >= '0' && p->s[p->at] <= '9') v = (i64)((u64)v * 10 + (p->s[p->at++] - '0')); return v; }
+i64 @(const u8 *s, u32 n) { struct in# p = { s, n, 0, 0 }; i64 v = f_@(&p, 0); return p.bad ? -1 : v; }
+== tok_kind | | el=u8+enum pl=const ac=mask+index ct=switchl ca=none id=token | nocheck
+sig: u32 -> u32
+enum tk# { TA#, TB#, TC#, TD#, TE#, TF#, TG# }; static const u8 cls#[128] = { ['0'] = 1, ['1'] = 1, ['2'] = 1, ['a'] = 2, ['b'] = 2, ['z'] = 2, ['_'] = 2, ['+'] = 3, ['-'] = 3, ['('] = 4, [')'] = 5, [' '] = 6 };
+--
+u32 @(u32 c) { «if (c > 127) return 99;¦if (c > 255) return 99;» switch ((enum tk#)cls#[c]) { case TA#: return c * 3 + 1; case TB#: return c ^ 77; case TC#: return c + 1000; case TD#: return c * c; case TE#: return 13; case TF#: return c >> 1; case TG#: return 7 - c; } return 98; }
+== tok_split | T:u16,u32 | el=u8+$T pl=arglen ac=index ct=for+nest+while ca=none id=token | nocheck¦offbyone
+sig: p:u8@1; u32; p:$T@3; u32 -> u32
+u32 @(const u8 *s, u32 n, $T *o, u32 cap) { u32 k = 0, i = 0; while (i < n) { while (i < n && s[i] == ' ') i++; if (i == n) break; «if (k == cap) break;¦¦if (k > cap) break;» o[k++] = ($T)i; while (i < n && s[i] != ' ') i++; } return k; }
+== tok_ident | N:8,16,24 | el=u8 pl=arglen+local ac=index+sentinel ct=while+short+for ca=none id=token+strbuild | offbyone¦unterminated
+sig: p:u8@1; u32 -> u32
+u32 @(const u8 *s, u32 n) { u8 b[$N]; u32 k = 0, h = 0; while (k < n && «k < $N - 1¦k < $N¦k < $N - 1» && s[k] >= 'a' && s[k] <= 'z') { b[k] = s[k]; k++; } «b[k] = 0;¦b[k] = 0;¦» for (u32 i = 0; b[i]; i++) h = h * 31 + b[i]; return h; }
+== tok_kw | | el=u8+ptr pl=const ac=table2+sentinel ct=for+nest+while ca=none id=token+search | nocheck
+sig: z:u8 -> i32
+static const char *const kw#[5] = { "if", "else", "while", "for", "return" };
+--
+i32 @(const u8 *s) { for (u32 i = 0; i < «5¦6»; i++) { const char *w = kw#[i]; u32 j = 0; while (w[j] && s[j] == (u8)w[j]) j++; if (!w[j] && !s[j]) return (i32)i; } return -1; }
+== sum_be16 | | el=u8+u16 pl=arglen ac=index+stride ct=for+while ca=none id=checksum+packet | offbyone
+sig: p:u8@1; u32 -> u32
+u32 @(const u8 *p, u32 n) { u32 s = 0, i = 0; for (; «i + 1 < n¦i < n»; i += 2) s += (u32)p[i] << 8 | p[i + 1]; if (i < n) s += (u32)p[i] << 8; while (s >> 16) s = (s & 65535) + (s >> 16); return ~s & 65535; }
+== adler | M:65521,251 | el=u8+u32 pl=arglen ac=walk ct=while ca=none id=checksum | offbyone
+sig: p:u8@1; u64 -> u32
+u32 @(const u8 *p, u64 n) { u32 a = 1, b = 0; while («n-- > 0¦n-- + 1 > 0») { a = (a + *p++) % $M; b = (b + a) % $M; } return b << 16 | a; }
+== crc_nib | P:79764919,517762881 | el=u8+u32 pl=const+arglen ac=mask+index ct=for ca=none id=checksum | nocheck
+sig: p:u8@1; u32 -> u32
+static const u32 tab#[16] = { 0, 498536548, 997073096, 651767980, 1994146192, 1802195444, 1303535960, 1342533948, 3988292384, 4027552580, 3604390888, 3412177804, 2607071920, 2262029012, 2685067896, 3183342108 };
+--
+u32 @(const u8 *p, u32 n) { u32 c = $P; for (u32 i = 0; i < n; i++) { c ^= p[i]; c = tab#[«c & 15¦c & 31»] ^ c >> 4; c = tab#[c & 15] ^ c >> 4; } return ~c; }
+== fletcher | T:uint | el=$T pl=argfix ac=index ct=for ca=none id=checksum | elemsize
+sig: p:$T*$N -> $A
+@@N:8,12,20
+$A @(const $T *p) { $A a = 0, b = 0; for (u32 i = 0; i < «$N¦$N * sizeof($T) + 1»; i++) { a += p[i]; b += a; } return b ^ a; }
+== xor_tail | N:4,8 | el=u8+u64 pl=arglen ac=end+index ct=for+ifs ca=none id=checksum | signedcmp
+sig: p:u8@1; u32 -> u64
+u64 @(const u8 *p, u32 n) { u64 v = 0; «if (n < $N) return n;¦if (n - $N < 0) return n;» for (u32 i = 0; i < $N; i++) v = v << 8 | p[n - $N + i]; return v; }
+== ht_find | N:8,16,32 | el=u32+struct pl=global ac=mask+offset ct=for+exit ca=none id=hash+search | endless
+sig: u32 -> u32
+struct ent# { u32 key, val; bool used; }; struct ent# tab#[$N];
+--
+u32 @(u32 key) { u32 i = key * 2654435769u >> 16; for (u32 k = 0; «k < $N¦1»; k++) { struct ent# *e = &tab#[(i + k) & ($N - 1)]; if (!e->used) return 0; if (e->key == key) return e->val; } return 0; }
+== ht_put | N:8,16 | el=$T+u8 pl=nested+field ac=mask ct=do+ifs ca=none id=hash | offbyone
+@@T:u32,u16
+sig: p:u32*({'u32':9*$N,'u16':5*$N}['$T']//4)!map; $T; $T -> i32
+struct map# { struct { $T key[$N]; $T val[$N]; } a; u8 used[$N]; };
+--
+i32 @(struct map# *m, $T key, $T val) { u32 i = (key ^ key >> 3) & ($N - 1), k = 0; do { if (!m->used[i] || m->a.key[i] == key) { m->used[i] = 1; m->a.key[i] = key; m->a.val[i] = val; return (i32)i; } i = «(i + 1) & ($N - 1)¦(i + 1) % ($N + 1)»; } while (++k < $N); return -1; }
+== ht_chain | N:4,8 | el=ptr+u32+struct pl=node+global ac=table2+mask ct=while ca=none id=hash+search | nonull
+sig: j:{'ptr':'u64','count':2,'type':'struct nod','link':[0],'null':True}; u32 -> u32
+struct nod# { struct nod# *next; u32 key, val; };
+--
+u32 @(struct nod# *h, u32 key) { while («h && ¦»h->key != key) h = h->next; return «h ? h->val : 0¦h->val»; }
+== ht_del | | el=ptr+u32+struct pl=node+heap ac=walk ct=for+exit ca=lib id=hash+alloc | uaf
+sig: j:{'ptr':'u64','count':1,'fields':[{'at':0,'ptr':'u64','count':2,'type':'struct del','link':[0],'null':True,'heap':True}]}; u32 -> u32
+struct del# { struct del# *next; u32 key, val; };
+--
+u32 @(struct del# **pp, u32 key) { u32 v = 0; for (struct del# *e = *pp; e; e = *pp) { if (e->key == key) { «v = e->val; *pp = e->next; free(e);¦free(e); v = e->val; *pp = e->next;» return v; } pp = &e->next; } return v; }
+== sel_sort | T:sint N:6,10 | el=$T pl=argfix ac=index ct=for+nest ca=own id=sort | offbyone
+sig: p:$T*$N -> void
+sig sw_@: p:$T*1; p:$T*1 -> void
+static void sw_@($T *a, $T *b) { $T t = *a; *a = *b; *b = t; }
+void @($T *a) { for (u32 i = 0; i < $N; i++) { u32 m = i; for (u32 j = i + 1; j «<¦<=» $N; j++) if (a[j] < a[m]) m = j; if (m != i) sw_@(&a[m], &a[i]); } }
+== bubble | T:flt,u16 | el=$T+bool pl=arglen ac=index ct=do+for+nest ca=none id=sort | offbyone
+sig: p:$T@1; u32 -> u32
+u32 @($T *a, u32 n) { bool go; u32 r = 0; do { go = 0; for (u32 i = 0; «i + 1 < n¦i < n»; i++) if (a[i] > a[i + 1]) { $T t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; go = 1; } } while (go && ++r < n); return r; }
+== bsearch | T:any | el=$T pl=arglen ac=index ct=while+exit ca=none id=search | offbyone¦endless
+sig: p:$T@1; u32; $T -> u32
+u32 @(const $T *a, u32 n, $T x) { u32 lo = 0, hi = «n¦n + 1¦n»; while (lo < hi) { u32 m = lo + (hi - lo) / 2; if (a[m] < x) lo = «m + 1¦m + 1¦m»; else hi = m; } return lo; }
+== lin_find | T:small | el=$T pl=local+argfix ac=sentinel+index ct=while ca=none id=search | nocheck
+@@N:7,15
+sig: p:$T*$N; $T -> u32
+u32 @(const $T *a, $T x) { $T b[$N + 1]; u32 i = 0; for (u32 k = 0; k < $N; k++) b[k] = a[k]; «b[$N] = x;¦b[$N] = 0;» while (b[i] != x) i++; return i; }
+== find_max | T:all | el=$T pl=arglen ac=index ct=for ca=none id=search | nocheck
+sig: p:$T@1; u32 -> $T
+$T @(const $T *a, u32 n) { «if (!n) return 0;¦» $T m = a[0]; for (u32 i = 1; i < n; i++) if (a[i] > m) m = a[i]; return m; }
+== find_sub | | el=u8 pl=arglen ac=offset+index ct=for+nest+while+short ca=none id=search+parser | nocheck
+sig: p:u8@1; u32; p:u8@3; u32 -> i64
+i64 @(const u8 *s, u32 n, const u8 *w, u32 m) { «if (m > n) return -1;¦» for (u32 i = 0; i <= n - m; i++) { u32 j = 0; while (j < m && s[i + j] == w[j]) j++; if (j == m) return i; if (i == n - m) break; } return -1; }
+== find_ptr | N:3,4 | el=ptr+$T pl=argfix ac=table2 ct=for+exit ca=none id=search | offbyone
+@@T:u32,u8,f32
+sig: j:{'ptr':{'ptr':'$T','count':2},'count':$N}; $T -> u32
+u32 @($T *const *t, $T x) { for (u32 i = 0; i «<¦<=» $N; i++) if (t[i][1] == x) return i; return $N; }
+== str_copy | | el=u8 pl=arglen ac=walk+sentinel ct=while+ifs ca=none id=strbuild | offbyone¦nocheck
+sig: p:u8@1; u32; z:u8 -> u32
+u32 @(u8 *d, u32 cap, const u8 *s) { u32 n = 0; «if (!cap) return 0;¦if (!cap) return 0;¦» while (s[n] && «n < cap - 1¦n < cap¦n < cap - 1») { d[n] = s[n]; n++; } d[n] = 0; return n; }
+== str_rev | | el=u8 pl=arglen ac=end+walk ct=for ca=lib id=strbuild | nocheck
+sig: z:u8 -> void
+void @(u8 *s) { u64 n = strlen((char *)s); «if (n < 2) return;¦» for (u8 *a = s, *b = s + n - 1; a «<¦!=» b; a++, b--) { u8 t = *a; *a = *b; *b = t; } }
+== str_join | N:32,48 | el=u8 pl=arglen+local ac=offset ct=ifs+straight ca=lib id=strbuild | offbyone
+sig: p:u8@1; u32; p:u8@3; u32 -> u32
+u32 @(const u8 *a, u32 n, const u8 *b, u32 m) { u8 t[$N]; if (n >= $N || m >= $N «- n¦» ) return 0; memcpy(t, a, n); memcpy(t + n, b, m); t[n + m] = 0; return (u32)strlen((char *)t); }
+== str_trim | | el=u8 pl=arglen ac=end ct=while+short ca=none id=strbuild+parser | nocheck
+sig: p:u8@1; u64 -> u64
+u64 @(const u8 *s, u64 n) { while («n > 0 && ¦»(s[n - 1] == ' ' || s[n - 1] == 10)) n--; return n; }
+== str_dup | | el=u8+ptr pl=heap ac=index+sentinel ct=ifs ca=lib id=strbuild+alloc | offbyone¦nonull
+sig: z:u8 -> p:u8
+u8 *@(const u8 *s) { u64 n = strlen((const char *)s); u8 *p = malloc(n «+ 1¦¦+ 1»); «if (!p) return 0;¦if (!p) return 0;¦» memcpy(p, s, n); p[n] = 0; return p; }
+== u32_dec | | el=u8+u32 pl=local+argfix ac=end+index ct=do+while ca=none id=numtext | offbyone
+sig: u32; p:u8*11 -> u32
+u32 @(u32 v, u8 *o) { u8 t[«10¦9»]; u32 k = 0, n = 0; do { t[k++] = '0' + v % 10; v /= 10; } while (v); while (k) o[n++] = t[--k]; o[n] = 0; return n; }
+== u64_hex | | el=u8+u64 pl=argfix+const ac=mask+walk ct=for ca=none id=numtext | shift
+sig: u64; p:u8*16 -> void
+static const u8 dig#[16] = { 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102 };
+--
+void @(u64 v, u8 *o) { for (u32 i = 0; i < 16; i++) o[i] = dig#[«v >> (60 - 4 * i) & 15¦v >> (64 - 4 * i) & 15»]; }
+== i32_dec | | el=u8+i32 pl=local ac=end+walk ct=do+ifs ca=own id=numtext | offbyone
+sig: i32 -> u32
+sig h_@: p:u8*12; u32 -> u32
+static u32 h_@(const u8 *p, u32 n) { u32 h = 0; for (u32 i = 0; i < n && i < 12; i++) h = h * 33 + p[i]; return h; }
+u32 @(i32 v) { u8 t[12], *p = t + «12¦10»; u32 u = v < 0 ? 0u - (u32)v : (u32)v; do { *--p = '0' + u % 10; u /= 10; } while (u); if (v < 0) *--p = '-'; u8 o[12] = { 0 }; u32 n = (u32)(t + 12 - p); for (u32 i = 0; i < n; i++) o[i] = p[i]; return h_@(o, n); }
+== u32_base | | el=u32+u8 pl=arglen ac=index ct=while+exit ca=none id=numtext | divzero¦endless
+sig: u32; u32; p:u8@3; u32 -> u32
+u32 @(u32 v, u32 base, u8 *o, u32 cap) { u32 n = 0; «if (base < 2) return 0;¦¦if (base < 1) return 0;» while (v != 0) { u32 d = v % base; if (n < cap) o[n] = (u8)(d < 10 ? '0' + d : 'a' + d); n++; v /= base; } return n; }
+== dig_sum | T:u32,u64,i64,i32 | el=$T pl=argfix ac=index ct=do+while ca=none id=numtext | endless
+sig: p:$T*2 -> $A
+$A @(const $T *a) { $A s = 0; $T v = a[0] ^ a[1]; do { s += v % 10; «v /= 10¦if (v > 9 || v < 0) v /= 10»; } while (v != 0); return s; }
+== big_add | T:u32,u16,u8 | el=$T pl=arglen ac=index ct=for ca=none id=bignum | offbyone
+sig: p:$T@2; p:$T@2; u32 -> u32
+u32 @($T *a, const $T *b, u32 n) { u64 c = 0; u32 i = 0; for (; i < n; i++) { c += (u64)a[i] + b[i]; a[i] = ($T)c; c >>= 8 * sizeof($T); } «¦a[i] += ($T)c;» return (u32)c; }
+== big_mul | N:2,3,4 | el=u32+u64 pl=argfix ac=offset ct=for+nest ca=none id=bignum | offbyone
+sig: p:u32*(2*$N); p:u32*$N; p:u32*$N -> void
+void @(u32 *o, const u32 *a, const u32 *b) { for (u32 i = 0; i < 2 * $N; i++) o[i] = 0; for (u32 i = 0; i < $N; i++) { u64 c = 0; for (u32 j = 0; j < $N; j++) { c += (u64)a[i] * b[j] + o[i + j]; o[i + j] = (u32)c; c >>= 32; } o[i + $N «¦+ 1»] = (u32)c; } }
+== big_shl | T:u32,u64 | el=$T pl=arglen ac=index ct=for+ifs ca=none id=bignum | shift¦nocheck
+sig: p:$T@1; u32; u32 -> $T
+$T @($T *a, u32 n, u32 k) { $T c = 0; k &= $W - 1; «if (!k) return 0;¦¦if (!k) return a[n];» for (u32 i = 0; i < n; i++) { $T x = a[i]; a[i] = x << k | c; c = x >> ($W - k); } return c; }
+== big_cmp | T:uint | el=$T pl=arglen ac=end ct=for+exit ca=none id=bignum | signedcmp
+sig: p:$T@2; p:$T@2; u32 -> i32
+i32 @(const $T *a, const $T *b, u32 n) { «for (u32 i = n; i > 0; i--) { $T x = a[i - 1], y = b[i - 1];¦for (u32 i = n - 1; i >= 0; i--) { $T x = a[i], y = b[i];» if (x != y) return x < y ? -1 : 1; } return 0; }
+== big_divs | | el=u32+u64 pl=argfix ac=end+walk ct=while ca=noret id=bignum | divzero
+@@N:4,6
+sig: p:u32*$N; u32 -> u32
+u32 @(u32 *a, u32 d) { u64 r = 0; u32 i = $N; «if (d == 0) ext_fail();¦» while (i--) { r = r << 32 | a[i]; a[i] = (u32)(r / d); r %= d; } return (u32)r; }
+== big_norm | T:uint | el=$T+struct pl=field ac=end ct=while+short ca=none id=bignum | nocheck
+sig: j:{'ptr':'u64','count':2,'type':'struct big','fields':[{'at':0,'ptr':'$T','len_at':8,'len_type':'u32','mul':1}]} -> u32
+struct big# { $T *d; u32 n; bool neg; };
+--
+u32 @(struct big# *b) { while («b->n > 0 && ¦»b->d[b->n - 1] == 0) b->n--; if (b->n == 0) b->neg = 0; return b->n; }
+== ring_put | T:any N:8,16,32 | el=$T+struct pl=nested+field ac=mask+offset ct=straight ca=none id=ring | nocheck
+sig: p:u32*(($Z*$N+8+7)//8*8//4 if $Z==8 else ($Z*$N+8)//4)!ring; $T -> u32
+struct ring# { struct { u32 head, len; } p; $T d[$N]; };
+--
+u32 @(struct ring# *r, $T x) { r->d[«r->p.head & ($N - 1)¦r->p.head»] = x; r->p.head = r->p.head + 1; if (r->p.len < $N) r->p.len++; return r->p.len; }
+== ring_get | N:12,20 T:u8,u16,i64 | el=$T+u32 pl=field ac=clamp+index ct=ifs ca=none id=ring | offbyone
+sig: p:u32*(($Z*$N+8+3)//4)!ring -> i64
+struct ring# { u32 tail, len; $T d[$N]; };
+--
+i64 @(struct ring# *r) { if (r->len == 0 || r->tail «>=¦>» $N) return -1; i64 x = (i64)r->d[r->tail]; r->tail = r->tail + 1 == $N ? 0 : r->tail + 1; r->len--; return x; }
+== ring_mod | T:u32,f64,u8 | el=$T+struct pl=field ac=index ct=ifs+exit ca=none id=ring | divzero¦offbyone
+sig: j:{'ptr':'u64','count':2,'type':'struct ring','fields':[{'at':0,'ptr':'$T','len_at':8,'len_type':'u32','mul':1}]}; $T -> $T
+struct ring# { $T *d; u32 cap, head; };
+--
+$T @(struct ring# *r, $T x) { «if (r->cap == 0) return x;¦¦if (r->cap == 0) return x;» u32 h = r->head % «r->cap¦r->cap¦(r->cap + 1)»; $T old = r->d[h]; r->d[h] = x; r->head = h + 1; return old; }
+== ring_peek | N:16,64 | el=u8 pl=global+arglen ac=mask+index ct=for ca=none id=ring+strbuild | nocheck
+sig: p:u8@1; u32 -> u32
+u8 rb#[$N]; u32 rh#, rl#;
+--
+u32 @(u8 *o, u32 n) { u32 m = rl#; «if (m > n) m = n;¦» for (u32 i = 0; i < m; i++) o[i] = rb#[(rh# + i) & ($N - 1)]; return m; }
+== bit_put | T:uint | el=$T+bool pl=arglen ac=index ct=ifs+exit ca=none id=bitmap | offbyone¦shift
+sig: p:$T@1; u32; u32; bool -> bool
+bool @($T *w, u32 n, u32 i, bool on) { «if (i / $W >= n) return 0;¦if (i > n * $W) return 0;¦if (i / $W >= n) return 0;» $T m = ($T)(($T)1 << «(i % $W)¦(i % $W)¦i»); bool old = (w[i / $W] & m) != 0; if (on) w[i / $W] |= m; else w[i / $W] &= ($T)~m; return old; }
+== bit_count | T:uint | el=$T pl=argfix ac=index ct=for+while+nest ca=none id=bitmap | endless
+@@N:4,5,8
+sig: p:$T*$N -> u32
+u32 @(const $T *w) { u32 c = 0; for (u32 i = 0; i < $N; i++) { $T x = w[i]; while (x) { x &= ($T)(x - «1¦2»); c++; } } return c; }
+== bit_range | N:4,8 | el=u32 pl=local ac=index+clamp ct=for ca=none id=bitmap | offbyone
+sig: u32; u32 -> u32
+u32 @(u32 a, u32 b) { u32 w[$N] = { 0 }; if (b > $N * 32) «b = $N * 32¦b = $N * 32 + 1»; for (u32 i = a; i < b; i++) w[i >> 5] |= 1u << (i & 31); u32 h = 0; for (u32 i = 0; i < $N; i++) h = h * 31 + w[i]; return h; }
+== bit_cell | N:5,8 M:3,6 | el=u8+bool pl=2d+global ac=index+mask ct=short+ifs ca=none id=bitmap+matrix | nocheck
+sig: u32; u32 -> bool
+u8 bm#[$M][$N];
+--
+bool @(u32 r, u32 c) { return «r < $M && c < $N * 8¦r < $M» && (bm#[r][c >> 3] >> (c & 7) & 1); }
+== b64_enc | | el=u8+u32 pl=arglen+const ac=table2+mask+stride ct=while+ifs ca=none id=base64+strbuild | nocheck
+sig: p:u8@1; u32; p:u8@3; u32 -> u32
+static const u8 abc#[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+--
+u32 @(const u8 *s, u32 n, u8 *o, u32 cap) { u32 k = 0; while (n >= 3) { if (cap - k < 4) return 0; u32 v = (u32)s[0] << 16 | (u32)s[1] << 8 | s[2]; for (u32 i = 0; i < 4; i++) o[k++] = abc#[v >> (18 - 6 * i) & 63]; s += 3; n -= 3; } if (n) { «if (cap - k < 4) return 0;¦» u32 v = (u32)s[0] << 16 | (n == 2 ? (u32)s[1] << 8 : 0); o[k] = abc#[v >> 18]; o[k + 1] = abc#[v >> 12 & 63]; o[k + 2] = n == 2 ? abc#[v >> 6 & 63] : '='; o[k + 3] = '='; k += 4; } return k; }
+== b64_dec | | el=u8+i8 pl=const+argfix ac=offset+index ct=for+exit ca=none id=base64+parser | nocheck
+sig: p:u8*4; p:u8*3 -> i32
+static const i8 inv#[80] = { 62, -1, -1, -1, 63, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -1, -1, -1, -1, -1, -1, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, -1, -1, -1, -1, -1, -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51 };
+--
+i32 @(const u8 *s, u8 *o) { u32 v = 0; for (u32 i = 0; i < 4; i++) { «if (s[i] < 43 || s[i] > 122) return -1;¦if (s[i] < 43) return -1;» i32 d = inv#[s[i] - 43]; if (d < 0) return -1; v = v << 6 | (u32)d; } o[0] = v >> 16; o[1] = v >> 8; o[2] = v; return 3; }
+== b64_groups | | el=u8+enum pl=arglen ac=end+stride ct=for+switchs ca=own id=base64 | nocheck
+sig: p:u8@1; u32 -> u32
+sig cl_@: u32 -> u32
+enum c6# { UP#, LO#, DG#, XX# };
+--
+static enum c6# cl_@(u32 c) { if (c - 'A' < 26) return UP#; if (c - 'a' < 26) return LO#; return c - '0' < 10 ? DG# : XX#; }
+u32 @(const u8 *s, u32 n) { u32 h = 0, p = 0; «if (n < 4) return 0;¦» while (p < 2 && s[n - 1 - p] == '=') p++; for (u32 i = 0; i < n - p; i++) switch (cl_@(s[i])) { case UP#: h += s[i] - 65; break; case LO#: h += s[i] - 71; break; case DG#: h ^= s[i] + 4; break; default: h = h * 3; } return h; }
+== hex_enc | N:16,20 | el=u8+u32 pl=const+local ac=mask+stride+table2 ct=for ca=own id=base64+numtext | elemsize
+sig: p:u8*$N; u32 -> u32
+static const u8 dg#[] = "0123456789abcdef";
+--
+u32 @(const u8 *s, u32 k) { u8 t[«2 * $N¦$N»]; u32 h = 0; for (u32 i = 0; i < $N; i++) { t[2 * i] = dg#[s[i] >> 4]; t[2 * i + 1] = dg#[s[i] & 15]; } for (u32 i = 0; i < $N; i++) h = h * 31 + t[i]; return h + t[k % «(2 * $N)¦$N»]; }
+== u8_enc | | el=u8+u32 pl=argfix ac=index ct=ifs+tail ca=own id=utf8+strbuild | offbyone
+sig: p:u8*«4¦3»; u32 -> u32
+sig p_@: p:u8*2; u32 -> u32
+static u32 p_@(u8 *o, u32 c) { o[0] = 192 | (c >> 6 & 31); o[1] = 128 | (c & 63); return 2; }
+u32 @(u8 *o, u32 c) { if (c < 128) { o[0] = c; return 1; } if (c < 2048) return p_@(o, c); if (c < 65536) { o[0] = 224 | c >> 12; o[1] = 128 | (c >> 6 & 63); o[2] = 128 | (c & 63); return 3; } o[0] = 240 | (c >> 18 & 7); o[1] = 128 | (c >> 12 & 63); o[2] = 128 | (c >> 6 & 63); o[3] = 128 | (c & 63); return 4; }
+== u8_valid | | el=u8+enum+bool pl=arglen ac=index ct=for+switchl+goto ca=none id=utf8+state | offbyone
+sig: p:u8@1; u64 -> bool
+bool @(const u8 *s, u64 n) { u64 i = 0; u32 need; next: if (i «==¦>» n) return 1; switch (s[i] >> 4) { case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: need = 0; break; case 12: case 13: need = 1; break; case 14: need = 2; break; case 15: need = 3; break; default: return 0; } i++; for (; need; need--, i++) if (i >= n || (s[i] & 192) != 128) return 0; goto next; }
+== mat_mul | T:flt,i32,i64 N:3,4 | el=$T pl=2d+argfix ac=index ct=for+nest ca=none id=matrix | offbyone
+sig: p:$T*($N*$N); p:$T*($N*$N); p:$T*($N*$N) -> void
+void @($T (*o)[$N], $T (*a)[$N], $T (*b)[$N]) { for (u32 i = 0; i < $N; i++) for (u32 j = 0; j < $N; j++) { $A s = 0; for (u32 k = 0; k «<¦<=» $N; k++) s += ($A)a[i][k] * ($A)b[k][j]; o[i][j] = ($T)s; } }
+== mat_tr | T:any N:3,4,6 M:2 | el=$T pl=2d+local ac=index+stride ct=for+nest ca=lib id=matrix | nocheck
+sig: p:$T*($N*$M) -> void
+void @($T *a) { $T t[$M][$N]; for (u32 i = 0; i < $N; i++) for (u32 j = 0; j < $M; j++) «t[j][i] = a[i * $M + j];¦t[i][j] = a[i * $M + j];» memcpy(a, t, sizeof t); }
+== mat_trace | T:any | el=$T pl=2d+arglen ac=stride ct=for ca=none id=matrix | offbyone
+sig: p:$T%1,1*1+0; u32 -> $A
+$A @(const $T *m, u32 n) { $A s = 0; for (u32 i = 0; i < n; i++) s += m[(u64)i * n + «i¦n»]; return s; }
+== fir | N:3,5,8 | el=$T pl=arglen+const ac=offset+index ct=for+nest ca=none id=filter | nocheck
+@@T:i16,i32,f32,f64
+sig: p:$T@2; p:$T@2; u32 -> void
+static const $T tap#[$N] = { 1, 2, 3 };
+--
+void @($T *o, const $T *x, u32 n) { «if (n < $N) return;¦» for (u32 i = 0; i <«¦=» n - $N; i++) { $A s = 0; for (u32 k = 0; k < $N; k++) s += ($A)x[i + k] * ($A)tap#[k]; o[i] = ($T)s; } }
+== iir | T:f64,f32 | el=$T+struct pl=field+arglen ac=index ct=for ca=none id=filter | offbyone
+sig: p:$T*4!flt; p:$T@2; u32 -> void
+struct flt# { $T a, b, z1, z2; };
+--
+void @(struct flt# *f, $T *x, u32 n) { $T p = f->z1, q = f->z2; for (u32 i = 0; i «<¦<=» n; i++) { $T y = x[i] + f->a * p - f->b * q; q = p; p = y; x[i] = y; } f->z1 = p; f->z2 = q; }
+== avg_win | T:sint,f32 | el=$T pl=arglen+local ac=clamp+index ct=for+ifs ca=none id=filter+ring | divzero
+sig: p:$T@1; u32; u32 -> $A
+$A @(const $T *x, u32 n, u32 w) { $A s = 0, m = 0; if (w > n) w = n; for (u32 i = 0; i < w; i++) s += x[i]; m = s; for (u32 i = w; i < n; i++) { s += x[i]; s -= x[i - w]; if (s > m) m = s; } «return w ? m / ($A)w : 0;¦return ($A)((u64)n * 100 / w) + m;» }
+== blend | | el=u8+u32 pl=arglen ac=stride+index ct=for+nest ca=none id=filter | elemsize
+sig: p:u8%2*4+0; p:u8%2*4+0; u32; u32 -> void
+void @(u8 *d, const u8 *s, u32 n, u32 a) { a &= 255; for (u64 i = 0; i < «(u64)n * 4¦(u64)n * sizeof(u32) + 1»; i += 4) for (u32 k = 0; k < 4; k++) d[i + k] = (u8)((s[i + k] * a + d[i + k] * (255 - a)) >> 8); }
+== half_rate | T:sint,f64,f32 | el=$T pl=arglen ac=stride ct=for ca=none id=filter | offbyone
+sig: p:$T@1; u32 -> u32
+u32 @($T *x, u32 n) { u32 k = 0; for (u64 i = 0; i «+ 1 ¦»< n; i += 2) x[k++] = ($T)((($A)x[i] + ($A)x[i + 1]) / 2); return k; }
+== free_pop | | el=ptr+struct pl=node+field ac=walk ct=ifs+exit ca=none id=alloc | nonull
+sig: j:{'ptr':'u64','count':2,'type':'struct fl','fields':[{'at':0,'ptr':'u64','count':2,'type':'struct blk','link':[0],'null':True}]} -> p:u64
+struct blk# { struct blk# *next; u64 size; }; struct fl# { struct blk# *head; u64 left; };
+--
+struct blk# *@(struct fl# *f) { struct blk# *b = f->head; «if (!b) return 0;¦» f->head = b->next; f->left -= b->size; b->next = 0; return b; }
+== arr_push | T:u32,u64,f64 | el=$T+ptr+struct pl=heap+field ac=index ct=ifs ca=lib id=alloc | nonull¦elemsize
+sig: $T; $T; $T -> $A
+struct vec# { $T *d; u32 n, cap; };
+sig pu_@: j:{'ptr':'u64','count':2,'type':'struct vec','fields':[{'at':0,'ptr':'$T','len_at':12,'len_type':'u32','mul':1,'null':True,'heap':True}]}; $T -> bool
+--
+static bool pu_@(struct vec# *v, $T x) { if (v->n >= v->cap) { if (v->cap > 1000000) return 0; u32 c = v->cap ? v->cap * 2 : 2; $T *d = realloc(v->d, (u64)c «* sizeof($T)¦* sizeof($T)¦»); «if (!d) return 0;¦¦if (!d) return 0;» v->d = d; v->n = v->cap; v->cap = c; } v->d[v->n++] = x; return 1; }
+$A @($T a, $T b, $T c) { struct vec# v = { 0, 0, 0 }; $A s = 0; if (pu_@(&v, a) && pu_@(&v, b) && pu_@(&v, c)) for (u32 i = 0; i < v.n; i++) s += v.d[i]; free(v.d); return s; }
+== obj_new | N:3,7 | el=ptr+u32+enum+struct pl=heap+nested ac=offset ct=for+ifs ca=lib id=alloc | nonull¦elemsize
+sig: u32; u32 -> p:u64
+enum ki# { KA#, KB#, KC# }; struct obj# { struct obj# *up; enum ki# k; u32 n; struct { u32 lo, hi; } at[$N]; };
+--
+struct obj# *@(u32 k, u32 x) { struct obj# *o = malloc(sizeof «(struct obj#)¦(struct obj#)¦(struct obj# *)»); «if (!o) return 0;¦¦if (!o) return 0;» o->up = 0; o->k = k == 0 ? KA# : k == 1 ? KB# : KC#; o->n = $N; for (u32 i = 0; i < $N; i++) { o->at[i].lo = x; o->at[i].hi = x + i; } return o; }
+== list_free | | el=ptr+struct pl=node+heap ac=walk ct=while ca=lib id=alloc | uaf
+sig: j:{'ptr':'u64','count':2,'type':'struct nd','link':[0],'null':True,'heap':True} -> u32
+struct nd# { struct nd# *next; u64 v; };
+--
+u32 @(struct nd# *l) { u32 c = 0; while (l) { «struct nd# *t = l->next; free(l); l = t;¦free(l); l = l->next;» c++; } return c; }
+== buf_dup | T:u32,u64,i16,f32 | el=$T+ptr pl=heap+arglen ac=index ct=for+ifs ca=lib id=alloc | sizeoverflow¦nonull
+sig: p:$T@1; u32 -> p:$T
+$T *@(const $T *a, u32 n) { $T *p = malloc(«(u64)n * sizeof($T)¦(u16)(n * sizeof($T))¦(u64)n * sizeof($T)»); «if (!p) return 0;¦if (!p) return 0;¦» for (u32 i = 0; i < n; i++) p[i] = a[i]; return p; }
+== sm_run | | el=u8+u32 pl=2d+const ac=table2+mask ct=for ca=none id=state+token | offbyone
+sig: p:u8@1; u32 -> u32
+sig kind_@: u8 -> u32
+static const u8 go_@[4][4] = { { 0, 1, 2, 3 }, { 1, 1, 2, 0 }, { 2, 3, «0¦4», 1 }, { 3, 3, 3, 0 } };
+static u32 kind_@(u8 c) { return c == ' ' ? 0 : c < '0' ? 1 : c <= '9' ? 2 : 3; }
+u32 @(const u8 *s, u32 n) { u32 st = 0; for (u32 i = 0; i < n; i++) st = go_@[st][kind_@(s[i])]; return st; }
+== sm_call | N:3,4 | el=ptr+u32 pl=const ac=mask+clamp ct=while+tail ca=fnptr+own id=state | nocheck
+sig: u32; u32 -> u32
+sig a_@: u32 -> u32
+sig b_@: u32 -> u32
+sig c_@: u32 -> u32
+static u32 a_@(u32 x) { return x * 5 + 1; } static u32 b_@(u32 x) { return x ^ x >> 7; } static u32 c_@(u32 x) { return x - 1000; } static u32 (*const st_@[$N])(u32) = { a_@, b_@, c_@ };
+u32 @(u32 k, u32 x) { «if (k >= 3) return x;¦if (k > $N) return x;» return st_@[k](x); }
+== pkt_tlv | | el=u8+u32 pl=arglen ac=offset+walk ct=while+switchs ca=none id=packet+parser | nocheck¦offbyone
+sig: p:u8@1; u64 -> u32
+u32 @(const u8 *p, u64 n) { u32 h = 0; u64 i = 0; while («i + 2 <= n¦i + 2 <= n¦i < n») { u32 t = p[i], l = p[i + 1]; i += 2; «if (l > n - i) return ~0u;¦¦if (l > n - i) return ~0u;» switch (t) { case 0: return h; case 1: for (u32 k = 0; k < l; k++) h += p[i + k]; break; case 2: if (l) h ^= p[i + l - 1]; break; default: h++; } i += l; } return h; }
+== pkt_be32 | | el=u8+u32 pl=arglen ac=offset ct=ifs+tail ca=lib+own id=packet | sizeoverflow
+sig: p:u8@1; u32; u32 -> u32
+sig rd_@: p:u8*4 -> u32
+static u32 rd_@(const u8 *p) { u32 v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
+u32 @(const u8 *p, u32 n, u32 at) { «if (n < 4 || at > n - 4) return 0;¦if (at + 4 > n) return 0;» return rd_@(p + at); }
+== pkt_opts | | el=u8 pl=arglen ac=index+offset ct=while+exit+ifs ca=none id=packet | endless
+sig: p:u8@1; u32 -> u32
+u32 @(const u8 *p, u32 n) { u32 i = 0, c = 0; while (i < n) { if (p[i] == 0) break; if (p[i] == 1) { i++; continue; } if (n - i < 2) break; u32 l = p[i + 1]; «if (l < 2 || l > n - i) break;¦if (l > n - i) break;» c++; i += l; } return c; }
+== pkt_build | | el=u16+u8+struct pl=arglen+nested ac=offset ct=for+straight ca=lib id=packet+strbuild | offbyone
+sig: p:u8@1; u32; u16; u16 -> u32
+struct adr# { u16 port; u8 ip[4]; }; struct hdr# { struct adr# a, b; u16 len; };
+--
+u32 @(u8 *o, u32 cap, u16 p, u16 q) { struct hdr# h; if (cap < sizeof(struct hdr#) «¦- 2») return 0; memset(&h, 0, sizeof h); h.a.port = p; h.b.port = q; h.len = sizeof h; for (u32 i = 0; i < 4; i++) { h.a.ip[i] = (u8)(10 + i); h.b.ip[i] = (u8)(p >> i); } memcpy(o, &h, sizeof h); return sizeof h; }
+== rle_enc | T:u8,u16 | el=$T pl=arglen ac=index ct=while+nest+short ca=none id=runlen | nocheck
+sig: p:$T@1; u32; p:$T@3; u32 -> u32
+u32 @(const $T *a, u32 n, $T *o, u32 cap) { u32 i = 0, k = 0; while (i < n) { u32 r = 1; while (r < 255 && r < n - i && a[i + r] == a[i]) r++; if («cap - k < 2¦k == cap») return 0; o[k++] = ($T)r; o[k++] = a[i]; i += r; } return k; }
+== rle_dec | T:uint | el=$T pl=arglen ac=index+stride ct=for+nest+exit ca=none id=runlen | nocheck
+sig: p:$T@1; u32; p:$T@3; u32 -> u32
+u32 @(const $T *a, u32 n, $T *o, u32 cap) { u32 k = 0; for (u32 i = 0; i + 1 < n; i += 2) for ($T r = a[i]; r; r--) { «if (k == cap) return k;¦» o[k++] = a[i + 1]; } return k; }
+== run_max | T:all | el=$T pl=arglen ac=index ct=for+ifs ca=none id=runlen | nocheck¦offbyone
+sig: p:$T@1; u32 -> u32
+u32 @(const $T *a, u32 n) { u32 m = 1, r = 1; «if (n == 0) return 0;¦¦if (n == 0) return 0;» $T p = a[0]; for (u32 i = 1; i «<¦<¦<=» n; i++) { r = a[i] == p ? r + 1 : 1; p = a[i]; if (r > m) m = r; } return m; }
+== run_bits | | el=u64+u32+bool pl=argfix ac=mask+index ct=for+ifs ca=none id=runlen+bitmap | shift
+sig: p:u64*2 -> u32
+u32 @(const u64 *w) { u32 m = 0, r = 0; for (u32 i = 0; i < 128; i++) { bool b = w[i >> 6] >> «(i & 63)¦i» & 1; r = b ? r + 1 : 0; if (r > m) m = r; } return m; }
+== year_day | | el=u16+u32+struct pl=2d+const+field ac=clamp+offset ct=straight+ifs ca=none id=dates | nocheck
+sig: p:u32*3!day -> u32
+static const u16 cum#[2][13] = { { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365 }, { 0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366 } }; struct day# { u32 y, m, d; };
+--
+u32 @(const struct day# *t) { bool l = t->y % 4 == 0 && (t->y % 100 != 0 || t->y % 400 == 0); u32 m = t->m; «if (m > 12) m = 12;¦» return cum#[l][m] + t->d; }
+== date_text | | el=u8+u16 pl=local+argfix ac=index+stride ct=for ca=lib+own id=dates+numtext+strbuild | offbyone
+sig: p:u8*11; u16; u8; u8 -> u32
+sig tw_@: p:u8*2; u32 -> void
+static void tw_@(u8 *o, u32 v) { o[0] = '0' + v / 10 % 10; o[1] = '0' + v % 10; }
+u32 @(u8 *o, u16 y, u8 m, u8 d) { u8 t[«11¦10»]; tw_@(t, y / 100); tw_@(t + 2, y); t[4] = '-'; tw_@(t + 5, m); t[7] = '-'; tw_@(t + 8, d); t[10] = 0; memcpy(o, t, 11); return 10; }
+== week_day | | el=i32+ptr+u8 pl=const ac=table2+sentinel ct=ifs+for ca=none id=dates | signedcmp
+sig: i32; p:u8*4 -> u32
+static const char *const wd#[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+--
+u32 @(i32 day, u8 *o) { i32 k = (i32)(((i64)day + 4) % 7); «if (k < 0) k += 7;¦» const char *s = wd#[k]; u32 i = 0; for (; s[i] && i < 3; i++) o[i] = s[i]; o[i] = 0; return i; }
+== sec_hms | T:u32,u64,i64 | el=$T+u8 pl=argfix ac=offset ct=straight ca=none id=dates | divzero
+sig: $T; $T; p:$T*3 -> $T
+$T @($T s, $T per, $T *o) { «if (per <= 0) return 0;¦» o[0] = s / per / per; o[1] = s / per % per; o[2] = s % per; return o[0]; }
+== va_sum | T:u32,i32 | el=$T pl=arglen ac=walk ct=for ca=variadic id=filter | nocheck
+sig: u32; ... -> u32
+u32 @(u32 n, ...) { va_list a; u32 s = 0; __builtin_va_start(a, n); for (u32 i = 0; i «<¦<=» n; i++) s += (u32)__builtin_va_arg(a, $T); __builtin_va_end(a); return s; }
+== va_fmt | N:16,32 | el=u8+u32 pl=local ac=sentinel ct=straight+ifs ca=variadic+lib+unknown id=strbuild+numtext | unterminated
+sig: u32; u32 -> u32
+u32 @(u32 a, u32 b) { char t[$N]; «i32 k = snprintf(t, sizeof t, "%u:%u", a, b); if (k < 0) return 0;¦strncpy(t, "0123456789012345678901234567890123456789", sizeof t);» ext_log("%s", t); return (u32)strlen(t); }
+== tree_sum | T:u32,i32,f64 | el=ptr+$T+struct pl=node ac=walk ct=rec+ifs ca=own id=search | nonull
+sig: j:{'ptr':'u64','count':3,'type':'struct tn','link':[0,8],'null':True} -> $A
+struct tn# { struct tn# *l, *r; $T v; };
+--
+$A @(const struct tn# *t) { «if (!t) return 0;¦» $A s = t->v; «¦if (t->l) »s += @(t->l); s += @(t->r); return s; }
+== tree_min | | el=ptr+i64+struct pl=node ac=walk ct=for ca=noret id=search | nonull
+sig: j:{'ptr':'u64','count':3,'type':'struct tn','link':[0,8],'null':True} -> i64
+struct tn# { struct tn# *l, *r; i64 v; };
+--
+i64 @(const struct tn# *t) { «if (!t) ext_fail();¦» for (; t->l; t = t->l) ; return t->v; }
+== list_len | | el=ptr+u32 pl=node ac=walk ct=do+ifs ca=none id=filter | nonull
+sig: j:{'ptr':'u64','count':2,'type':'struct ln','link':[8],'null':True} -> u32
+struct ln# { u32 v, w; struct ln# *next; };
+--
+u32 @(const struct ln# *l) { u32 c = 0; «if (!l) return 0;¦» do { c += l->v > l->w; l = l->next; } while (l); return c; }
+== list_nth | T:u8,u16,f32,bool | el=ptr+$T pl=node ac=walk+offset ct=while+short ca=none id=ring | nocheck
+sig: j:{'ptr':'u64','count':2,'type':'struct ln','link':[0],'null':True}; u32 -> $T
+struct ln# { struct ln# *next; $T v; };
+--
+$T @(const struct ln# *l, u32 k) { while («l && ¦»k-- > 0) l = l->next; return l ? l->v : 0; }
+== list_ins | T:i32,f64,u64 | el=ptr+$T+struct pl=node+heap ac=walk ct=for+short ca=lib id=sort+alloc | nonull¦uninit
+sig: j:{'ptr':'u64','count':2,'type':'struct ln','link':[0],'null':True}; $T -> p:u64
+struct ln# { struct ln# *next; $T v; };
+--
+struct ln# *@(struct ln# *h, $T x) { struct ln# *e = malloc(sizeof(struct ln#)); «if (!e) return h;¦¦if (!e) return h;» «e->next = 0;¦e->next = 0;¦» e->v = x; if (!h || h->v >= x) { «e->next = h;¦e->next = h;¦if (h) e->next = h;» return e->next == e ? 0 : e; } struct ln# *p = h; for (; p->next && p->next->v < x; p = p->next) ; e->next = p->next; p->next = e; return h; }
+== fail_if | T:any N:5,9 | el=$T pl=global ac=index ct=ifs ca=noret id=state | nocheck
+sig: u32; $T -> $T
+$T slot#[$N];
+--
+$T @(u32 i, $T x) { «if (i >= $N) ext_fail();¦» $T o = slot#[i]; slot#[i] = x; return o; }
+== exit_if | | el=i32+u16 pl=arglen ac=index+clamp ct=for+ifs ca=noret+lib+unknown id=parser | nocheck
+sig: p:u16@1; u32; u32 -> u32
+u32 @(const u16 *a, u32 n, u32 k) { «if (k >= n) { ext_put(k); exit(2); }¦if (k >= n) ext_put(k);» u32 s = a[k]; for (u32 i = 0; i < k; i++) s ^= a[i]; return s; }
+== tail_step | N:8,16 | el=u32 pl=argfix ac=index ct=tail+ifs ca=own id=state+hash | offbyone
+sig: p:u32*$N; u32 -> u32
+sig on_@: p:u32*$N; u32; u32 -> u32
+__attribute__((noinline)) static u32 on_@(u32 *a, u32 i, u32 x) { if (i >= $N) return x; a[i] ^= x; return on_@(a, i + 1, x * 5 + a[i]); }
+u32 @(u32 *a, u32 x) { u32 i = x % «$N¦($N + 1)»; a[i] = x; return on_@(a, i, x); }
+== gcd_two | T:uint | el=$T pl=argfix ac=offset ct=while ca=none id=numtext | endless
+sig: p:$T*2 -> $T
+$T @(const $T *p) { $T a = p[0], b = p[1]; while («b != 0¦a != b») { $T t = «a % b¦b»; «a = b; b = t;¦if (a > b) a -= t; else b -= a;» } return a; }
+== pow_mod | | el=u32+u64 pl=argfix ac=offset ct=while+ifs ca=none id=bignum | divzero
+sig: p:u32*3 -> u32
+u32 @(const u32 *p) { u64 r = 1, b = p[0]; u32 e = p[1], m = p[2]; «if (m == 0) return 0;¦» b %= m; while (e) { if (e & 1) r = r * b % m; b = b * b % m; e >>= 1; } return (u32)r; }
+== poly_eval | T:flt N:4,7 | el=$T pl=const+arglen ac=end+table2 ct=for+nest ca=none id=filter | offbyone
+sig: p:$T@1; u32 -> $T
+static const $T co#[$N] = { 1, -3, 2, 5 };
+--
+$T @(const $T *x, u32 n) { $T m = 0; for (u32 i = 0; i < n; i++) { $T y = 0; for (i32 k = $N «- 1¦»; k >= 0; k--) y = y * x[i] + co#[k]; m += y > 0 ? y : -y; } return m; }
+== dot | T:any | el=$T pl=arglen ac=index ct=for ca=none id=matrix+filter | elemsize¦uninit
+sig: p:$T@2; p:$T@2; u32 -> $A
+$A @(const $T *a, const $T *b, u32 n) { $A s«= 0¦= 0¦»; for (u32 i = 0; i < «n¦n * 2¦n»; i++) s += ($A)a[i] * ($A)b[i]; return s; }
+== swap_mem | N:8,24,40 | el=u8 pl=heap+local ac=stride+offset ct=straight+ifs ca=lib id=sort+alloc | elemsize
+sig: p:u8%1*$N+0; u32; u32; u32 -> bool
+bool @(u8 *a, u32 n, u32 i, u32 j) { u8 t[$N]; if (i >= n || j >= n || i == j) return 0; memcpy(t, a + (u64)i * $N, «sizeof t¦$N + 4»); memcpy(a + (u64)i * $N, a + (u64)j * $N, $N); memcpy(a + (u64)j * $N, t, $N); return 1; }
+== hist_add | T:u32,u16,u64 N:16,32 | el=u8+$T pl=global+arglen ac=table2+clamp ct=for ca=none id=filter+checksum | nocheck
+sig: p:u8@1; u32 -> void
+$T hi#[$N];
+--
+void @(const u8 *p, u32 n) { for (u32 i = 0; i < n; i++) { u32 k = p[i]; «if (k > $N - 1) k = $N - 1;¦» hi#[k]++; } }
+== board_flip | N:4,6 T:bool,u8,enum | el=$T+u32 pl=2d+nested ac=index+end ct=nest+for ca=none id=matrix | offbyone
+sig: p:$T*($N*$N)!bd -> u32
+struct bd# { struct { $T c[$N][$N]; } in; };
+--
+u32 @(struct bd# *b) { u32 k = 0; for (u32 i = 0; i < $N; i++) for (u32 j = 0; j < $N / 2; j++) { $T t = b->in.c[i][j]; b->in.c[i][j] = b->in.c[i][$N «- 1 ¦»- j]; b->in.c[i][$N «- 1 ¦»- j] = t; k += t != 0; } return k; }
+== cb_each | T:int | el=$T+ptr pl=arglen ac=walk ct=for+exit ca=fnptr id=filter+search | offbyone
+sig: p:$T@1; u32; j:{'fn':['u32'],'ret':'u32'} -> u32
+u32 @(const $T *a, u32 n, u32 (*f)(u32)) { for (const $T *p = a; p «!= a + n¦<= a + n»; p++) if (f((u32)*p) == 0) return (u32)(p - a); return n; }
+== cb_table | N:3,6 | el=ptr+u32+enum pl=global+const ac=mask ct=ifs ca=fnptr id=state+token | nonull
+sig: u32; u32 -> u32
+u32 (*hook#[8])(u32);
+--
+u32 @(u32 k, u32 x) { u32 (*f)(u32) = hook#[k & 7]; «if (!f) return x;¦» return f(x) + $N; }
+== goto_clean | N:8,32 | el=u8+ptr pl=heap+local ac=index ct=goto+ifs+for ca=lib+unknown id=alloc+parser | doublefree
+sig: u32 -> i32
+i32 @(u32 k) { i32 r = -1; u8 *a = 0, *b = 0; a = malloc($N); if (!a) goto end; b = malloc(2 * $N); if (!b) { «¦free(a);» goto end; } for (u32 i = 0; i < $N; i++) { a[i] = (u8)k; b[2 * i] = a[i]; b[2 * i + 1] = 1; } r = (i32)ext_sum(b, 2 * $N); end: free(b); free(a); return r; }
+== read_all | N:16,64 | el=u8+u64 pl=arglen+local ac=offset ct=while+exit ca=unknown+lib id=packet+strbuild | nocheck
+sig: p:u8@1; u64 -> u64
+u64 @(u8 *o, u64 cap) { u8 t[$N]; u64 k = 0; for (;;) { i64 r = ext_read(t, sizeof t); if (r <= 0) return k; if ((u64)r > «cap - k¦cap») return k; memcpy(o + k, t, (u64)r); k += (u64)r; } }
+== bit_len | T:u16,u32,u64 | el=$T+bits pl=field ac=offset ct=do+while+ifs ca=none id=bitmap+base64 | endless
+sig: p:u64*($Z//8+1)!w -> u32
+struct w# { u32 lo : 7, mid : 9; $T v; };
+--
+u32 @(const struct w# *w) { $T x = w->v; u32 n = 0; «if (!x) return w->mid;¦» do { n++; } while (n < «8 * sizeof x¦n + 1» && !(x >> (8 * sizeof x - n) & 1)); return 8 * (u32)sizeof x - n + 1 + w->lo; }
+== fact_rec | D:12,20 | el=u64 pl=local ac=index ct=rec+ifs ca=own id=numtext | nocheck
+sig: u32 -> u64
+sig up_@: p:u64*$D; u32 -> u64
+static u64 up_@(u64 *m, u32 n) { if (n < 2 || n > «$D¦$D + 4») return 1; if (m[n - 1]) return m[n - 1]; u64 v = n * up_@(m, n - 1); m[n - 1] = v; return v; }
+u64 @(u32 n) { u64 m[$D] = { 0 }; return up_@(m, n) + m[$D - 1]; }
+== paren_rec | D:20,50 | el=u8+u32 pl=arglen ac=index ct=rec+while ca=own id=parser | offbyone
+sig: p:u8@1; u32; u32; u32 -> u32
+u32 @(const u8 *s, u32 n, u32 i, u32 d) { while (i < n && s[i] != ')') { if (s[i] == '(') { if (d >= $D) return n; i = @(s, n, i + 1, d + 1); if (i «>=¦>» n || s[i] != ')') return n; } i++; } return i; }
+== bits_rec | N:6,12 | el=bits+struct pl=arglen+2d ac=offset+index ct=for+short ca=none id=packet+runlen | nocheck
+sig: p:u32@1!b; u32; p:u32*($N*8) -> u32
+struct b# { u32 row : 4, col : 3, on : 1, w : 24; };
+--
+u32 @(const struct b# *b, u32 n, u32 (*g)[8]) { u32 c = 0; for (u32 i = 0; i < n; i++) if (b[i].on«&& b[i].row < $N¦») { g[b[i].row][b[i].col] += b[i].w; c++; } return c; }
+== log_div | T:i32,i64 | el=$T pl=arglen ac=index ct=for+ifs ca=none id=filter+numtext | divzero
+sig: p:$T@2; p:$T@2; u32 -> void
+void @($T *a, const $T *b, u32 n) { for (u32 i = 0; i < n; i++) { $T d = b[i]; «if (d == 0 || d == -1) continue;¦if (d == -1) continue;» a[i] = a[i] / d + a[i] % d; } }
+== shift_mix | T:u32,u64 | el=$T+u8 pl=argfix+const ac=index ct=for ca=none id=hash+checksum | shift
+sig: p:$T*4 -> $T
+static const u8 sh#[4] = { 7, 12, 17, 22 };
+--
+$T @(const $T *a) { $T h = 1; for (u32 i = 0; i < 4; i++) h = (h ^ a[i]) << sh#[i] | h >> «($W - sh#[i])¦(a[i] % ($W + 1))»; return h; }
+== sum_until | N:8,16 T:any | el=$T pl=argfix ac=sentinel ct=while+short ca=none id=filter+parser | nocheck
+sig: p:$T*$N -> $A
+$A @(const $T *a) { $A s = 0; u32 i = 0; while («i < $N && ¦»a[i] != 0) s += a[i++]; return s; }
+== copy_step | T:any | el=$T pl=arglen ac=stride+walk ct=while ca=noret id=filter+matrix | endless¦nocheck
+sig: p:$T@2; p:$T@2; u32; u32 -> u32
+u32 @($T *d, const $T *s, u32 n, u32 step) { u32 k = 0; u64 i = 0; «if (step == 0) abort();¦¦if (step == 0) abort();» while (i < n) { d[k«++¦++¦ += 2»] = s[i]; i += step; «¦if (k == n) k = 0;¦» } return k; }
+== ref_drop | | el=ptr+u32+struct pl=heap ac=offset ct=ifs+short ca=lib id=alloc | uaf
+sig: j:{'ptr':'u64','count':2,'type':'struct rc','null':True,'heap':True} -> u32
+struct rc# { u32 refs, tag; u64 v; };
+--
+u32 @(struct rc# *r) { if (!r) return 0; if (__atomic_fetch_sub(&r->refs, 1, __ATOMIC_ACQ_REL) == 1) { «u32 t = r->tag; free(r); return t;¦free(r); return r->tag;» } return 1; }
+== flag_or | N:4,8 T:u8,u16,u32,u64 | el=$T+bool pl=global ac=index+mask ct=ifs+tail ca=none id=bitmap+state | nocheck
+sig: u32; $T -> bool
+$T fw#[$N];
+--
+bool @(u32 i, $T m) { «if (i >= $N) return 0;¦if (i > 2 * $N) return 0;» $T o = __atomic_fetch_or(&fw#[i], m, __ATOMIC_ACQUIRE); __atomic_fetch_and(&fw#[$N - 1], ($T)~m, __ATOMIC_RELEASE); return (o & m) != 0; }
+== slot_swap | T:u32,u64,i32 | el=$T+ptr pl=field+global ac=offset ct=do+exit ca=unknown id=ring+alloc | endless
+sig: p:$T*4!q; $T -> $T
+struct q# { $T lock, a, b, c; };
+--
+$T @(struct q# *q, $T x) { u32 i = 0; do { if (__atomic_exchange_n(&q->lock, 1, __ATOMIC_ACQUIRE) == 0) { $T o = q->a; q->a = x; __atomic_store_n(&q->lock, 0, __ATOMIC_RELEASE); return o; } ext_put(i); } while («++i < 100¦i < 100»); return q->b; }
+== crc_word | | el=u32+u64+u8 pl=arglen ac=stride+walk ct=while ca=lib id=checksum+packet | offbyone
+sig: p:u8@1; u64 -> u32
+sig cw_@: u32; u64 -> u32
+%:if defined(__aarch64__) && defined(__clang__)
+static __attribute__((target("crc"))) u32 cw_@(u32 c, u64 v) { return __builtin_arm_crc32d(c, v); }
+%:elif defined(__aarch64__)
+static __attribute__((target("+crc"))) u32 cw_@(u32 c, u64 v) { return __builtin_aarch64_crc32x(c, v); }
+%:else
+static u32 cw_@(u32 c, u64 v) { for (u32 i = 0; i < 64; i++) { u32 b = (c ^ (u32)(v >> i)) & 1; c = c >> 1 ^ (b ? 3988292384u : 0); } return c; }
+%:endif
+u32 @(const u8 *p, u64 n) { u32 c = ~0u; while (n «>= 8¦> 0») { u64 v; memcpy(&v, p, 8); c = cw_@(c, v); p += 8; n -= «8¦n < 8 ? n : 8»; } while (n--) c = c >> 8 ^ *p++; return ~c; }
+== lead_bits | T:u32,u64 | el=$T+i32 pl=arglen ac=index ct=for+ifs ca=none id=bitmap+bignum | shift
+sig: p:$T@1; u32 -> u32
+u32 @(const $T *a, u32 n) { u32 s = 0; for (u32 i = 0; i < n; i++) { $T x = a[i]; «if (!x) { s += $W; continue; }¦» u32 z = 0; while (z < $W && !(x >> ($W - 1 - z) & 1)) z++; s += (u32)(x << z >> 3) + (u32)__builtin_popcountl(x) + (u32)__builtin_clz((u32)x | 1); } return s; }
+== rev_words | T:u16,u32,u64 | el=$T+u8 pl=arglen ac=walk+index ct=for ca=none id=packet+base64 | elemsize
+sig: p:$T@1; u32 -> void
+void @($T *a, u32 n) { for (u64 i = 0; i < «n¦(u64)n * sizeof($T)»; i++) { u64 v = a[i]; a[i] = ($T)(__builtin_bswap64(v) >> (64 - $W)); } }
+== round_at | N:8,20 | el=f64+u8 pl=const+argfix ac=clamp ct=ifs+straight ca=none id=filter+search | nocheck
+sig: f64; p:f64*2 -> u32
+static const u8 cv#[$N] = { 0, 2, 5, 9, 14, 20, 27, 35 };
+--
+u32 @(f64 x, f64 *o) { f64 f = __builtin_floor(x), r = __builtin_rint(x); o[0] = x - f; o[1] = __builtin_fabs(r); «if (!(f > 0)) f = 0;¦if (f < 0) f = -f;» «if (f > $N - 1) f = $N - 1;¦» return cv#[(u32)f]; }
+== norm3 | T:flt | el=$T+struct pl=field+arglen ac=offset+stride ct=for ca=lib id=matrix+filter | offbyone
+sig: p:$T%1*3+0!v3; u32 -> void
+struct v3# { $T x, y, z; };
+--
+void @(struct v3# *v, u32 n) { for (u32 i = 0; i «<¦<=» n; i++) { f64 l = (f64)v[i].x * v[i].x + (f64)v[i].y * v[i].y + (f64)v[i].z * v[i].z; if (l <= 0) continue; l = 1 / __builtin_sqrt(l); v[i].x = ($T)(v[i].x * l); v[i].y = ($T)(v[i].y * l); v[i].z = ($T)(v[i].z * l); } }
+== mul_wide | | el=u64+i64 pl=argfix+local ac=index ct=for+nest ca=none id=bignum+hash | offbyone
+sig: p:u64*4; p:u64*2; p:u64*2 -> u64
+u64 @(u64 *o, const u64 *a, const u64 *b) { u64 t[4] = { 0 }; for (u32 i = 0; i < 2; i++) { u64 c = 0; for (u32 j = 0; j < 2; j++) { unsigned __int128 m = (unsigned __int128)a[i] * b[j] + t[i + j] + c; t[i + j] = (u64)m; c = (u64)(m >> 64); } t[i + «2¦3»] = c; } u64 h = 0; for (u32 i = 0; i < 4; i++) { o[i] = t[i]; h = (h ^ t[i]) >> 7 | (h ^ t[i]) << 57; } return h; }
+== sat_add | T:i8,i16,u8 | el=$T pl=arglen ac=index ct=for+short ca=none id=filter | offbyone
+sig: p:$T@2; p:$T@2; u32; $T -> void
+void @($T *d, const $T *s, u32 n, $T g) { i32 hi = ($T)-1 < ($T)0 ? (1 << ($W - 1)) - 1 : (1 << $W) - 1, lo = ($T)-1 < ($T)0 ? -hi - 1 : 0; for (u64 i = 0; i «<¦<=» n; i++) { i32 v = d[i] + s[i] * 2 + g; d[i] = ($T)(v > hi ? hi : v < lo ? lo : v); } }
+== abs_diff | T:u8,i8,u16,f32 | el=$T pl=2d+arglen ac=stride+index ct=nest+for ca=none id=search+matrix | nocheck
+@@N:4,8
+sig: p:$T%2*$N+0; p:$T*($N*$N); u32 -> u32
+u32 @(const $T *a, const $T *b, u32 rows) { u32 s = 0; «if (rows > $N) rows = $N;¦» for (u32 r = 0; r < rows; r++) for (u32 c = 0; c < $N; c++) { $T x = a[r * $N + c], y = b[r * $N + c]; s += (u32)(x > y ? x - y : y - x); } return s; }
+== packed_rd | | el=struct+u16+u64 pl=arglen+field ac=offset+walk ct=while+ifs ca=none id=packet+parser | nocheck
+sig: p:u8@1; u32 -> u64
+struct __attribute__((packed)) pk# { u8 k; u16 a; u32 b; u64 c; };
+--
+u64 @(const u8 *p, u32 n) { u64 s = 0; u32 at = 0; while («n - at >= sizeof(struct pk#)¦at < n») { const struct pk# *h = (const struct pk# *)(p + at); if (h->k == 0) break; s += h->a + h->c - h->b; at += sizeof(struct pk#); } return s; }
+== str_find | | el=u8+ptr pl=arglen ac=sentinel+walk ct=ifs ca=lib id=search+parser | nonull
+sig: z:u8; u8 -> u64
+u64 @(const u8 *s, u8 c) { const char *q = strchr((const char *)s, c); «if (!q) return 0;¦» return strlen(q + (*q != 0)); }
+== name_set | N:12,24 | el=u8+u32 pl=nested+field ac=sentinel ct=straight ca=lib id=strbuild+token | unterminated
+sig: p:u8*($N+4)!who; z:u8 -> u64
+struct who# { struct { u8 text[$N]; } name; u8 kind, pad[3]; };
+--
+u64 @(struct who# *w, const u8 *s) { strncpy((char *)w->name.text, (const char *)s, $N); «w->name.text[$N - 1] = 0;¦» w->kind = 1; return strlen((const char *)w->name.text); }
+== tab_grow | T:u32,u64,f32 | el=$T+ptr pl=heap ac=index+end ct=for+ifs ca=lib+noret id=alloc+hash | sizeoverflow¦nonull
+sig: u32; $T -> $A
+$A @(u32 n, $T x) { if (n == 0) return 0; $T *t = calloc(«n, sizeof($T)¦1, n * (u32)sizeof($T)¦n, sizeof($T)»); «if (!t) abort();¦if (!t) abort();¦» t[n - 1] = x; $A s = 0; for (u32 i = n > 4 ? n - 4 : 0; i < n; i++) s += t[i]; free(t); return s; }
+== sort_calls | N:5,9 | el=i32+ptr pl=local+argfix ac=index ct=for+nest ca=fnptr+own+lib id=sort | offbyone
+sig: p:i32*$N; bool -> i32
+sig up_@: i32; i32 -> bool
+sig dn_@: i32; i32 -> bool
+static bool up_@(i32 a, i32 b) { return a > b; } static bool dn_@(i32 a, i32 b) { return a < b; }
+i32 @(const i32 *a, bool d) { i32 t[$N]; bool (*f)(i32, i32) = d ? dn_@ : up_@; memcpy(t, a, sizeof t); for (u32 i = 0; i < $N; i++) for (u32 j = 0; j + 1 < $N «¦+ 1» - i; j++) if (f(t[j], t[j + 1])) { i32 x = t[j]; t[j] = t[j + 1]; t[j + 1] = x; } return t[$N / 2]; }
+== chain_calls | | el=u32+struct pl=nested+field ac=offset ct=rec+tail+ifs ca=own id=state+numtext | endless
+sig: p:u32*3!ctr; u32 -> u32
+sig ev_@: p:u32*3!ctr; u32 -> u32
+sig od_@: p:u32*3!ctr; u32 -> u32
+struct ctr# { struct { u32 a, b; } n; u32 z; };
+--
+static u32 od_@(struct ctr# *c, u32 k); __attribute__((noinline)) static u32 ev_@(struct ctr# *c, u32 k) { if (k == 0) return c->n.a; c->n.a++; return od_@(c, k - 1); }
+__attribute__((noinline)) static u32 od_@(struct ctr# *c, u32 k) { if (k == 0) return c->n.b; c->n.b++; return ev_@(c, k «- 1¦+ 1»); }
+u32 @(struct ctr# *c, u32 k) { c->z = k; return ev_@(c, k & 63); }
+== rot_var | T:u32,u64 | el=$T+u8 pl=arglen ac=index ct=for ca=none id=hash+checksum | shift
+sig: p:$T@1; u32; u32 -> $T
+$T @(const $T *a, u32 n, u32 k) { $T h = 7; k &= $W - 1; for (u32 i = 0; i < n; i++) { $T x = h ^ a[i]; h = x >> k | x << «(-k & ($W - 1))¦($W - k)»; h += ~a[i] ^ x; } return h; }
+== scale_q | N:16,40 | el=i32+f64+u8 pl=arglen+const ac=clamp+index ct=for+short ca=none id=filter | nocheck
+sig: p:i32@1; u32; f64 -> i32
+static const i8 gain#[$N] = { -3, -2, -1, 0, 1, 2, 3, 4, 5 };
+--
+i32 @(const i32 *a, u32 n, f64 k) { f64 s = 0; for (u32 i = 0; i < n; i++) { f64 t = a[i] * k; if (t > $N - 1) t = $N - 1; «if (!(t > 0)) t = 0;¦if (t != t) t = 0;» i32 q = (i32)t; s += (f64)gain#[q] * a[i]; } if (!(s > -1e9 && s < 1e9)) return 0; return (i32)s; }
+== bit_scan | T:u32,u64 | el=$T+i32+u8 pl=arglen+local ac=table2+index ct=while+nest+for ca=none id=bitmap+search | offbyone¦shift
+sig: p:$T@1; u32 -> u32
+u32 @(const $T *w, u32 n) { u8 top[$W«¦- 1»] = { 0 }; u32 s = 0; for (u32 i = 0; i < n; i++) { $T x = w[i]; while (x) { u32 k = (u32)__builtin_ctzl(x); top[k]++; x &= x - 1; } u32 z = w[i] ? (u32)__builtin_clzl(w[i]) - (64 - $W) : «$W - 1¦$W - 1¦$W»; s += (u32)(w[i] << z >> ($W - 4)) + (u32)__builtin_clrsb((i32)w[i]); } for (u32 i = 0; i < $W; i++) s = s * 3 + top[i«¦ < $W - 1 ? i : 0»]; return s; }
+== acc_sub | | el=i32+i64 pl=arglen+field ac=index+stride ct=for ca=none id=bignum+matrix | offbyone
+sig: p:i32@2; p:i32@2; u32; p:u64*2!acc -> i64
+struct acc# { i64 s; u64 u; };
+--
+i64 @(const i32 *a, const i32 *b, u32 n, struct acc# *o) { u64 s = (u64)o->s, u = o->u; for (u32 i = 0; i + 1 «<¦<=» n; i += 2) { s -= (u64)((i64)a[i] * b[i]); u -= (u64)(u32)a[i + 1] * (u32)b[i + 1]; } o->s = (i64)s; o->u = u; return (i64)(s ^ u); }
+== wide_sub | N:2,3 | el=u64 pl=argfix ac=index ct=for+ifs ca=none id=bignum | divzero
+sig: p:u64*$N; p:u64*$N -> u64
+u64 @(u64 *a, const u64 *b) { unsigned __int128 x = (unsigned __int128)a[1] << 64 | a[0], y = (unsigned __int128)b[1] << 64 | b[0]; x -= y; a[0] = (u64)x; a[1] = (u64)(x >> 64); «if (b[0] == 0) return a[0];¦» return a[1] % b[0] + a[0] / b[0]; }
+== vec_clip | T:u8,i8,i16,u16,i32,f32 | el=$T pl=arglen ac=walk ct=while ca=none id=filter | offbyone
+sig: p:$T@1; i64; $T; $T -> void
+void @($T *p, i64 n, $T lo, $T hi) { $T *e = p + (n > 0 ? n : 0); while (p «<¦<=» e) { $T x = *p; *p++ = x < lo ? lo : x > hi ? hi : x; } }
+== tls_hist | N:8,24 | el=u32+u8 pl=global+arglen ac=index+table2 ct=for ca=none id=filter+state | nocheck
+sig: p:u8@1; u32 -> u32
+static __thread u32 th#[$N];
+--
+u32 @(const u8 *p, u32 n) { u32 m = 0; for (u32 i = 0; i < n; i++) { __builtin_prefetch(p + i + 64); u32 k = p[i] «% $N¦% ($N + 2)»; if (++th#[k] > m) m = th#[k]; } return m; }
+== seq_read | T:u32,u64 | el=$T+struct pl=global+field ac=offset ct=do+while ca=unknown id=state+ring | endless fl=v82+noat
+sig: p:u64*2!out -> bool
+struct sq# { u32 seq; $T a, b; }; struct sq# sq#v; struct out# { u64 a, b; };
+--
+bool @(struct out# *o) { u32 k = 0, s; do { s = __atomic_load_n(&sq#v.seq, __ATOMIC_ACQUIRE); «if (k++ > 64) return 0;¦» o->a = sq#v.a; o->b = sq#v.b; __atomic_thread_fence(__ATOMIC_ACQUIRE); } while (s & 1 || __atomic_load_n(&sq#v.seq, __ATOMIC_RELAXED) != s); __atomic_fetch_add(&sq#v.seq, 2, __ATOMIC_RELEASE); return 1; }
+== count_up | T:u8,u16,u32,u64 N:4,6 | el=$T pl=global ac=index ct=ifs ca=none id=alloc+hash | nocheck fl=v82+noat
+sig: u32; $T -> $T
+$T rc#[$N];
+--
+$T @(u32 i, $T by) { «if (i >= $N) return 0;¦» $T old = __atomic_fetch_add(&rc#[i], by, __ATOMIC_SEQ_CST), want = 0; if (old == 0) __atomic_compare_exchange_n(&rc#[i], &want, 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); return old + __atomic_exchange_n(&rc#[0], 0, __ATOMIC_RELAXED); }
+== trap_if | N:8,12 T:i16,i64,f32 | el=$T pl=global ac=clamp ct=ifs ca=noret id=parser+state | nocheck
+sig: i32; $T -> $T
+$T cell#[$N];
+--
+$T @(i32 i, $T x) { i32 j = i < 0 ? 0 : «i >= $N ? $N - 1 : ¦»i; if (j < 0) __builtin_trap(); $T o = cell#[j]; cell#[j] = o > x ? o : x; return o; }
+== vm_run | N:8,16 | el=u8+u32 pl=arglen+local ac=index+mask+walk ct=switchl+while+exit ca=none id=state+parser+token | nocheck¦divzero
+sig: p:u8@1; u32; u32 -> u32
+u32 @(const u8 *c, u32 n, u32 x) { u32 st[$N] = { 0 }, sp = 0, i = 0; for (u32 fuel = 0; i < n && fuel < 10000; fuel++) switch (c[i++]) { case 0: return x; case 1: if (sp >= $N) return 1; st[sp++] = x; break; case 2: «if (sp == 0) return 2;¦» x = st[--sp]; break; case 3: x += 1; break; case 4: x = x * 3; break; case 5: x = ~x; break; case 6: if (i >= n) return 3; x ^= c[i++]; break; case 7: x = x >> 1 | x << 31; break; case 8: if (i >= n) return 3; if (x & 1) i += c[i]; else i++; break; case 9: if (sp) x += st[sp - 1]; break; case 10: x -= 7; break; case 11: «if (sp && st[0]) x /= st[0];¦if (sp && st[0]) x /= st[0];¦if (sp) x /= st[0];» break; case 12: i = 0; break; case 13: x = __builtin_bswap32(x); break; default: return 4; } return x; }
+== key_code | | el=u32+u8+enum pl=argfix ac=offset ct=switchl+tail ca=unknown+own id=token+search | offbyone
+sig: p:u8*8; u32 -> u32
+sig ow_@: u32 -> u32
+static __attribute__((noinline)) u32 ow_@(u32 x) { return x * 31 + 9; }
+u32 @(u8 *o, u32 k) { switch (k) { case 0: return ext_get(1); case 1: o[0] = 1; return ow_@(4); case 2: return ext_get(k + 9); case 3: o[1] = 2; o[2] = 9; return 5; case 4: return ow_@(o[3]); case 5: ext_put(4); return 8; case 6: o[4]++; return o[4]; case 7: return ow_@(ext_get(3)); case 8: o[5] ^= 3; return 77; case 9: return o[6] * 5u; case 10: ext_put(o[7]); return 3; case 11: o[«7¦8»] = 4; return ext_get(4); case 12: return ow_@(12) + 5; case 13: return 6; case 14: o[0] = o[1]; return 9; case 15: ext_put(k); ext_put(2); return k; default: return 0; } }
+== range_f | T:f32,f64 | el=$T pl=arglen+field ac=index ct=for+short ca=none id=filter+search | nocheck
+sig: p:$T@1; u32; p:$T*3!lim -> u32
+struct lim# { $T lo, hi, k; };
+--
+u32 @(const $T *a, u32 n, struct lim# *l) { u32 c = 0, at = 0; for (u32 i = 0; i < n; i++) { $T y = -(a[i] * l->k); if (y > l->lo && y < l->hi) { c++; at = i; } } l->k = «n ? a[at] : 0¦a[at]»; return c; }
+== abs_sum | T:i8,i16,i32,i64 | el=$T pl=arglen ac=index ct=for ca=none id=filter+runlen | offbyone
+sig: p:$T@1; u32 -> u64
+u64 @(const $T *a, u32 n) { u64 s = 0, m = 0; for (u32 i = 0; i «<¦<=» n; i++) { i64 v = a[i]; u64 b = v < 0 ? 0 - (u64)v : (u64)v; s += b; if (b > m) m = b; } return s ^ m; }

@@ -13,8 +13,8 @@ def bot (u : Fn) (s0 : State) : BitVec 64 := bottom s0.sp u.sig.depth
 
 def CellOk (u : Fn) (ρ : Env) (s0 s : State) (c : Cell) (rbase : Nat → BitVec 64 := fun _ => 0#64) : Prop :=
   (∃ v : BitVec 64, RVok ρ s0 (bot u s0) c.rv v rbase ∧
-    ∀ i, i < bytesOf c.wd → s.mem (bot u s0 + BitVec.ofNat 64 (c.off + i)) = some (byteOf v i)) ∧
-  c.off + bytesOf c.wd ≤ u.sig.depth ∧ apart c.off (bytesOf c.wd) u.lo u.size = true
+    ∀ i, i < c.wd.bytes → s.mem (bot u s0 + BitVec.ofNat 64 (c.off + i)) = some (byteOf v i)) ∧
+  c.off + c.wd.bytes ≤ u.sig.depth ∧ apart c.off c.wd.bytes u.lo u.size = true
 
 structure Core (u : Fn) (ρ : Env) (s0 : State) (st : St) (s : State) (rbase : Nat → BitVec 64 := fun _ => 0#64) : Prop where
   regs : RegsOk ρ s0 (bot u s0) st.regs s rbase
@@ -354,10 +354,17 @@ theorem map_ok {f : Prog → Prog} {r : Res} {p : Prog} (h : r.map f = .ok p) : 
   | ok q => cases h; exact ⟨q, rfl, rfl⟩
   | error e => cases h
 
-theorem commit_ok {u : Fn} {s0 : State} {rbase : Nat → BitVec 64} {ρ : Env} {st : St} {m : Mem} {s s' : State} {v : VI} {k : St → Res} {p : Prog}
+theorem Agree.put (n : Nat) (ρ : Env) (v : Val) : Agree n (ρ.set n v) ρ := by
+  intro i hi
+  have : Nat.beq i n = false := Bool.eq_false_iff.2 fun c => by
+    have := Nat.eq_of_beq_eq_true c
+    omega
+  simp [Env.set, this]
+
+theorem commit_grow {u : Fn} {s0 : State} {rbase : Nat → BitVec 64} {ρ : Env} {st : St} {m : Mem} {s s' : State} {v : VI} {k : St → Res} {p : Prog}
     (h : commit st v k = .ok p) (hr : Rel u s0 ρ st m s rbase)
     (H : ∀ ρ', Agree st.n ρ' ρ → ∃ nz, s' = wrt s v (v.r.ev ρ' v.w) nz ∧ FlOk ρ' s v nz) :
-    ∃ st' ρ' p', k st' = .ok p' ∧ Rel u s0 ρ' st' m s' rbase ∧ ∀ {rw : Width} (C : Calls) (F : Blocks rw) (m : Mem),
+    ∃ st' ρ' p', k st' = .ok p' ∧ Rel u s0 ρ' st' m s' rbase ∧ (Agree st.n ρ' ρ ∧ st.n ≤ st'.n) ∧ ∀ {rw : Width} (C : Calls) (F : Blocks rw) (m : Mem),
       p.run C F st.n ρ m = p'.run C F st'.n ρ' m := by
   have hmem : s'.mem = s.mem := by
     obtain ⟨nz, rfl, _⟩ := H ρ (Agree.refl _ _)
@@ -371,7 +378,7 @@ theorem commit_ok {u : Fn} {s0 : State} {rbase : Nat → BitVec 64} {ρ : Env} {
   unfold commit at h
   split at h
   · rename_i hc
-    refine ⟨_, ρ, p, h, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, fun _ _ _ => rfl⟩
+    refine ⟨_, ρ, p, h, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, ⟨Agree.refl _ _, Nat.le_refl _⟩, fun _ _ _ => rfl⟩
     have hcore := hr.core ρ' hρ
     obtain ⟨nz, h1, h2⟩ := H ρ' hρ
     refine hcore.of_same ?_ ?_ (hcore.vec.keep hvr fun _ => ⟨rfl, id, fun _ => id⟩) (hsp.trans hcore.sp) hcore.spLe hmem rfl
@@ -388,7 +395,7 @@ theorem commit_ok {u : Fn} {s0 : State} {rbase : Nat → BitVec 64} {ρ : Env} {
   · dsimp only at h
     split at h
     · rename_i e he
-      refine ⟨_, ρ, p, h, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, fun _ _ _ => rfl⟩
+      refine ⟨_, ρ, p, h, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, ⟨Agree.refl _ _, Nat.le_refl _⟩, fun _ _ _ => rfl⟩
       have hcore := hr.core ρ' hρ
       obtain ⟨nz, h1, h2⟩ := H ρ' hρ
       have hat : e.atom v.w = true ∧ v.r.ev ρ' v.w = e.ev ρ' v.w := by
@@ -410,7 +417,7 @@ theorem commit_ok {u : Fn} {s0 : State} {rbase : Nat → BitVec 64} {ρ : Env} {
       · rw [h1]
         exact ruleFlags hcore.fl h2 _ (fun _ => hat.2.symm)
     · obtain ⟨q, hq, rfl⟩ := map_ok h
-      refine ⟨_, ρ.set st.n (Val.mk v.w (v.r.ev ρ v.w)), q, hq, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, fun C F m => ?_⟩
+      refine ⟨_, ρ.set st.n (Val.mk v.w (v.r.ev ρ v.w)), q, hq, ⟨fun ρ' hρ => ?_, hr.zone.of_mem hmem⟩, ⟨Agree.put _ _ _, Nat.le_succ _⟩, fun C F m => ?_⟩
       · obtain ⟨hag, hn⟩ := Agree.set hρ
         have hcore := hr.core ρ' hag
         obtain ⟨nz, h1, h2⟩ := H ρ' hag
@@ -452,6 +459,14 @@ theorem commit_ok {u : Fn} {s0 : State} {rbase : Nat → BitVec 64} {ρ : Env} {
           · exact ruleFlags hcore.fl h2 _ (fun c => absurd c hl)
       · show q.run C F (st.n + 1) (ρ.set st.n (Val.mk v.w ((v.r.simp v.w).ev ρ v.w))) m = _
         rw [rhsSimp_ev]
+
+theorem commit_ok {u : Fn} {s0 : State} {rbase : Nat → BitVec 64} {ρ : Env} {st : St} {m : Mem} {s s' : State} {v : VI} {k : St → Res} {p : Prog}
+    (h : commit st v k = .ok p) (hr : Rel u s0 ρ st m s rbase)
+    (H : ∀ ρ', Agree st.n ρ' ρ → ∃ nz, s' = wrt s v (v.r.ev ρ' v.w) nz ∧ FlOk ρ' s v nz) :
+    ∃ st' ρ' p', k st' = .ok p' ∧ Rel u s0 ρ' st' m s' rbase ∧ ∀ {rw : Width} (C : Calls) (F : Blocks rw) (m : Mem),
+      p.run C F st.n ρ m = p'.run C F st'.n ρ' m := by
+  obtain ⟨st', ρ', p', h1, h2, _, h3⟩ := commit_grow h hr H
+  exact ⟨st', ρ', p', h1, h2, h3⟩
 
 def isRo : RV → Bool
   | .roPage .. => true

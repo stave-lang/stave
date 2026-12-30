@@ -1,11 +1,14 @@
 import os, struct, zlib
 
+import border, source
+
 ABS64, ABS32 = 257, 258
 COMPRESSED = 0x800
 SUBPROGRAM, PARAM, MORE = 0x2e, 0x05, 0x18
 BASE, POINTER, REFERENCE, RVALUE, STRUCT, UNION, CLASS, ARRAY, ENUM = 0x24, 0x0f, 0x10, 0x42, 0x13, 0x17, 0x02, 0x01, 0x04
 SAME = {0x16, 0x26, 0x35, 0x37, 0x47}
 NAME, SIZE, STMT, LOW, COMP_DIR, ORIGIN, ENCODING, SPEC, TYPE, LINKAGE, OFFSETS, ADDRS = 0x03, 0x0b, 0x10, 0x11, 0x1b, 0x31, 0x3e, 0x47, 0x49, 0x6e, 0x72, 0x73
+CONVENTION = 0x36
 SIGNED, UNSIGNED = {5, 6, 0x0d}, {2, 7, 8, 0x10}
 FLOAT = 4
 
@@ -65,13 +68,14 @@ def text_at(data, at):
 
 
 class Debug:
-    def __init__(self, elf):
-        self.elf, self.sections = elf, {}
+    def __init__(self, elf, root=None):
+        self.elf, self.root, self.given, self.leans, self.sections = elf, root, set(), {}, {}
         for i, s in enumerate(elf.sec):
             name = elf.section(i)
             if name.startswith('.debug_') and s[1] != 8 and name not in self.sections:
                 self.sections[name] = self.load(i, s)
-        self.functions, self.rows, self.trouble = {}, {}, ''
+        self.functions, self.rows, self.trouble, self.frames = {}, {}, '', {}
+        self.inlined, self.values, self.known, self.sums, self.folders, self.texts = {}, {}, {t[0] for t in elf.syms if t[0]}, {}, set(), {}
         if '.debug_info' in self.sections:
             try:
                 self.info()
@@ -148,7 +152,9 @@ class Debug:
             return bool(r.num(1))
         if form == 0x0d:
             return r.sleb()
-        if form in (0x0f, 0x22, 0x23):
+        if form == 0x22:
+            return 'loc', r.uleb()
+        if form in (0x0f, 0x23):
             return r.uleb()
         if form in (0x18, 0x09):
             return r.take(r.uleb())
@@ -179,7 +185,7 @@ class Debug:
 
     def info(self):
         data, at = self.part('.debug_info'), 0
-        self.dies, found = {}, []
+        self.dies, found, inner = {}, [], []
         while at < len(data):
             r = Reader(data, at)
             size, off = r.length()
@@ -210,15 +216,26 @@ class Debug:
                 for a, v in raw:
                     if a == OFFSETS:
                         u['offsets'] = v
+                    if a == 0x8c:
+                        u['lists'] = v
                     if a == ADDRS:
                         u['addrs'] = v
                 keep = {a: v for a, v in raw}
                 keep['u'], keep['tag'], keep['kids'] = u, tag, []
                 self.dies[here] = keep
+                if tag == 0x11 and COMP_DIR in keep:
+                    self.folders.add(self.far(keep[COMP_DIR], u))
+                if tag not in (PARAM, 0x34, 0x0d) and NAME in keep:
+                    self.known.add(self.far(keep[NAME], u))
+                if tag == 0x28 and NAME in keep:
+                    name, v = self.far(keep[NAME], u), keep.get(0x1c)
+                    self.values[name] = v if isinstance(v, int) and self.values.get(name, v) == v else None
                 if above:
                     self.dies[above[-1]]['kids'].append(here)
                 if tag == SUBPROGRAM and LOW in keep:
                     found.append(here)
+                if tag == 0x1d and LOW in keep and 0x59 in keep:
+                    inner.append(here)
                 if kids:
                     above.append(here)
                 elif not above:
@@ -229,6 +246,13 @@ class Debug:
             where = self.far(d[LOW], d['u'])
             if where:
                 self.functions[where] = self.signature(d)
+                self.frames[where] = border.frame(self, d)
+        for here in inner:
+            d = self.dies[here]
+            where = self.far(d[LOW], d['u'])
+            if where and isinstance(d.get(0x12), int):
+                for at in range(where[1], where[1] + d[0x12], 4):
+                    self.inlined[where[0], at] = d[0x59]
         del self.dies
 
     def get(self, d, a):
@@ -239,6 +263,95 @@ class Debug:
             d = self.dies.get(d.get(ORIGIN, d.get(SPEC)))
             seen += 1
         return None
+
+    def places(self, d):
+        v, u = d.get(0x02), d['u']
+        if isinstance(v, tuple) and v[0] == 'loc':
+            base = u.get('lists', 12)
+            v = base + Reader(self.part('.debug_loclists'), base + v[1] * u['off']).num(u['off'])
+        if isinstance(v, bytes):
+            return [v]
+        if not isinstance(v, int) or isinstance(v, bool):
+            return []
+        out = []
+        if u['version'] < 5:
+            r = Reader(self.part('.debug_loc'), v)
+            while (a := (r.num(u['addr']), r.num(u['addr']))) != (0, 0):
+                if a[0] != 2 ** (8 * u['addr']) - 1:
+                    out.append(r.take(r.num(2)))
+            return out
+        r = Reader(self.part('.debug_loclists'), v)
+        while kind := r.num(1):
+            if kind in (1, 2, 3):
+                r.uleb(), kind > 1 and r.uleb()
+            elif kind == 4:
+                r.uleb(), r.uleb()
+            elif kind in (6, 7, 8):
+                r.num(u['addr']), kind > 6 and (r.num(u['addr']) if kind == 7 else r.uleb())
+            elif kind != 5:
+                raise Bad(f'location list entry {kind} is not known')
+            if kind in (2, 3, 4, 5, 7, 8):
+                out.append(r.take(r.uleb()))
+        return out
+
+    def producer(self, d):
+        return next((str(self.far(u.get(0x25, ''), u['u'])) for at, u in self.dies.items() if at >= d['u']['start'] and u['tag'] == 0x11), '')
+
+    def calls(self, section, value, n):
+        rel = self.elf.relocs.get(section, {})
+        return [(i, self.elf.syms[rel[value + 4 * i][1]][0]) for i in range(n) if value + 4 * i in rel and rel[value + 4 * i][0] == 283]
+
+    def touched(self, section, value, n):
+        elf = self.elf
+        code = {(t[2], t[3]): t[4] for t in elf.syms if t[1] == 2 and t[4]}
+
+        def aim(section, at):
+            r, w = elf.relocs.get(section, {}).get(at), int.from_bytes(elf.data(section, at, 4), 'little')
+            if r:
+                return (elf.syms[r[1]][2], elf.syms[r[1]][3] + r[2]) if r[0] in (282, 283) else None
+            return section, at + 4 * ((w & 0x3ffffff ^ 0x2000000) - 0x2000000)
+
+        def below(place):
+            seen, todo, out = set(), [place], 0
+            while todo:
+                p = todo.pop()
+                if p in seen:
+                    continue
+                seen.add(p)
+                if p not in code:
+                    return border.CALLED
+                for at in range(p[1], p[1] + code[p], 4):
+                    w = int.from_bytes(elf.data(p[0], at, 4), 'little')
+                    if w >> 25 == 0b1101011 and w >> 21 & 15 != 2:
+                        return border.CALLED
+                    if w >> 26 == 0b100101 or w >> 26 == 0b000101 and not p[1] <= at + 4 * ((w & 0x3ffffff ^ 0x2000000) - 0x2000000) < p[1] + code[p] or w >> 26 == 0b000101 and at in elf.relocs.get(p[0], {}):
+                        todo.append(aim(p[0], at))
+                    elif (g := border.goes(w, 0)) and any(not p[1] <= at + 4 * t < p[1] + code[p] for t in g[0]):
+                        return border.CALLED
+                    else:
+                        out |= border.writes(w)
+            return out | border.VEILED
+        out = {}
+        for i in range(n):
+            if int.from_bytes(elf.data(section, value + 4 * i, 4), 'little') >> 26 == 0b100101:
+                out[i] = below(aim(section, value + 4 * i))
+        return out
+
+    def source(self, path):
+        if path not in self.texts:
+            full = path if os.path.isabs(path) or len(self.folders) != 1 else os.path.join(*self.folders, path)
+            text = source.load(full, self.sums.get(path), self.elf.path) if os.path.isabs(full) else None
+            if text is None and (full := self.moved(path)):
+                text = source.load(full, self.sums.get(path))
+                self.given |= {path} if text else set()
+            self.texts[path] = text
+        return self.texts[path]
+
+    def moved(self, path):
+        if not self.root or len(self.folders) != 1:
+            return None
+        rel = os.path.relpath(path, *self.folders) if os.path.isabs(path) else os.path.normpath(path)
+        return None if rel.split(os.sep)[0] in ('..', '.') else os.path.join(self.root, rel)
 
     def kids(self, d):
         seen = 0
@@ -253,7 +366,79 @@ class Debug:
     def signature(self, d):
         kids = self.kids(d)
         args = [('...' if k['tag'] == MORE else self.type(self.get(k, TYPE))) for k in kids]
-        return {self.get(d, NAME), self.get(d, LINKAGE)} - {None}, args, self.type(self.get(d, TYPE))
+        return {self.get(d, NAME), self.get(d, LINKAGE)} - {None}, args, self.type(self.get(d, TYPE)), self.kept(d, kids)
+
+    def kept(self, d, kids):
+        rule, start = self.get(d, CONVENTION), self.far(d[LOW], d['u'])
+        if rule in (None, 1) and self.producer(d).startswith('GNU '):
+            return True
+        first = self.dies.get(d.get(ORIGIN, d.get(SPEC)))
+        same = first is None or [self.get(k, NAME) for k in self.kids(first)] == [self.get(k, NAME) for k in kids]
+        return rule not in (None, 1), [self.arrives(k, start) for k in kids if k['tag'] == PARAM] if same else []
+
+    def arrives(self, k, start):
+        try:
+            return self.entry(k, start)
+        except (Bad, ValueError, IndexError, KeyError, struct.error):
+            return None
+
+    def entry(self, k, start):
+        v, u = k.get(0x02), k['u']
+        if isinstance(v, tuple) and v[0] == 'loc':
+            at = u.get('lists', 12)
+            v = at + Reader(self.part('.debug_loclists'), at + v[1] * u['off']).num(u['off'])
+        if isinstance(v, int) and not isinstance(v, bool):
+            v = self.first(v, u, start)
+        if not isinstance(v, bytes) or not v:
+            return None
+        if v[0] == 0x91 or v[0] == 0x8f:
+            return 'frame'
+        if len(v) == 1 and 0x50 <= v[0] < 0x6f:
+            return 'x', v[0] - 0x50
+        r = Reader(v, 1)
+        n = r.uleb() - 64 if v[0] == 0x90 else -1
+        return ('d', n) if 0 <= n < 32 and r.at == len(v) else None
+
+    def first(self, at, u, start):
+        top = next((d for a, d in self.dies.items() if a >= u['start'] and d['tag'] == 0x11), {})
+        base, low = self.far(top[LOW], u) if LOW in top else None, None
+        name, size = '.debug_loc' if u['version'] < 5 else '.debug_loclists', u['addr']
+        r = Reader(self.part(name), at)
+
+        def fixed():
+            return self.place(name, r.at, r.num(size))
+
+        def far():
+            return self.far(('addr', r.uleb()), u)
+
+        def near(n):
+            return base and (base[0], base[1] + n)
+        if u['version'] < 5:
+            while True:
+                at, a, b = r.at, r.num(size), r.num(size)
+                if a == 2 ** (8 * size) - 1:
+                    base = self.place(name, at + size, b)
+                elif (a, b) == (0, 0) and at not in self.sections[name][1]:
+                    return None
+                else:
+                    low = self.place(name, at, a) if at in self.sections[name][1] or base is None else near(a)
+                    return r.take(r.num(2)) if low == start else None
+        while kind := r.num(1):
+            if kind == 1:
+                base = far()
+            elif kind == 6:
+                base = fixed()
+            elif kind in (2, 3):
+                low, _ = far(), r.uleb()
+            elif kind == 4:
+                low, _ = near(r.uleb()), r.uleb()
+            elif kind in (7, 8):
+                low, _ = fixed(), r.num(size) if kind == 7 else r.uleb()
+            else:
+                return None
+            if kind not in (1, 6):
+                return r.take(r.uleb()) if low == start else None
+        return None
 
     def type(self, at):
         for _ in range(32):
@@ -306,7 +491,7 @@ class Debug:
         for l in self.rows.values():
             l.sort(key=lambda x: x[0])
 
-    def names(self, r, off):
+    def names(self, r, off, dirs=()):
         form, out = [], []
         for _ in range(r.num(1)):
             form.append((r.uleb(), r.uleb()))
@@ -314,7 +499,11 @@ class Debug:
         for _ in range(r.uleb()):
             row = {a: self.value(r, f, None, u) for a, f in form}
             v = row.get(1, '')
-            out.append((v if isinstance(v, str) else '', row.get(2, 0)))
+            v = v if isinstance(v, str) else ''
+            here = os.path.join(dirs[row.get(2, 0)], v) if row.get(2, 0) < len(dirs) else v
+            if isinstance(row.get(5), bytes):
+                self.sums[here] = row[5]
+            out.append(here)
         return out
 
     def program(self, r, off, end):
@@ -332,21 +521,20 @@ class Debug:
         base, span, first = r.sint(1), r.num(1), r.num(1)
         lens = [0] + [r.num(1) for _ in range(first - 1)]
         if version > 4:
-            self.names(r, off)
-            files = [n for n, _ in self.names(r, off)]
+            files = self.names(r, off, self.names(r, off))
         else:
-            while r.text():
-                pass
-            files = ['']
+            dirs, files = [''], ['']
             while name := r.text():
-                r.uleb(), r.uleb(), r.uleb()
-                files.append(name)
+                dirs.append(name)
+            while name := r.text():
+                k, _, _ = r.uleb(), r.uleb(), r.uleb()
+                files.append(os.path.join(dirs[k], name) if k < len(dirs) else name)
         r.at = start
-        section, addr, file, line, run = None, 0, 1, 1, []
+        section, addr, file, line, run, col = None, 0, 1, 1, [], 0
 
         def put():
-            name = os.path.basename(files[file]) if 0 <= file < len(files) else ''
-            run.append((addr, name, line))
+            path = files[file] if 0 <= file < len(files) else ''
+            run.append((addr, os.path.basename(path), line, path, col))
         while r.at < end:
             op = r.num(1)
             if op >= first:
@@ -359,8 +547,8 @@ class Debug:
                 sub = r.num(1)
                 if sub == 1:
                     if section is not None:
-                        self.rows.setdefault(section, []).extend([*run, (addr, None, 0)])
-                    section, addr, file, line, run = None, 0, 1, 1, []
+                        self.rows.setdefault(section, []).extend([*run, (addr, None, 0, '', 0)])
+                    section, addr, file, line, run, col = None, 0, 1, 1, [], 0
                 elif sub == 2:
                     at = r.at
                     section, addr = self.place('.debug_line', at, r.num(size - 1)) or (None, 0)
@@ -375,6 +563,8 @@ class Debug:
                 line += r.sleb()
             elif op == 4:
                 file = r.uleb()
+            elif op == 5:
+                col = r.uleb()
             elif op == 8:
                 addr += (255 - first) // span * least
             elif op == 9:
@@ -383,8 +573,8 @@ class Debug:
                 for _ in range(lens[op]):
                     r.uleb()
 
-    def line(self, section, at):
-        rows, lo, hi = self.rows.get(section, []), 0, 0
+    def row(self, section, at):
+        rows, lo = self.rows.get(section, []), 0
         hi = len(rows)
         while lo < hi:
             mid = (lo + hi) // 2
@@ -395,6 +585,14 @@ class Debug:
         same = lo - 1
         while same >= 0 and rows[same][1] is None and same > 0 and rows[same - 1][0] == rows[same][0] and rows[same - 1][1] is not None:
             same -= 1
-        if same < 0 or not rows[same][1] or rows[same][2] < 1:
-            return ''
-        return f'{rows[same][1]}:{rows[same][2]}'
+        return rows[same] if same >= 0 and rows[same][1] else None
+
+    def position(self, section, at):
+        r = self.row(section, at)
+        return (r[3], r[2], r[4]) if r and r[2] > 0 else ('', 0, 0)
+
+    def line(self, section, at):
+        r = self.row(section, at)
+        if r and r[2] < 1 and (section, at) in self.inlined:
+            return f'{r[1]}:{self.inlined[section, at]}'
+        return f'{r[1]}:{r[2]}' if r and r[2] > 0 else ''

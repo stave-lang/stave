@@ -1523,7 +1523,7 @@ model, a Lean function on 32 and 64 bit words. The model is printed as Stave, th
 theorem each join the old bytes to the model and the model to that IR.
 
 ```
-cd formal; lake build A64Stave A64Safe a64print a64join a64safe a64outside
+cd formal; lake build A64Stave A64Safe a64print a64join a64safe a64outside a64var a64need a64pass a64ub
 python3 A64Stave/chain.py OLD.o f g --sigs functions.json --out DIR --stave STAVE --std STD_DIR
 ```
 
@@ -1539,11 +1539,37 @@ the compiler made from another one (`f.isra.0`, `f.part.0`) gets the result type
   read of a byte nobody wrote, loop without end) or that hides what Stave traps (divisor 0, `MIN / -1`, shift amount not below the width, `brk`),
   with a proof for all inputs, an input that shows it, or `unknown`. Two more rows speak about the borders between local arrays, which are not in the binary and are guessed from the bytes that
   each index can reach and from the base registers. `crosses`: the index goes past a place where one array may end and the next begin. It is `proved` (the index stays in the bytes that the row
-  names) or `unknown`, with arguments that go past the border when some were found; never `input`, because right code can have the same instructions. `beside`: the index reaches a place that
+  names) or `unknown`, with arguments that go past the border when some were found; never `input`, because right code can have the same instructions.
+  With debug information the borders are the places of the variables, and a row says `border:debug`. The variable of an access is the one that its address starts from, not the one where it lands: `A64Stave/border.py` follows each address of the own
+  frame through registers and saved pointers, and `A64Stave/source.py` reads the source lines that the line table names. In a function with a local array, or with a variable whose address is taken, each access of the own frame needs such a start; a constant index past
+  the array, a place past the variable, a line that is not understood, a source file that is missing or newer than the object, or a start that is not known gives `crosses unknown`, or `border:base` in the row, and the function does not count as covered. An access that leaves its variable is `input`.
+  A row says `border:source` when only the C text confirms the variable, and `border:debug` when the debug information alone does. When the text is not in the folder that the object records, `--source-root DIR` names the folder that takes its place: the text must have the digest
+  that the object holds; for an object without a digest it is an assumption that this is its text, checked only by the names and lines of the function and its variables. Rows that rest on a text found that way say `source:given`.
+  Whether an address is taken is read from the C text. When the text is missing or not understood (an unknown macro, a line of another file, `alloca`, an object without a name), every variable in the frame counts as one whose address is taken, and without a text an access is accepted
+  only when no second variable can lie in the frame. When each address goes only to a called function that returns nothing or a number of at most 4 bytes, the place at the call is checked and the other accesses go to the variables by their names. A function that hands out an own address, or loads through one that is not known,
+  gets `border:base` unless the row `whole` is proved. A function that uses no frame beyond the saved registers needs none of this.
+  An array inside a struct or union that comes by value counts as an array. When two variables share one place, an access belongs to the variable that the statement of the access names. In optimised code the line table can give a load the line of the statement that uses the value, and two arrays can share
+  one base register, so an access that lands in a variable is accepted only when it is the only variable that an index or an address can leave, when the statement names exactly these bytes, or when each access of the text whose index can leave another array is found in the machine code, inside that array and under its own line.
+  A right function is lost when the compiler dropped such an access, for example the second load of `t[i] = x; u[i] = t[i];`.
+  The reader follows which local arrays a pointer variable can point into (`A64Stave/aims.py`), when the function never takes the address of the pointer, and it understands `memcpy`, `memmove` and `memset` of a constant length inside one array. A fixed place outside
+  every variable belongs to the compiler when the statement names no array with a free index; in code without optimization an access without a source line counts so only when every access to that place has the same position and size, and a fixed place of a variable counts only when the statement names this variable with a fixed place that covers the bytes. Not read there, so `crosses unknown`: a comparison, `&&`, `||`, `!` or `?:` in an index, an index that has the same value for all arguments (`(k & 1) & 2`), a constant or a step of it outside of 0 to 2^31-1, `6[a]`, a place counted from the address of another variable (`(&x)[1]`). Not read in any code: a macro that is defined twice, below `#if`, after its use or taken back by `#undef`, an enum name with two values in the object, a statement with a directive inside it, a struct read or written through a cast of an address, a part of a value without a name (`f(k).v[2]`). The debug information alone confirms an access only when no other variable of the frame lies in memory. A text with `optimize` in it does not count as code without optimization. An unrolled loop that cannot run, and one line of an inlined function that serves two arrays, stay `crosses unknown`. `beside`: the index reaches a place that
   other instructions use with a constant offset or begin at, or a store goes one element past what is ever read there, with the verdict `if_one_array`: for all inputs it stays in the bytes that the row names, and that is no error only if those bytes are one array. A row `end`
   that is `unknown` with arguments means that no end was found in 20,000 rounds and no state was seen twice; the loop may only be long. A row `callee` with an address of another function says whether a call from here reaches that listed
   place: `proved` for the arguments that are passed here, `input`, or `unknown`. Rows `hint` (`wrap`, `arrays`, `weak`, `fdiv`, `to_int`) are no verdict: the last two say what a float division by zero
   and a float to integer conversion out of range give. Neither traps.
+- `port.cover.tsv` has exactly one row for each function name of the objects, also for one that nothing could read: `verdict` (`proved`, `input`, `if_one_array`, `refused`, `unknown`), `covered` (`yes` or `no`), the names of all
+  assumptions, the places that are still open and the cause. `covered` is `yes` only when all places are proved for all inputs, or when an input has a theorem, and when each assumption is in the closed list of `A64Stave/verdict.py`.
+  A function whose rows are still open gets a second try: `a64outside DIR safe` looks for one plan for the whole function, and Lean checks the theorem `NAME.safe` (`A64Safe.Safe`): the run ends and returns (`A64Safe.SafeOr`: or the machine reaches the call of a function whose contract says that it never returns, with everything that this contract asks; the row names that function, and the theorem says nothing about what happens inside it), no access outside
+  the buffers, the own frame is read only where it was written, no divisor 0, no `MIN / -1`, no shift amount past the width. A Lean file that is late is cut into one file for each block. The column `silent` names open kinds that have no part in `covered`.
+- `--given FILE` reads contracts of functions that no object holds. An entry has a name, `args` and `ret` as in `--sigs`, and `contract`, sentences with `;` between them. The search reads only these: `never returns`, `any value`,
+  `touches nothing`, `reads n bytes`, `reads the text`, `reads the text, and one text for each %s`, `result r in -1 .. n`, `for r > 0 the first r bytes are written, nothing else`. A contract with another sentence, without types, or with a
+  pointer whose use nobody states is not taken, and the function stays an unknown callee, as without the file. `form` gives the record directly, as after `!NAME|`; its registers have to be those of `args`, and the row shows it. A record that no
+  function can meet (a result that does not fit its register, a place inside a buffer that may be empty) is not taken either: `Deal.can`, and `can_met` in `A64Run/KnowMeet.lean` proves that some answer meets each record that passes and frees nothing. The contracts of the C library and the atomics are never read from the file.
+  A theorem that uses such a contract has it as a hypothesis with the name `given:NAME`, and each row, also the one of a caller, names it and says its text. That the function keeps its contract is not proved; that each call
+  meets it is, and a call that does not is a row `contract`. The summary counts the functions that are covered with and without these contracts.
+  The entry `"*"` is a list of contracts for pointers to functions, by their type, and an entry `NAME` or `NAME*` with `holds` says that each word of a global object is null or a function with this contract.
+  A call through a register gets it only when the register holds exactly the argument, or a whole word loaded from the object by a function that writes no memory of others. The name is `pointer:TYPE` or `pointer:NAME`, and a function that rests on
+  it is a class of its own and not covered.
 - The search for an input counts its work in loop rounds, not in seconds, so the same request gives the same table on each machine. When the limit was reached, each `unknown` row says so.
 - `--all` takes the symbols that are marked as functions. A global label in a code section without that mark, as in hand-written assembly without `.type`, gets a row that refuses it.
 - A folder in place of `OLD.o` with `--all` means every function of every `.o` file in it. More than 500 functions are worked on in blocks (`--block`, 60 functions with their callees),
@@ -1552,8 +1578,13 @@ the compiler made from another one (`f.isra.0`, `f.part.0`) gets the result type
 - Functions with a pointer argument, or with a callee that is not in the given objects, have no Stave text and are counted as refused. When `a64outside` is built, `--safety` adds rows for them:
   `access` for each load and store through a pointer, and `outside`, `proved` only when Lean accepts a theorem that names what the caller has to keep. For that the length of a buffer
   is needed, which debug information does not have: write `{"ptr": "u32", "len": 1}` (argument 1 counts the elements) or `{"ptr": "u32", "count": 10}` into a copy of `port.sigs.json` and
-  give it with `--sigs`. These rows say nothing about divisions, shifts or the end of the run, so the row `model` stays and the function is never counted under all proved. A function that `a64safe`
+  give it with `--sigs`. `outside` alone says nothing about divisions, shifts or the end of the run. The row `whole` does (`NAME.settled`): the run ends and returns, nothing of that kind happens on the way, and the own frame is
+  read only where it was written. When Lean accepts neither `whole` nor `NAME.safe`, the row `model` stays and the function counts as refused in `port.summary.tsv`. A function that `a64safe`
   refuses for another reason goes to `a64outside` too; when both refuse, the row `model` has the reason of the second.
+- Two more programs work on what is still open. `a64need` looks at a function with a pointer whose length nobody gives. Its row `need` speaks about accesses only and never makes a function covered. The text of the need names each variable of the object that the function uses, with the size that the proof takes for it.
+  `a64pass` looks at a function that calls own functions, together with all of them: when Lean accepts `NAME.own`, the rows `outside` and `whole` of this theorem take the place of the open ones. A proved caller counts as `unknown`
+  as long as a function below it has an open place that the theorem does not settle, for example the border between two local arrays.
+- A proved function that asks `malloc` or `realloc` for memory is also given to `a64ub` (`A64Stave/fresh.py`). It counts only when Lean accepts the theorem `heap_unwritten` for it, and its row takes the names of that theorem. A block of another function that hands out new memory has no such theorem and never counts.
 - `port.summary.tsv` counts the functions (joined; for `--safety` all proved, proved if an area is one array, an input, unknown, refused) and every reason, with the smallest function that has it. A time limit is a reason
   of its own (`no answer in N s`), never an answer. The exit code is 0 when everything is proved, 1 when not, 2 when a step failed. With `--safety` that counts every row of every
   function, callees too; with `--no-lean` nothing is proved and the code is not 0.
@@ -1579,9 +1610,16 @@ the compiler made from another one (`f.isra.0`, `f.part.0`) gets the result type
 | `A64Safe.shows_of` (`old_f.shift_64` and so on) | on this input the run stops at this address for this reason. For `crosses` and `beside` the reason is only that the access leaves the area named in the theorem |
 | `A64Run.calls_plain`, `calls_out` | `OFn.check` accepted the words and a model that has the memory of the caller as a value. If the model gives a result and a new memory, the old bytes return with this result, the lent memory holds the new bytes, and `sp`, `x19` to `x30`, the low halves of `v8` to `v15`, the code and the set of mapped addresses are as at the call. When the model is out of rounds after `k` of them, the machine has made `k` steps without a stop. With unknown callees, `calls_out` has the hypothesis `Strange`: there is a list of answers that the callees really gave in this run, one after the other (`Heard`), it does not run out, and with it the model gives what the machine does |
 | `A64Safe.fine_plain`, `fine_ask` (`f.outside`) | in addition no run of the model, however long, leaves the buffers that the signature gives |
+| `Arm64.simd_only`, `reg_only`, `A64Run.effOf_ok` | an instruction for which the lifter has no rule, but which `effOf` knows, does not stop, reads and writes no memory, and changes only the register or the flags that `effOf` names |
+| `A64Safe.fine_free` (`f.outside`) | the same as `fine_plain` for a function with such an instruction: the certificate holds for every value that it can leave behind |
+| `A64Safe.Region.stays_of`, `starts`, `enters` (`f.regions`, `f.settled`) | one certificate for a buffer whose length is an expression over the arguments: every access of the model stays inside, from every state that the certificate describes, and the entry is one of them |
+| `A64Safe.Lent.Stride.within_ok` | an access to a place below the end, at a distance of whole elements from the start, takes a whole element: so a loop that ends at `p != end` or `p < end` stays inside |
+| `A64Safe.Veil.unread` (`f.unread`) | the run is the same when every load outside the listed buffers fails, so no load needs a buffer that is not in the list |
+| `A64Safe.Ends.ended_of`, `whole_plain`, `whole_ask` (`f.ended`, `f.settled`) | the certificate of the texts was accepted: a measure falls in each round while the relations of the loop heads hold, so every run of the model ends. This needs the text to be lent for its whole length with a zero as its last byte, and `f.settled` names both |
+| `A64Safe.Excl.settles`, `whole_ask` (`f.tried`, `f.settled`) | the certificate `f.certified` was accepted twice: with the way back after a failed exclusive store cut out a measure falls in each round, and with that way the relations of the loop heads still hold. So the run ends when only finitely many exclusive stores of it fail (`A64Run.ExclEnds`), and `f.settled` has this as its hypothesis `hx` |
 | `A64Safe.Fine.ends` | when the machine stops, the model has given the result of the machine, or has read a byte of the function's own frame that nobody wrote |
 | `A64Safe.Fine.whole` (`f.whole`) | no block of the model reads or writes the own frame through a computed address, so that second case cannot happen. Without `f.whole` the row says so |
-| `A64Safe.stops_run` (`f.leaves`) | from this start state the machine stops at this load or store: the address is not mapped |
+| `A64Safe.stops_run` (`f.leaves`) | from this start state the machine stops at this load or store, whatever `Unsaid` says: the address is not mapped |
 
 The heads, the printed text, the certificates and the inputs are found by programs that nobody has to trust: a wrong one is refused.
 
@@ -1596,16 +1634,42 @@ The results of the function are then equal bits, or both a quiet NaN (`Near64`).
 to elements counted by another argument (`p4@1`: 4-byte elements, argument 1 counts them), to a fixed number (`p4*10`), or without a length (`p4`). `+8:p4*10` after a pointer: at byte 8 of its buffer stands a pointer to ten elements of 4 bytes. A callee is `!NAME`: unknown code; the name of a call or a jump to a PLT stub
 comes from the relocation of its GOT cell.
 
-Data of the program outside the function is lent memory with unknown content: `$SIZE` or `*BYTES` for an object, `#K:OBJECT:OFFSET` or `@K:OBJECT:OFFSET` for the address `K` that an instruction names. Rows call it `g0`, `g1`.
-The size is the size of the symbol. A relocation against a section, and every address in a linked program, does not say which variable is meant: compilers reach several variables from one address.
-For these `^OBJECT:SECTION:OFFSET:SIZE:GUESS` gives the place in the section. When a run leaves such an object and stays in its section, the whole section is taken as one buffer, and the row says that an index from one
-variable into the next is not seen. `GUESS` is 1 when no symbol covers the address; the object then ends at the next symbol, and the row says so. No byte is lent memory and a known constant at once.
+`a64var DIR` reads `var NAME WORDS..` for an own function `(u32, ...)`: the count comes before the list, and the words are `u32`. It looks for a relation between the count, the address of the next word and the rounds of the one loop, and Lean checks `NAME.walk` (`A64Safe.Var.checkV`).
+`NAME.outside` says that every access of the run lies in the own frame or in the 4 bytes that the caller passes for a word whose number is not above the count, and that nothing is read that nobody has set: no byte of the own frame before it is written, no argument register of a word above the count, and only the lower 4 bytes of a word.
+A store of a register that holds no word is allowed, since the head of such a function saves all seven, but the bytes that it leaves count as not set. `NAME.whole` says that the run comes back and changes nothing else.
+The words after the seventh lie on the stack of the caller; that they are mapped, and that the count is right, is assumed under the name `buffers`, and the own frame of `N` bytes under `stack:N`.
+`late_word` and `high_half` (`A64Safe/VarWalk.lean`) say what the caller does not pass: no byte of an argument register above the count, and no upper half of a word.
+A function that reads `K` words of the list and does not look at the count (`checkF`) gets the theorem "if the first `K` words are passed". Its row names that premise as `words:NAME`, its own name, and it counts only when every call of it is known: a local symbol of an object file, its address used for calls alone, and at each call the first `K` words set. A global function of this kind does not count.
+A variadic function with a variable that is an array, a structure or a pointer (other than the `va_list`), or whose C text takes an address, follows one, calls something or is not there, gets the row `outside unknown`: the theorem has one own frame and no border between two variables. The rows of the others name the text (`border:source`, `source:given`).
+For a caller of a variadic function `variadic.py` looks at each call: the count is a constant of at most seven, or the callee says how many words it takes, and on every path an instruction has set each of these registers for this call alone: no other instruction and no other call uses that value.
+The paths go through the tables of a `switch`. Reasons against the caller are also a call to which no path is found and a call through a pointer. A copy of a variadic function that the compiler has made (`f.constprop.0`) is held to the same rule: the words are the argument registers that it reads, and it may not read more than the lower 4 bytes of one.
+A register that the caller itself was given, or that holds a value left from other work, does not do, so a right caller that passes its own argument on without a move is refused too. This is a filter without a theorem, and the row of the caller names it: `words:F`.
+
+Data of the program outside the function is lent memory with unknown content: `$SIZE` or `*BYTES` for an object, `#K:OBJECT:OFFSET` or `@K:OBJECT:OFFSET` for the address `K` that an instruction names. Rows call it `g0`, `g1`. `&!K:SECTION` says that object `K` lies in a section that the program may not write. The theorem about accesses does not tell a store from a load, so a store that may reach such an object or a constant table gets the row `table_write unknown`, and the function does not count as covered.
+The size is the size of the symbol that the relocation names. In a mergeable section it is the size of the element at the address, for a text up to its own zero. In a section that one symbol fills it is the size of that symbol.
+Any other relocation against a section, and every address in a linked program, does not say which variable is meant: compilers reach several variables from one address, so the end of one variable and the start of the next look the same.
+For these `^OBJECT:SECTION:OFFSET:SIZE:GUESS` gives the place in the section with `GUESS` 1, the size is the one of the symbol at the address or the way to the next symbol, and every row of the function names `globals:section`, which does not count.
+When a run leaves such an object and stays in its section, the whole section is taken as one buffer, and the row says that an index from one variable into the next is not seen.
+In an object file with debug information the C text can say which variable is meant (`A64Stave/statics.py`). When the text of the function names exactly one variable of the section, every address of the function in this section means that variable: the place has its size, an address before or behind it is outside,
+and the rows name `border:debug`, `border:source` and, for a text from `--source-root`, `source:given`. The text of the function includes every function of the same text that it calls or that was put into it, every macro it uses, and every function whose address one of its variables holds.
+The debug information has to give the place and the size of every variable of the section, without a gap or an overlap, and every name in the text has to be known. `globals:section` stays when two variables of the section are named, and when the text is missing or is not read: a condition for the preprocessor, a header that is not of the C library,
+a macro with two definitions, machine text, an alias, a variable whose place is not known or that can hold an address of the section, a function that only this text can call and that takes a pointer, an address from outside in a text that compares addresses. This is a check of the tool, not a part of the theorem.
+`^=SECTION:BYTES` gives the content of a read-only section of at most 4096 bytes for that case; a run that reads invented content of a constant table gives no `input`. Two places of one section that overlap are one object.
+`&?NAME` says that the function rests on `NAME`; every row about it that is proved or that shows an input repeats the name. No byte is lent memory and a known constant at once.
+A variable of a thread is such an object too: `%tls:1:RD:RN:K` and `%tls:0:RD:RN:K` are the two `add` that put the high and the low part of its offset on the thread pointer (`tpidr_el0`).
+`TlsAt` is a hypothesis of the printed theorem: the thread pointer at the entry plus the two parts is the address `K`. `checkG` refuses these words, only `checkT` takes them, so no theorem without `TlsAt` speaks about them.
+Such a row ends with `[assume tls:block]`: the linker and the loader put the variable there, and no other thread has the address.
 
 - Row `access`: one for each load and store through a pointer argument, with the compares before it, and for each compare whether other places are reached when its branch is changed.
   That is a test on sample inputs, never a verdict: the row is a `hint`.
 - Row `outside`: `open` when `NAME.lean` holds the theorem `NAME.outside`. With `check=SECONDS` as second argument, under `lake env`, the program gives the files to Lean and writes `proved`
   when Lean accepts the theorem with the three axioms, `unknown` when it refuses or does not answer in that time; `NAME.more`, when it exists, is a second try with more relations.
   The row names what the theorem assumes. `input` when an input leaves the buffer: the theorem is `NAME.leaves`, or the row says that there is none. `unknown` in all other cases, with the reason.
+  `A64Stave/outside.py` has a third try, `NAME.last`, for functions with objects, blocks or buffers behind pointers: all relations and the measure. When Lean refuses only relations there, the request goes to the program again with `drop:HEAD:NUMBER` for
+  each refused one, and the text comes without them and without those that trials then break, at most twice. A text without a relation is a full proof or none: nothing is assumed in its place.
+- The relations of these functions are guessed from runs and kept only when no trial breaks them. The trials put the largest, the smallest and the signed border values, 0, 1 and constants of the code into loaded words, take word arguments at and near the count, lay
+  buffers over each other, and go through branches that no run took. What a trial does not break can still be false; then Lean refuses it.
+- Two loads of one address in one block without a store or a call between them give one value (`A64Safe/HeapOnce.lean`): the proof speaks of the blocks after `Chk.onces`, the theorem of the lifted ones.
 - The theorem says nothing about a run that leaves the function's own frame area, or that reads there a byte which nobody wrote. So a function that uses a local array (loads and stores that are no
   fixed stack cells) has at best `unknown` with the name of the accepted theorem: the buffers are proved, the own frame is not. An input whose run leaves the own frame area gives
   a row `outside` with `input` and `NAME.leaves`, a read of an unwritten byte a row `unwritten` with `input` and no theorem.
@@ -1616,21 +1680,233 @@ stores, its buffer is apart from its slot. Buffers may overlap each other. For e
 `v8` to `v15`, the bytes of the caller's frame, the code and what is mapped (so a use after `free` does not show). It may change all other memory and registers. The row of such a function names the callee and this assumption. A function
 that gives a callee an address of its own frame is refused.
 
+Library functions have a record in `A64Run/KnowTable.lean` (what they read and write, what must lie apart, what they give back, whether they return); `!NAME|SPEC` gives a record for another callee, `&PC|SPEC` for the
+call through a register at word `PC`, and `&aI|NAME|SPEC` and `&gJ|NAME|SPEC` for each call through argument `I` or through a word of object `J`. `keep=1.2.9` in a SPEC names registers beside `x19` to `x29` and `v8` to `v15` (as 72 to 79) that the callee leaves as they were; no record of a library function has it. For these `Strange` asks the good behaviour only in states that meet the need of the record, and the theorem holds only when the function meets it at each call. A call that does not is a row `contract`.
+
+- `snprintf`, and a function of `--given` with one text for each `%s`, gets its record from the text of the format. `A64Stave/formats.py` follows the register of the format through the code and takes only texts whose bytes stand in a read-only section,
+  one or a few of them at each call; those of one call have to ask for the same. A format from an argument, from a table with an index or from memory, and one with a sign that ISO C does not define (`%1$s`, `%'u`), with `%n`, `%.*s`, `%ls` or `%lc`, leaves the function an
+  unknown callee. The buffer has to lie apart from the format and from each text of a `%s`; `%.4s` reads up to four bytes. The result lies between the lengths of the shortest and the longest text that the format can give
+  (`ret=between.w.LO.HI`), and the bytes up to the shortest one count as written. A run that looks for an `input` takes the text that the call gives with these arguments (`A64Run/KnowPrint.lean`: `%d`, `%u`, `%o`, `%x`, `%c` and `%s` with their flags, width and
+  precision). For a floating point number, a pointer or a `*` the answer stays open, and what a run shows after such a call is `unknown` and no `input`. Both readers are code without a proof.
+- `memcpy`, `memmove`, `memset`, `memcmp` and `strncpy` with length 0 accept any pointer, also null. ISO C (C17 7.24.1) forbids that, the usual libraries allow it, and no row shows such a call.
+- The end of a run in `abort` or `exit` is an end. `__stack_chk_fail` has a need that cannot be met: it must be proved that no run comes there.
+- `Strange` speaks of a record `own` that the allocator keeps in memory: which blocks live, with their sizes. A step that changes only the frame, the lent memory and living blocks leaves the record as it is. `malloc` and `calloc` give null or a block apart from
+  the lent memory, the living blocks, the frame and the code, and the block joins the record. `free` takes a living block out of it. A later `malloc` may give the same place again, and a freed block may be unmapped: only the frame, the lent memory
+  and the living blocks stay mapped. Use after `free`, a second `free` and an access without a test for null have no proof.
+- `=J:NAME,NAME:SECTION` says that object `J` holds the addresses of these functions: a pointer from it is not null (`table:fixed:SECTION`). `lift.py` writes it only for a section that the object file itself marks as
+  read-only (no write flag, or `.data.rel.ro`), and the row names that section. Without a section the entry is ignored.
+- `cell=I.OFF.W` in a record is a value of width `W` that the callee reads at byte `OFF` behind argument `I`. It counts as a further
+  argument, so a span may start at it. The place must be inside a buffer, and a pointer from it is known when a field names it. A cell
+  behind an address of the own frame has no proof.
+- `?J:0` says that object `J` is the word that a stack check compares, `?J:1` that object `J` holds the address of that word (GOT).
+  Two loads give the same word, no store of the function may reach it, and the theorem takes as hypothesis that nothing writes it
+  while the function runs, or in any later state of the machine (`guard:fixed`).
+- `strncpy` reads its source up to the first zero byte, at most `n` bytes (flag `u` of a span). A source with fewer than `n` bytes needs a zero byte inside its buffer.
+- A `br` through a register that belongs to no recognised table is a tail call: the frame is given back, `x19` to `x30` hold their first values again, the pointer is not null, and the run
+  ends with the return of the callee. The row names `callee:pointer`, or the functions when the pointer comes from a constant table (`=J:NAME,NAME:SECTION`).
+- When no relation is found, a function without calls is tried again with the bytes of its constant tables (at most 512 bytes each, `*BYTES` in the request): the theorem then has the hypothesis `ConstsHold`,
+  and the row names `table:fixed:SECTION` as well, or `table:fixed` when the request does not say the section.
+- A line that begins with `region ` has pointers whose length is not one number or one argument. `e4@1`: elements of 4 bytes up to where argument 1 points. `c4@1:0-0*2,1-9*5,..`: the number of elements is a table over argument 1,
+  and the ranges must fill all its values. The rows are `NAME.regions` (no access outside) and `NAME.settled` (the run ends without a hidden trap). For `e` the statement asks that the end lies at or behind the start, at a distance of whole
+  elements below 2^63 bytes (`len:ptrdiff`). For `c` there is one certificate for each range of the table. `A64Safe/{Stride,Region}.lean` hold the theorems, `RegionRow.lean` the search and the printing, `RegionTest.lean` right and wrong lines.
+- A line that begins with `veil ` belongs to a function with an `out` pointer, whose memory has no defined content at the start; `o` is such an argument. `NAME.unread` says that a run whose loads see only the other buffers (`Veil.outerV`) is
+  the same run, so no load reads what the entry does not define; when the function loads from another buffer, the two must not overlap (`objects:apart`). A function that reads back what it wrote there stays `unknown`. The theorem
+  says nothing about what is in the buffer at the end.
+- `%gotlo:RT:RN:G:K` is the load of the address of object `K` from the table of addresses at `G`: `Placed` says that the image holds it there. The object must be defined in the same file with a known size.
+  `[assume got:fixed]`: the linked program keeps this definition and this load, and nothing writes the table.
+- A finding that rests on an invented answer of unknown code is `unknown`, never `input`.
+- An `input` of a function with a local symbol that code of the same object calls is `unknown` in the table of covered functions, unless the debug information says that the code is not optimised: the compiler may have dropped a test that none of these calls needs.
+- A function that returns or uses a register in which a call of a function without a result left something is `unknown` (`A64Stave/results.py`): the C text forgot to set the result. The rule reads the machine code, no theorem does. It accepts a register that the code of the callee never writes, as gcc keeps values over such calls, and it knows calls that never return.
+- A jump without a relocation to the first byte behind a function is no tail call. Unoptimised code of clang ends an unreachable branch that way, and it then runs into the next function. A real tail call to the function that stands directly behind is refused with it.
+
 - Nothing says that such a function ends. The model has a number of rounds, and the theorem holds for each number.
+  The row `whole` says it. When the end of a loop rests on the zero at the end of a text, `NAME.lean` holds one theorem more, `NAME.ended`. Its certificate (`A64Safe.Ends.ok`) has relations between the variables
+  of a loop head, for example "the index is below the length". Each jump to the head has to show them again, and a loaded byte that is not zero shows that the place was not the last one of the text.
+  A loop that goes back because an exclusive store failed has no measure of its own, since the model lets such a store fail at any time (`spare`, a part of `State.unsaid`). The theorem then has the hypothesis `ExclEnds`, and the row names it:
+  `excl_ends`. A loop that goes back for another reason still needs its measure: one that waits for a value, or one that goes back before its store, is refused.
+  A caller of such a function has the same hypothesis (`NAME.tries`, `A64Safe.Pass.Tries`), at any depth of calls. In a group of functions that call each other such a loop is refused.
 - No Stave text is made for these functions, and callees with a known body count as unknown.
 - `unknown`: an access through a pointer that was loaded from memory and that no field describes.
-- Refused or `unknown`: flags that a second branch reads when a store stands between the two branches, vectors, `f32`, stores of a stack address, relations that are not linear.
+- `unknown`: the kind `all` of a function whose own frame area is above 1 MB. The search keeps marks for each byte of the frame, and one such function must not use up the memory of the run.
+- Refused or `unknown`: flags that a second branch reads when a store stands between the two branches, stores of a stack address, relations that are not linear.
+- An instruction without a rule (vectors, `f32`, `crc32`, `cls`, conversions, rounding, hints) writes an unknown value into the register or the flags that `effOf` (`A64Run/Any.lean`) names. When a later instruction reads this register, the model
+  has the move `.free`: a variable that stands for the real content. The model has no value for it, so the theorem holds for every value, and an input that needs a certain value is found only by a run of the machine:
+  the row is `input` when Lean accepts `NAME.leaves`, else `unknown`. An index such as `a[popcount(x)]` stays `unknown`, because nothing says that the unknown value is small. An instruction that uses an address of the own frame
+  as a number is refused.
 - `A64Run/{Out,OutStep,OutRule,OutLift,OutSound}.lean`: model, checker and theorem. `A64Safe/{OutVc,OutVcOk,OutEnd}.lean`: the conditions for each block and the theorem. `A64Safe/OutHit.lean`: the machine run
   of an input. `A64Run/OutPlan.lean` and `A64Safe/{OutInv,OutPick,OutText,OutGuard,OutRow,OutMain}.lean`: search and printing; not trusted. `A64Safe/OutTest.lean`: examples and planted faults.
+- `A64Safe/{OutArith,Lead,Band}.lean`: what masks, sign bits, remainders, `clz` and `rbit` say as inequalities, and the closing tactic that uses it. `A64Safe/Mask.lean`: the same for masks in the certificates. `A64Safe/LentPart.lean`: a certificate
+  is checked block by block, and facts that no block needs are left out. `A64Safe/OutArithTest.lean`: examples and planted faults.
+- The row `unset` is `unknown`: a register that holds nothing defined at the entry is read on a path where nothing wrote it. The model lets such a register hold any value, so a theorem about the function does not speak of this fault, and no proof settles the row. Every request gets it, also one with regions, blocks or shapes.
+- `Arm64/Effect.lean`: what an instruction of `Arm64` writes. `A64Run/{WideM,AnyM,Any,AnyOk}.lean`: the machine step for words that `A64` does not decode, the table `effOf`, the theorem. `A64Safe/AnyTest.lean`: examples and planted faults.
+
+### What a function needs from its pointer parameters
+
+`a64need DIR check=SECONDS jobs=N sig=FILE` reads the same lines, all functions of one object in one run, and writes `DIR/needs.tsv` and `DIR/NAME.need.lean`. It runs the lifted blocks on random memory,
+guesses for each pointer parameter, and each pointer that a parameter leads to, the bytes read and written as a term over the arguments, and prints a proof. Lean decides: `NAME.need` says that no access is outside
+when the need holds, and what holds of the result; `NAME.tight` is one input per pointer for which one byte less is too little, it does not say that the need is the least one for all inputs.
+A need above 0 bytes includes that the pointer is not null. `NAME.rooted` is the same theorem with the lengths of the signature (`FILE`) instead of the need. Only this one gives a row `proved`, and the row names the
+assumption `need:NAME`. `A64Stave/needsig.py` writes one line of `FILE` per function: the length of each pointer, given by the types or the only integer that can be its count, and behind `@` the functions that call it.
+With two integers to choose from there is no length. A function that others call, whose address is taken or whose callers are not known gets no such row: each caller must prove the need.
+Functions that call other code, chains of list and tree nodes, and lengths that are products of two loop counters stay `unknown`.
+The rows speak about accesses only, not about division, shifts or endless loops.
+
+### Errors that the CPU does not report
+
+`a64ub DIR` reads the request lines that `A64Stave/silent.py` makes from objects and their signatures, and writes one theorem per function and kind into `DIR/NAME.ub.lean`. The kinds are: a run past the last instruction (`falls`), the depth of the stack
+(`stack`), addresses that are no multiple of the size of the access (`align`), writes to constants (`const_write`), conversions of floating point numbers (`float_int`), addresses of a frame that is gone (`dangling`), bytes of a new heap block that are read
+before they are written (`heap_unwritten`), and the arguments that a format string asks for (`format`). `silent.py OBJECTS --out DIR` runs all of it and counts a theorem only when Lean accepts it with the three usual axioms.
+A variable that another object defines counts as a constant, because this object does not say whether it may be written.
+
+- The statements speak about every state that `Goes` reaches: `next1` inside the words of the function, and after a call any state that keeps `sp`, `x19` to `x30`, the code and the own frame.
+- The certificate is a list of abstract states (base, interval, remainder) for the loop heads. The kernel evaluates `check`; the program that finds the states is not trusted. When one certificate is not enough, a proof splits on the range of an argument
+  (`checkS`), on the remainder of an address and an index modulo 8 (`checkC`), or unrolls the loops.
+- A conversion to an integer is proved from the compares, constants, products, quotients and differences before it (`floats_fit`): the number is in the range of the integer type on every path. A float that lies in a stack slot is not followed.
+  A compiler may convert first and test afterwards. Then the theorem says `misfit t = false ∨ Unread t` (`floats_used`): when the number does not fit, the state after a few more steps is the same for every value that stands in place of the result, except for a scratch register at the return.
+- For `heap_unwritten`, `memcpy`, `memmove` and `memset` write their whole length (`contract:memcpy`), and a proof can have one theorem for each value of a small length (`heap_split`, file `NAME.heap.ub.lean`).
+- A function that calls itself, or a group that calls each other, gets a bound on the nested calls when one integer argument falls (`nestAll`, `nest_stack`).
+- An `unknown` is no finding. The program never claims that an input reaches an error: machine code of a byte copy and of a misaligned access can be the same, and a conversion may stand before its test.
+- The theorems `dangling`, `heap_unwritten` and `format` print a list of origins: an argument, an object, the frame of the function or the number 0, each with the smallest and the largest distance from it. `dangling` says that each address that is used,
+  stored outside the frame or returned lies in one of them that is not the frame, or at an instruction of a printed list (`loaded_alive`), or not below the stack pointer. `heap_unwritten` says that a read of bytes that nobody wrote starts from an origin that is no new block.
+  `format` says that the argument of `%s` is made from an origin that is no number. Two names stand for a distance that may leave the object: `in_bounds` for an address that is used, which the theorem of `a64outside` shows, and `made_in_bounds` for an address that is only stored, returned or
+  given to `%s`, which nothing here shows: C forbids to make an address outside the object. A number that is not constant is named `stack:high`: the stack lies above the first 4 GB.
+- Only the row `align` assumes that pointer arguments and loaded addresses are aligned (theorems `F_NAME_aligned.align`); the other kinds do without it.
+- Each row names what it assumes, among them `stores_outside_frame` (the theorem of `a64outside` about the same function), `loaded_alive` and `loaded_writable` (addresses that are read from memory), the contracts of `malloc`, `memcpy` and `printf`, and `effects:table` (an instruction of which only the written registers are known).
+- `A64Safe/UbTest.lean` holds small word lists with a right certificate and wrong ones that the kernel must refuse.
+
+### Calls of own functions
+
+`a64pass DIR` reads the same request lines, all functions of one object in one run, and writes `DIR/NAME.lean` and `DIR/pass.tsv`. It takes the functions from the leaves up. A callee with its own theorem gets a contract (`made_of`), `NAME.gets` proves that the callee keeps it,
+and `own_obeys` turns this into the hypothesis that the theorem of the caller needs. So `NAME.own` holds without a hypothesis about own callees: every run ends, no trap, accesses inside, the own frame read only where it was written.
+
+- The code of each own callee must stand at the target of the call, its stack lies below the frame of the caller and is mapped (`stack:N`), and the last byte of the address space is not mapped (`top_byte`).
+  An own callee asks for mapped buffers, so a null pointer with a length above 0 breaks its need without a word about null.
+- The row of a caller names every assumption that the row of a callee names, after the words `by its own callees` those that its own theorem does not name. Left out are `need:F`, `not_null:aI` and `ends:aI`: they speak about the arguments of the callee. `stack:N` of the caller holds the deepest callee.
+- `NAME.own` speaks about the caller. That a callee divides by no 0 and stays inside its own frame is the theorem `CALLEE.settled` of the same file, and `own.py` refuses the row when one of them is missing.
+- The first contract of a callee leaves its result open. When the caller has no theorem with it, the callee gets contracts that say what the result is (`told`): a place inside the buffer of an argument, with or without null, or a number with a bound.
+  Runs of the callee propose the bound, `NAME.tells` proves it at each return, and `told_gives` hands it to the caller. No assumption is added. A result inside a global, a fresh block, or a node of a list has no such contract yet.
+  `A64Safe/GiveTest.lean` holds a bound that is one entry too wide, a claim that leaves out null, and a caller that does not ask for null, all refused.
+- A function that calls itself, or a ring of functions, gets a proof when one integer argument, or a constant minus that argument, falls with each call (`gets_next`, `safe_next`).
+- A function with a callee that hands out or takes a block (`malloc`, `free`) and an own callee stays `unknown`: nothing says that the block lies apart from the stack of the own callee.
+- The hypothesis about a callee asks for the first return only when the callee hands out a block. `A64Safe/PassTest.lean` holds wrong contracts that are refused.
+- A caller may give an own callee the address of a place in its own frame: an array, a struct, one word. `OutAll` asks at the call that the place lies inside the frame and that every byte the callee reads there is written (`A64Safe/OutLend.lean`).
+  The bytes that the contract asks for must also lie in the variable that the address starts from. This is a check of the tool, not a part of the theorem, as for an access with a fixed place. `A64Stave/border.py` names the variable for each argument register at the call
+  (`&@CALL:ARGUMENT:PLACE:SIZE`): the C text of the argument has to begin at that variable (`t`, `&x`, `s.a`, `&t[2]`, or a pointer that can point into this array only), and for an array inside a struct the border is that array. A call without a readable
+  text needs a variable that is the only one in the frame, or an array that the statement confirms. `A64Safe/OutAllFind.lean` (`lends`) compares this place with the contract. A need that is larger, a place or a length that is not fixed, a callee with a
+  floating-point argument or an object without debug information gives `crosses unknown` at the call, and the caller does not count, also when it has no local array. `A64Safe/PlaceTest.lean` and `scripts/a64run/places.json` hold the refused cases.
+  After the call each byte that the callee may write has some value when it was written before, or when the callee surely writes it; all other bytes keep theirs.
+- "Surely writes" is `NAME.fillsK` (`A64Safe.Fill.Fills`): in every run of the callee's model that returns, each byte of the part at argument K was written, and no byte of it is read before that. `NAME.sureK` is the contract with this claim,
+  and `NAME.vouchedK` (`Vouched`) ties the claim to the code at the address of the callee: its checked block model, `NAME.fillsK` for each such part, and the same for its own callees. `NAME.own` of a caller states this for each call (`Backed img [..] callee`), so it cannot be proved without `NAME.fillsK`.
+  The list in `Backed` names the foreign functions whose stated contract says that they write bytes, and the row holds `contract:F` for each. `own.py` refuses the row when a proof is missing, when the statement does not hold `Backed`, or when such a name is not in the row; the row names each `NAME.fillsK`. When the callee reads other buffers, the contract asks that they lie apart from the filled part. A callee that fills the part on some paths only, or that fills as many elements as a run-time count says, keeps the weaker contract.
+- `A64Safe/LendTest.lean` holds refused cases: one byte past the place, a read of bytes that nobody wrote, a callee that leaves a gap, stops early, or reads the part before it writes it, and a call of an unknown function that gets the address.
+
+### Runs of the machine model that the kernel checks
+
+`A64Safe/Mach*.lean` run the machine model on packed states. `reaches_of` proves that a start state reaches an error at an instruction (`Reaches`), `never_of` that a run never ends (`Never`), and `unsure_of` that a result depends on bytes that nothing wrote. They hold for every `Unsaid`.
+A step without a rule, among them atomic instructions and interleaved vector loads and stores, stops the run: then there is no theorem. `A64Safe/MachTest.lean` holds a right case and wrong ones.
+
+### A checked build of the C source
+
+Some errors of C leave no trace in the machine code: signed overflow, an index past an inner array, a `bool` with another value, a missing return value. `A64Stave/checked.py COMMANDS --out DIR` takes the
+compile commands of the program (`compile_commands.json`, or one command in each line), builds each file once more with the undefined behaviour sanitizer in trap mode, and gives one row for each `brk`:
+
+```sh
+cd formal; lake build A64Safe.ChkOnce A64Safe.OutHit a64checked
+python3 A64Stave/checked.py compile_commands.json --sigs functions.json --out DIR
+```
+
+- `proved`: Lean accepted `NAME.checked`, `Chk.Proved` in `A64Safe/ChkRun.lean`: for all arguments, all memory and all answers of callees that meet the conditions in the statement, no run of the machine words ends at that `brk`.
+  A run of the model also ends at an access outside of the buffers, so the row says "unless it did another error before" and counts only beside a proved row `outside`. `unknown`: no proof was found, or Lean refused it. It never means that an error was found.
+- `chain.py` on such an object joins both proofs. The accesses are proved for blocks in which each `brk` returns (`hush`), the table of ranges shows that no `brk` is reached (`Quiet`), and `calm_*` in `A64Safe/ChkCalm.lean` give one theorem about the machine words: no access outside of the buffers and no failed check.
+  The rows `whole` and `outside` then name `addresses`: each pointer argument is not null and aligned for its type, and each address that is read or written lies below 2 ^ 52. A function that calls the allocator does not get this joined proof. A null pointer or a pointer that is not aligned lets the check fail, so a proof without this name does not exist for such code.
+- `assumes` names each condition: `sanitizer` (the compiler puts the checks where C forbids something), `buffers`, `addresses`, `globals`, `contract:NAME` (a known library function), `callee:F` (code that is not looked at: it returns and keeps the saved registers and the frame), `returns:F` (the result of `F` keeps its signature, which no row proves). Of a pointer that is read from memory nothing is assumed, so the check of such a pointer stays `unknown`.
+- `--safety` takes the tables that `chain.py --only-safety` wrote for the same objects and shows their inputs that reach a `brk`.
+- The rows speak about the source and the kinds that the compiler checks. They say nothing about a binary whose source is not at hand, about data races, strict aliasing, signal handlers or `longjmp`.
+  The check for pointer arithmetic sees only an address that wraps around, not a pointer that leaves its object. Unsequenced changes are a warning of the compiler, no proof.
+
+### Generated functions with known errors
+
+`scripts/a64cov` makes C functions in pairs, a right one and one with a planted error, builds them with two compilers at several levels, and finds out by runs of the ARM code, with every access watched, which of the built functions really go wrong and where: `ub_truth.py` on an ARM CPU, `truth.py` and `ptr_truth.py` in the emulator `qemu-aarch64`.
+Then it compares this with the answers of `chain.py`:
+
+- `gen.py`, `ptr_gen.py` and `ub_gen.py` write the sources, the signatures and the list of planted errors: ordinary functions, functions that hand pointers to each other, and one family for each kind of undefined behaviour. `truth.py`, `ptr_truth.py` and `ub_truth.py` make the runs.
+- `truth.py` also compares a returned pointer with what the signature says of it (`in`, `count`, `len`, `null`, `zero`, `heap`). A function that gives back a wrong pointer is a wrong function, also when only its caller goes wrong. What the runs cannot decide is "no truth": a planted error that shows only in another function, or
+  nowhere, and an access that the C text puts outside of its array on a line where the machine code still reads or writes something else. Such functions stand in no number and are listed.
+- `cover.py CORPUS --out DIR` prints how many correct functions are proved, and lists each wrong function that was proved safe and each right one that got an input. Any of these two makes the exit code 1, also when the input was seen only in a run of the model. Under the number of the correct functions stand its parts: the right twins alone, functions of a wrong twin whose text is that
+  of the right one, and wrong twins whose error the compiler removed, which are listed by name: the C text goes wrong, or the same function in another build of the same sort, and this machine code does not. An error that only a checked build can show never counts as removed. Beside this it counts wrong functions that got an input of the right kind, and functions that are proved although they have an error of a kind about which "proved" says nothing, for example a misaligned access or a wrong result.
+- `ub_cover.py` also runs `silent.py` and `checked.py` and counts each kind of undefined behaviour by itself (`ub_table.py`). A step that is missing or stops leaves no rows of an earlier run and makes the exit code 1. In a checked build a function of a kind that the compiler does not check is in no number, and a function of which only the checks are proved is counted apart.
+- `cover.py --join` makes one table of several parts. It names each part that is not whole, refuses a part that comes twice, and shows a false proof also when it lies in an object that is outside of the numbers. Answers are kept from run to run only while the tools and the built Lean library stay the same.
+- A row counts only when each name in its column `assumes` is in the closed list of `cover_rules.py`, which is the list of `A64Stave/verdict.py` and, for the rows of `silent.py` and `checked.py`, the names in the second table below. `stack:N` counts up to the usual limit of the stack of a process, never when `N`
+  depends on an argument. `table:fixed:SECTION` counts only for a read-only section. `contract:F` counts only when `F` is a function of the C library or an outline atomic, `given:F` when a file of `--given` states the contract of `F`; the summary has the number without these too, and `pointer:F` never counts. `objects:apart` (the proof uses that two buffers do not overlap), `not_null:aI` (argument `I` is not null) and `ends:aI` (argument `I` is a text
+  with a zero byte) do not count when the signature allows the opposite.
+- An input counts only when it keeps the signature: one that gives a `bool` argument a value other than 0 and 1 is `unknown`. An input that the reader cannot compare with the signature, because the row does not show the contents of a buffer or the target of a pointer, does not count and has a number of its own.
+- The table gives the correct functions proved twice, the second time without all that rests on a name about the system (`stack:N`, `stack:8M`, `top_byte`, `guard:fixed`, `got:fixed`, `table:fixed:SECTION`, `tls:block`), on the stated contract of a foreign function (`given:F`), on the text of the source (`border:source`, `source:given`) or on the filter `words:F`.
+- `addresses` counts only for a checked build and only when the signature does not allow null; `ub_table.py` decides that and leaves these functions out of the second number too. `ub_cover.py` hands `--given` on to `chain.py`. `silent.py --given FILE` names `given:F` in place of `callee:F` when the file states the contract of `F` and the object does not define it; its rows about the stack keep `callee:F`, because no contract speaks about that.
+- `cover_test.py`, `ub_table_test.py`, `variadic_test.py`, `backed_test.py` and `scripts/a64run/cover.py` test these readers with programs that only print rows; the job `formal` runs them.
+
+### Names of assumptions
+
+Each row names what its theorem takes as given and nothing here proves. A caller names what its callees name. A row with a name outside this table does not count as covered.
+
+| Name | Taken as given |
+|---|---|
+| `types:sigs`, `types:debug`, `types:clone` | the argument and result types: from the file of `--sigs`, from the debug information, or, for a part that the compiler split off a function, from that function. A local function whose arguments the compiler may have changed gets them from the registers that the code reads and from the places that the debug information gives |
+| `len:sigs`, `len:debug` | the length of each buffer, from the same places |
+| `buffers` | each buffer that the signature gives is mapped with its whole length and does not go past the end of the address space |
+| `globals` | each object of the program that the code reads or writes is mapped with its size, which a symbol or the text gives, or beside `border:debug` the debug information, and lies where the linker put it |
+| `globals:section` | beside `globals`: the object file does not say how far one of these objects goes, so an access from one variable into the next is not seen. Such a row does not count |
+| `fields`, `links` | a pointer inside a struct holds a buffer of the stated length; following the links of a list or a tree ends, and no node is reached twice |
+| `objects:apart`, `not_null:aI`, `ends:aI` | the buffers do not overlap; argument `I` is not null; argument `I` is a text with a zero byte. Refused when the signature allows the opposite |
+| `len:ptrdiff` | no buffer has 2^63 bytes or more |
+| `need:F` | the signature of `F` gives no length, so its buffers are those that `a64need` found; the row falls when a caller in the given objects is not proved |
+| `contract:F` | `F` of the C library, or an outline atomic, does what its standard says, and its code runs in this model from the call to the return (`Obeys`). Code that the model does not run, such as a system call in `malloc` or `dc zva` in `memset`, does not meet the hypothesis: of a program with such code the theorem says nothing, and the row holds only as far as the contract stands for the code |
+| `given:F` | a function that no object holds does what the file of `--given` says, in the same sense as `contract:F` |
+| `words:F` | a caller of the variadic function `F` sets every word that `F` reads; in the row of `F` itself: each caller passes the words that `F` reads without a look at the count. A filter over the machine code checks it, no theorem does |
+| `stack:N`, `top_byte` | `N` bytes below the entry are mapped, for the own frame and the frames of the own functions that it calls; the last byte of the address space is not mapped |
+| `guard:fixed` | nothing writes the word of the stack protector, from the entry of the function on |
+| `got:fixed` | the linked program keeps this definition and this load, and nothing writes the table of addresses |
+| `table:fixed:SECTION` | nothing writes this section, which the object marks as read-only; the row uses its bytes: a constant, a jump table, a table of functions or the zero byte of a text |
+| `tls:block` | the linker and the loader put the variables of the thread where the code looks for them, and no other thread has their address |
+| `one_thread`, `aligned:atomic` | no other thread writes the same memory during the run; a pointer that the caller hands over is aligned for its type. That the address of each atomic access is then a multiple of its size is checked by a filter over the machine code (`A64Stave/atomics.py`), no theorem does |
+| `excl_ends` | an exclusive store succeeds at some time: only finitely many of a run fail |
+| `isa:wide` | the machine definition of some vector instructions, which was compared with a processor |
+| `no_pac` | the processor does not sign return addresses |
+| `fpcr0`, `floats_ok` | the control word of the floating point unit is 0, for each function that uses, or whose callees use, a scalar or vector instruction on floating point numbers; the assumption `FloatsOk` below |
+| `border:debug`, `border:source` | the border of a local array, or of a variable whose address is taken, comes from the debug information, or from the C text of the line that the line table names; both together also for the border of a variable of the program that no symbol names |
+| `source:given` | the text that `--source-root` names is the text of the object |
+| `addresses` | only for a checked build: a pointer argument is not null and aligned, and each address that is read or written lies below 2^52 |
+
+The hypotheses behind `guard:fixed`, `table:fixed`, `excl_ends` and `top_byte` speak about every state that the machine reaches from the entry, also after the return.
+
+Rows of `silent.py` and `checked.py` have names of their own. Each counts only for the kind of row that is named here:
+
+| Name | Row | Taken as given |
+|---|---|---|
+| `stores_outside_frame`, `in_bounds` | any row of `silent.py` | proved by the row `outside` of the same function; counts only beside it |
+| `stack:8M` | `stack` | a process has 8 MiB of stack |
+| `aligned:args`, `aligned:loaded`, `aligned:heap` | `align` | a pointer argument, an address that is read from memory, and a new block of the heap are aligned for their type |
+| `quad_elems` | `align` | an access of 16 bytes needs only the alignment of its elements |
+| `args_writable`, `loaded_writable` | `const_write` | a pointer argument, and an address that is read from memory, leads to memory that may be written |
+| `loaded_alive` | `dangling` | an address that is read from memory leads to a living object |
+| `sanitizer` | a check of `checked.py` | the compiler puts its checks where C forbids something |
+
+Names that appear in rows and never count, among them: `aligned:offset` (nothing shows that the address of an atomic access, here or in a callee, is a multiple of its size), `heap:written` (nothing shows that each byte that is read from a new block of `malloc`, `realloc`, `aligned_alloc`, `reallocarray` or a function of `--given` was written before), `callee:F` (code that nobody looked at returns and keeps the saved registers), `pointer:F` and `callee:pointer` (a call through a pointer), `weak:F` (another object can replace `F`, which the function or one of its callees uses), `globals:section` (the code reads a whole section, or an object whose size no symbol gives), `effects:table` (of an instruction only the written registers are known),
+`border:base` (nothing shows from which variable an access starts; also when the object has no debug information about the variables and the function uses its own frame for more than the saved registers), `blocks` (a pointer argument is the start of a living block of the heap), `stack:N` above the usual limit, with an `N` that depends on an argument, or `stack:?` when the size was not found.
 
 ### What is not proved
 
 - The ARM model is trusted: `A64`, and in addition `A64Run/VecM.lean` (vector constants, their stores and loads, `fneg`, `addp`, `mvn`, `dup`, `cmeq` and `umaxp` in one shape each, `ucvtf` with a scale, and `fcmge` and `fcmgt` of two doubles) and `A64Run/FloatM.lean` (scalar
   floats, by `Arm64.execSimdFp`, and loads and stores of `d` registers). `scripts/a64run/sign_cpu.sh`, `scripts/a64forms/run.sh`, `scripts/a64fp/check.sh`
   and `scripts/a64fp/memory.sh` compare model and rules with the CPU of an AArch64 Linux machine; `scripts/a64fp/plant.sh` plants faults that the comparison must find.
+- `A64.Unsaid` holds what the model leaves open: whether an exclusive store fails, and the results of the words whose effect alone is known. It is a part of the start state that no step changes, so a theorem about every start state holds for every such answer, and nothing in the libraries is `opaque` for it.
+  An answer is a function of the visible state, so in the model a store that fails and is tried again from the very same state fails again. A processor may answer differently the second time. Such a run reaches only states that a run without the round before reaches, so no access is missed; this is an argument in words, no theorem.
+- `A64Run/AnyM.lean` adds to the machine step the vector instructions of `Arm64`, `A64Run/WideM.lean` exact forms that `Arm64` does not decode (`movi`, `uxtl`, `uaddw`, `umull`, `ushl`, `fcvt`, `frintx`, `fsqrt`, `fmla` and others), and `tabDst`
+  a table of words of which the model says only what they write: there the result is `anyVal`, a value that the start state brings along (`State.unsaid`). For such a word the effect is a definition and no theorem: a row with one ends with `[assume effects:table]`. `scripts/a64run/any_cpu.sh` runs random
+  words on the CPU of an AArch64 Linux machine, compares the registers that must stay and the results of the exact forms, and finds the faults it plants. The step assumes that the CPU has the extension of an instruction that it runs. The comparison leaves out words that its CPU does not have.
+- A shift of a vector by a register (`ushl`, `sshl`) gives a row `shift` with `unknown`: nothing says that each amount is below the width. This row stays open beside a proof of the whole function, and the function does not count as covered, also when each amount is masked.
 - `FPCR` is 0 for the whole run; that is part of the machine definition and does not stand in the statements. The exception flags in `FPSR` are not described. The model `Arm64`
   lets a program write the bits 0 to 2 of `FPCR` (`FEAT_AFP`) and gives them no effect.
-- `next1` steps `paciasp` and `autiasp` with `x30` unchanged, modelling a CPU without pointer authentication. Nothing is claimed about a CPU that signs or authenticates return addresses. A row of `--safety` says so when the function, or for `a64safe` a function it calls, has one of the two; the table of
+- `next1` steps the hints of pointer authentication (`paciasp`, `autiasp`, `pacibsp`, `xpaclri` and so on, `pacHint` in `A64Run/AnyM.lean`) as if they did nothing, modelling a CPU without pointer authentication. Nothing is claimed about a CPU that signs or authenticates return addresses. The forms that are no hints (`pacia x0, x1`, `retaa`) are refused. A row of `--safety` says so when the function, or for `a64safe` a function it calls, has such a hint; the table of
   joined functions does not repeat it.
 - `FloatsOk` is an assumption about the compiler, taken from the rules of the language; `floats_possible` only shows that it can be met. The theorems hold for the IR text made for
   `aarch64-linux`. Nothing is claimed for x86-64: `a64join` refuses a function with floats when the IR is made for another target. A caller that runs with another rounding mode is outside.
@@ -1645,14 +1921,14 @@ that gives a callee an address of its own frame is refused.
   array that is walked with a shift (`a[i - 1]`, `a[i]`); this is a rule of thumb. It can be wrong both ways: one array worked on in two halves can get a row `unknown`, and an index that only
   reaches padding by more than one element, or a compiler that writes each access with its own constant offset, leaves nothing to be seen. `beside` has at best `if_one_array`, because the other place may be an
   element of the same array.
-- The area begins above the saved registers. When the function keeps the address of an array, or an integer beside an array of doubles, in a slot below the lowest array, the area
+- The area begins above the saved registers, or lies in a gap between them. When the function keeps the address of an array, or an integer beside an array of doubles, in a slot below the lowest array, the area
   begins at that array: the slots below are values of the model and no bytes, and the model gives no result for an index that would reach them.
 - `--safety` speaks about the machine words, not about the C source. What the compiler folded or removed is not in the table: `a / b == 0` becomes a compare, `a << 32` a
   constant, `a / -1` a negation, a variable that was never set disappears. Not every wrap of `+ - *` has a hint.
   The other way round, a row can be no fault of the C program: `a << (n & 31)` and `n < 32 ? a >> n : 0` compile to a shift without the mask or before the compare, because the machine cuts the amount itself.
   Such a row `shift` has an input, and the C program is right. So the number of functions with an input is not a number of bugs.
 - `--safety` runs a callee for at most 4,000 rounds of its loops while it looks for an input of the caller. When that is not enough, the row `callee` is `unknown` and says so.
-- A theorem about a function that calls another one of the given objects assumes that the body from there is in the program. When that callee is a weak symbol, another object can replace it at link time;
+- A theorem about a function that calls another one of the given objects assumes that the body from there is in the program. When that callee is a weak symbol, another object can replace it at link time, and when the call goes through the address table of a shared library, at load time;
   the row `weak` (a `hint`) and the note of the joined function name it. A definition that is not weak comes before a weak one when the given objects have both.
 - `--safety` computes a float operation only on constants. Of any other float result it knows the width, and of a compare that it is one of four values, so a shift
   amount or an index that comes from a float often stays `unknown`.
@@ -1667,9 +1943,16 @@ that gives a callee an address of its own frame is refused.
   two words (`--fix-cortex-a53-843419` can) makes a program for which `f.Loaded` does not hold.
 - Other read-only data (tables, strings, small constants) has no Stave text. `a64lift` and `a64safe` take it as `f.blobs`: a load at a fixed place gives its bytes, and `BlobAt` and `RMapOk` say that memory holds them. `a64safe` refuses a load
   at a computed place; `a64outside` reads it as lent memory.
+  `lift_ok_ro` and `run_ok_ro` (`A64Run/{SoundRo,LoopRo}.lean`) carry a value of the model with `f.blobs` over to the machine, `ro_returns` (`A64Safe/RoEnd.lean`) does it for a theorem `f.strict`.
+- `A64Safe/ConstVc.lean`: conditions for accesses whose bounds come from the bytes of a constant table. A load from the table lies between its smallest and its largest entry, a store must lie outside the table,
+  and `ConstsHold` says that memory holds the bytes at the start. It has no rule for a function with calls. `A64Safe/ConstTest.lean`: a table of indexes that is right, and one with an entry that is too large.
 - `clz`, `rbit`, `rev16`, `rev32`, `rev64` and a rotation by a register are lifted for `--safety`. They have no Stave text.
+- Jump tables of GCC and clang (`br` behind a load from a read-only table) are lifted for `--safety`. The table belongs to the code: `Placed` says that memory holds its entries at the place that the two address words name (`TableAt`), and
+  `objects.py` reads the entries from the object. In the model the load of an entry is a row of comparisons of the index; an index behind the last entry is an access `outside`, so a table that was read too short gives no wrong theorem.
+  A `br` whose table is not recognised (among them a tail call through a register, and tables whose address a linker folded into one `adr`) is refused. These functions have no Stave text.
+- `A64Run/Rec.lean` has the induction over a falling measure and the stack that it needs. Functions of integers that call themselves are refused.
 - Refused, with the reason: writable data outside the function, calls to code without a symbol, a jump to a function that keeps less, uses more frame or returns another type, recursion, structs and pointers as
-  parameters, arguments on the stack, `f32` and `f16`, byte and halfword stores, byte and halfword loads beside the low end of a spilled value, vectors beyond a constant that is stored to the own frame or folded, and a compare of four equal lanes with a constant whose pairs differ.
+  parameters, arguments on the stack, `f16`, loads and stores of `f32`, a result or a branch of the exact model that depends on an instruction without a rule, byte and halfword stores, byte and halfword loads beside the low end of a spilled value, vectors beyond a constant that is stored to the own frame or folded, and a compare of four equal lanes with a constant whose pairs differ.
 - The commands `lift_check`, `stave_check` and the tests with planted faults read definitions with `evalConst`, which is `unsafe`. It only chooses the
   terms; the kernel checks them. Some functions of the planner, the printers and the
   commands are `partial`. No theorem speaks about an `unsafe` or a `partial` definition.
@@ -1680,6 +1963,10 @@ that gives a callee an address of its own frame is refused.
 - `A64Run/Lift.lean`: the symbolic run and `Fn.check`. Rules in files of their own: `Sign.lean` (bit fields, signed products), `FloatE.lean` (scalar floats).
 - `A64Run/{ValI,Forms,SignSound,FloatSound}.lean`: value rules. `A64Run/Fix.lean`: a conversion with a scale is the conversion times a power of two. `A64Run/{MemI,PtrI,VecI,FloatMem}.lean`: the own stack frame. `A64Run/{Block,Sound,Loop}.lean`: blocks, calls, the whole function.
 - `A64Run/Slots.lean`: the text form of a word whose immediate the linker fills in: `%page:RD:K`, `%ldrd:RT:RN:K`, `%ldrq:RT:RN:K`, `%tail:K` and the constants `=HEX`. `scripts/a64run/constants.py` tests the reader.
+- `A64Run/TableSound.lean`: jump tables. `A64Run/tables.py` finds them in the words and relocations of an object. `A64Safe/TableTest.lean`: a table that is right, and planted ones with a wrong entry, a missing entry or an index that is not bounded.
+- `orr` as an addition to a place in the own frame: compilers write it when the low bits of the place are 0 and the value fits below them. The rule needs both. The first follows from the frame, which starts at a multiple
+  of 16, and from the scale of an index that is already there. The second is read off the value, or the model tests it: on the other way of the test it stops, and a proof has to show that no run goes there.
+  `scripts/a64jump/{make,flow}.py` write `sw.c` and `flow.c` with their signatures: tables, tail calls, shared ends, loops with several entries and exits, recursion, and planted errors.
 - `A64Run/{Plan,Print,Emit,Why}.lean`: finds heads and frame, prints the model, names the reason of a refusal; not trusted. `A64Run/Check.lean`: the command `lift_check`.
 - `A64Stave/{Check,Sound,Statement,Join}.lean`: the checker of the IR and its theorem. `A64Stave/{Find,Print,Loose}.lean`: certificate and Stave text; not trusted. `A64Stave/Typed.lean`: the typed entry.
 - `A64Stave/Test/`: functions from bytes to IR, and planted faults in words, heads, IR and model that must be refused.

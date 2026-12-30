@@ -7,10 +7,6 @@ namespace A64Run
 
 open A64
 
-def zx : (w : Width) → BitVec w.bits → BitVec 64
-  | .w, v => v.setWidth 64
-  | .x, v => v
-
 @[simp] theorem of64_zx (w : Width) (v : BitVec w.bits) : of64 w (zx w v) = v := by
   cases w
   · have h (v : BitVec 32) : (v.setWidth 64).setWidth 32 = v := by

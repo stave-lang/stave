@@ -110,12 +110,4 @@ def execDM (s : State) : DM → Option State
           advance (putD (putD (applyWb s wb) r1 v1) r2 v2)
       | .error _ => none
 
-def execX (w : BitVec 32) (s : State) : Option State :=
-  match decodeDM w with
-  | some d => execDM s d
-  | none =>
-    match decodeV w with
-    | some v => execV s v
-    | none => (decodeFp w).bind (execFp s)
-
 end A64Run

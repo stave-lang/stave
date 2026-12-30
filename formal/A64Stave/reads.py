@@ -126,8 +126,10 @@ def step(w):
     return use, dfn
 
 
-def follow(code, i, w):
+def follow(code, i, w, jumps):
     n = len(code) // 4
+    if i in jumps:
+        return jumps[i]
     if w >> 26 == 5:
         return [i + sext(w & 0x3ffffff, 26)]
     if w >> 24 == 0x54 or w >> 25 & 63 == 0x1a:
@@ -139,7 +141,7 @@ def follow(code, i, w):
     return [i + 1] if i + 1 < n else []
 
 
-def entry_reads(code, calls):
+def entry_reads(code, calls, jumps={}):
     n, found = len(code) // 4, {}
     every = frozenset((k, r) for k in (GP, FP) for r in range(32))
     seen, work = {}, [(0, every)]
@@ -149,6 +151,8 @@ def entry_reads(code, calls):
             continue
         seen[i] = old = old | seen.get(i, frozenset())
         w, = struct.unpack_from('<I', code, 4 * i)
+        if w & 0xfffffc1f == 0xd61f0000 and i not in jumps:
+            return None
         if i in calls:
             use, dfn = calls[i], [(GP, 0), (FP, 0), (GP, 30)]
         else:
@@ -159,6 +163,6 @@ def entry_reads(code, calls):
         for k, r, bits in use:
             if (k, r) in old:
                 found[k, r] = max(bits, found.get((k, r), 0))
-        for to in follow(code, i, w) if i not in calls else [] if w >> 26 == 0b000101 else [i + 1]:
+        for to in follow(code, i, w, jumps) if i not in calls else [] if w >> 26 == 0b000101 else [i + 1]:
             work.append((to, old - set(dfn)))
     return found

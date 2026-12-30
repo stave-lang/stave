@@ -90,8 +90,8 @@ theorem next1_word {s : State} {w : BitVec 32} {i : Instr} (ha : s.pc.toNat % 4 
 theorem one {s t : State} (h : step s = .next t) : runN 1 s = some t := by
   simp only [runN, next1, h, Option.bind_some]
 
-theorem loaded {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : Fn} {C : Calls} {s0 : State}
-    (hu : Setup img base callee u C s0) {ρ : Env} {st : St} {s : State} (h : Core u ρ s0 st s) (a : BitVec 64) (b : BitVec 8)
+theorem loaded {rbase : Nat → BitVec 64} {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : Fn} {C : Calls} {s0 : State}
+    (hu : Setup img base callee u C s0) {ρ : Env} {st : St} {s : State} (h : Core u ρ s0 st s rbase) (a : BitVec 64) (b : BitVec 8)
     (hi : img a = some b) : s.mem a = some b := by
   rw [h.out a (hu.apart a b hi)]
   exact hu.code a b hi
@@ -136,12 +136,26 @@ theorem okPtr_ok {ρ ρ' : Env} {as : List (Width × E)} {k s j k' s' : Nat} {e 
   congr 1
   rw [BitVec.add_comm, BitVec.sub_add_cancel]
 
-theorem okRV_ok {ρ ρ' : Env} {as : List (Width × E)} {s0 : State} {bt : BitVec 64} {t c : RV} {v : BitVec 64}
-    (h : okRV as t c = true) (hv : RVok ρ s0 bt c v)
-    (ha : ∀ (j : Nat) (w : Width) (e : E), as[j]? = some (w, e) → ρ' j = Val.mk w (e.ev ρ w)) : RVok ρ' s0 bt t v := by
+theorem okBase_ok {ρ ρ' : Env} {as : List (Width × E)} {e e' : E} (h : okBase as e e' = true)
+    (ha : ∀ (j : Nat) (w : Width) (e : E), as[j]? = some (w, e) → ρ' j = Val.mk w (e.ev ρ w)) : ev64 ρ' e = ev64 ρ e' := by
+  unfold okBase at h
+  split at h
+  · rw [decide_eq_true_eq] at h
+    exact (var_ev (ha _ .x _ h)).1.symm
+  · rw [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+    rw [h.1]
+    exact congrArg (· + _) (var_ev (ha _ .x _ h.2)).1.symm
+  · cases h
+
+theorem okRV_ok {rbase : Nat → BitVec 64} {ρ ρ' : Env} {as : List (Width × E)} {s0 : State} {bt : BitVec 64} {t c : RV} {v : BitVec 64}
+    (h : okRV as t c = true) (hv : RVok ρ s0 bt c v rbase)
+    (ha : ∀ (j : Nat) (w : Width) (e : E), as[j]? = some (w, e) → ρ' j = Val.mk w (e.ev ρ w)) : RVok ρ' s0 bt t v rbase := by
   unfold okRV at h
   split at h
   · trivial
+  · rw [beq_iff_eq] at h
+    subst h
+    exact hv
   · rw [beq_iff_eq] at h
     subst h
     exact hv
@@ -186,6 +200,11 @@ theorem okRV_ok {ρ ρ' : Env} {as : List (Width × E)} {s0 : State} {bt : BitVe
     show v.setWidth 32 = _
     rw [← h1]
     exact Eq.trans hv.2 (of64_zx .w _).symm
+  · rename_i k e k' e'
+    rw [Bool.and_eq_true] at h
+    show v = pageOf (ev64 ρ' e)
+    rw [okBase_ok h.2 ha]
+    exact hv
   · cases h
 
 theorem getR_mem {l : List (Nat × RV)} {k : Nat} {v : RV} (h : getR l k = v) (hv : v ≠ .init k) : (k, v) ∈ l := by
@@ -347,7 +366,7 @@ theorem key_of {k : Nat} (h : 64 ≤ k) (h' : k < 96) : vkey (BitVec.ofNat 5 (k 
   rw [BitVec.toNat_ofNat]
   omega
 
-theorem rdK_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem rdK_ok {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     (hv : VecOk ρ s0 st.regs s) {k : Nat} {w : Width} {e : E} (h : rdK st k w = some e) :
     ArgAt s k (Val.mk w (e.ev ρ w)) ∧ (k < 30 ∨ 64 ≤ k) := by
   unfold rdK at h
@@ -369,7 +388,7 @@ theorem rdK_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (h
       exact rdD_ok hv h
     · cases h
 
-theorem res_at {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem res_at {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     (hv : VecOk ρ s0 st.regs s) {f : Bool} {w : Width} {e : E}
     (h : (if f then rdK st 64 w else rdE st 0#5 w) = some e) : ResAt s w (e.ev ρ w) f := by
   cases f
@@ -384,7 +403,7 @@ theorem res_at {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (h
     have h1 := (rdK_ok hr hv h).1
     cases w <;> exact h1
 
-theorem kept_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hcore : Core u ρ s0 st s) {r : Nat}
+theorem kept_ok {rbase : Nat → BitVec 64} {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hcore : Core u ρ s0 st s rbase) {r : Nat}
     (h1 : getR st.regs r = .init r ∨ getR st.regs (r + 128) = .init r) :
     gpr s r = gpr s0 r ∧ (64 ≤ r → r < 96 → low64 s (r - 64) = low64 s0 (r - 64)) := by
   refine ⟨?_, fun h64 h96 => ?_⟩
@@ -403,10 +422,9 @@ theorem kept_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hcore : 
       exact h2.1
     · exact h2.2.1 h1
 
-theorem ret_ok {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : Fn} {C : Calls} {s0 : State}
-    (_ : Setup img base callee u C s0) {ρ : Env} {st : St} {m : Mem} {s : State} {pc : Nat} {rn : Reg} {p : Prog} {w : BitVec 32}
-    (h : retI u pc st rn = .ok p) (hr : Rel u s0 ρ st m s) (hs : step s = execInstr s w (.ret rn)) :
-    Out u base C s0 1 ρ st.n m p s := by
+theorem ret_done {u : Fn} {s0 : State} {rbase : Nat → BitVec 64} {ρ : Env} {st : St} {m : Mem} {s : State} {pc : Nat} {rn : Reg} {p : Prog}
+    {w : BitVec 32} (C : Calls) (h : retI u pc st rn = .ok p) (hr : Rel u s0 ρ st m s rbase) (hs : step s = execInstr s w (.ret rn)) :
+    ∃ t, runN 1 s = some t ∧ ∃ r, Done u s0 t r ∧ ∀ F : Blocks u.sig.ret, p.run C F st.n ρ m = some r := by
   unfold retI at h
   split at h
   · cases h
@@ -426,11 +444,10 @@ theorem ret_ok {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : 
             have hcore := hr.core ρ (Agree.refl _ _)
             simp only [ne_eq, Decidable.not_not] at h30 hlr hsp
             subst h30
-            left
             have kept (r : Nat) (hr' : r ∈ u.sig.keep) : getR st.regs r = .init r ∨ getR st.regs (r + 128) = .init r := by
               have h1 := List.find?_eq_none.1 hk r hr'
               simpa only [Bool.and_eq_true, bne_iff_ne, ne_eq, ← not_or, Decidable.not_not] using h1
-            refine ⟨1, s.setPc (s.readGpr 30#5 .x), Nat.le_refl _, one hs, .inl ⟨e.ev ρ u.sig.ret, ⟨?_, ?_⟩, fun _ => rfl⟩⟩
+            refine ⟨s.setPc (s.readGpr 30#5 .x), one hs, e.ev ρ u.sig.ret, ⟨?_, ?_⟩, fun _ => rfl⟩
             · have h1 := res_at hcore.regs hcore.vec he
               exact h1
             · refine ⟨?_, ?_, fun r hr' => ?_, fun r hr' h64 h96 => ?_, hcore.out, hcore.mapped⟩
@@ -444,6 +461,13 @@ theorem ret_ok {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : 
               · exact (kept_ok hcore (kept r hr')).1
               · exact (kept_ok hcore (kept r hr')).2 h64 h96
           · cases h
+
+theorem ret_ok {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : Fn} {C : Calls} {s0 : State}
+    (_ : Setup img base callee u C s0) {ρ : Env} {st : St} {m : Mem} {s : State} {pc : Nat} {rn : Reg} {p : Prog} {w : BitVec 32}
+    (h : retI u pc st rn = .ok p) (hr : Rel u s0 ρ st m s) (hs : step s = execInstr s w (.ret rn)) :
+    Out u base C s0 1 ρ st.n m p s := by
+  obtain ⟨t, h1, h2⟩ := ret_done C h hr hs
+  exact .inl ⟨1, t, Nat.le_refl _, h1, .inl h2⟩
 
 theorem branch_inv {c : Cnd} {a b : Res} {p : Prog} (h : branch c a b = .ok p) :
     ∃ x y, a = .ok x ∧ b = .ok y ∧ p = .ite c x y := by

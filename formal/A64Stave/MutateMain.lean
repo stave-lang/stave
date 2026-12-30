@@ -145,6 +145,11 @@ def mP : Prog → List (String × Prog)
   | .store w s o v k => ("drop", k) :: ("width", .store (flip w) s o v k) :: ("size", .store w (s + 16) o v k) :: ("offset", .store w s (off4 o) v k) ::
       (hop w s o v k) ++ ((mE o).map fun (n, o) => (n, .store w s o v k)) ++ ((mE v).map fun (n, v) => (n, .store w s o v k)) ++
       (mP k).map fun (n, k) => (n, .store w s o v k)
+  | .loadN h o k => ("width", .loadN (!h) o k) :: ("offset", .loadN h (off4 o) k) ::
+      ((mE o).map fun (n, o) => (n, .loadN h o k)) ++ (mP k).map fun (n, k) => (n, .loadN h o k)
+  | .storeN h s o v k => ("drop", k) :: ("width", .storeN (!h) s o v k) :: ("size", .storeN h (s + 16) o v k) :: ("offset", .storeN h s (off4 o) v k) ::
+      ((mE o).map fun (n, o) => (n, .storeN h s o v k)) ++ ((mE v).map fun (n, v) => (n, .storeN h s o v k)) ++
+      (mP k).map fun (n, k) => (n, .storeN h s o v k)
 
 def mProgs (ps : List Prog) : List (String × Nat × Prog × List Prog) :=
   (List.range ps.length).flatMap fun h => match ps[h]? with

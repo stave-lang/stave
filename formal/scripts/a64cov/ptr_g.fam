@@ -1,0 +1,238 @@
+family ptrleast
+axes: el=int pl=arg ac=index ct=for ca=own id=checksum
+T: u32 u8 u16
+helper head: {"ptr": "$T", "cases": [{"arg": 1, "op": "==", "to": 0, "count": 0}, {"arg": 1, "op": "==", "to": 1, "count": 1}, {"arg": 1, "op": "==", "to": 2, "count": 2}, {"arg": 1, "op": "==", "to": 3, "count": 3}, {"count": 4}]}, u32 -> u32
+u32 @head(const $T *p, u32 n) {
+  u32 i, s = 0;
+  for (i = 0; i < n && i <%off1:<%%<=%> 4; i++) s += (u32)p[i];
+  return s;
+}
+main use: $T*4, u32 -> u32
+u32 @use(const $T *a, u32 k) {
+  return @head(a<%offset:%% + 1%>, k | 8) + @head(a, k);
+}
+
+family ptrcross
+axes: el=int pl=arg ac=index ct=if ca=own id=search
+T: u32 u16 u64
+K: 9 12 7
+M: 4 5 3
+helper pick: $T@1, u32, $T@3, u32, u32, u32 -> u32
+u32 @pick(const $T *a, u32 an, const $T *b, u32 bn, u32 i, u32 j) {
+  if (<%nocheck:i >= an || j >= bn%%j >= an || i >= bn%>) return 0;
+  return (u32)(a[i] ^ b[j]);
+}
+main use: $T, u32, u32 -> u32
+u32 @use($T s, u32 i, u32 j) {
+  $T a[$K], b[$M];
+  u32 k;
+  for (k = 0; k < $K; k++) a[k] = s + ($T)k;
+  for (k = 0; k < $M; k++) b[k] = s ^ ($T)k;
+  return @pick(a, $K, b, <%count:$M%%$K%>, i, j);
+}
+
+family ptrreuse
+axes: el=int pl=heap ac=offset ct=if ca=library id=allocator
+helper fresh: u32 -> {"ptr": "u32", "count": 2, "null": true, "heap": true}
+u32 *@fresh(u32 v) {
+  u32 *p = malloc(2 * sizeof(u32));
+  <%null:if (!p) return 0;%%%>
+  p[0] = v;
+  p[1] = ~v;
+  return p;
+}
+main use: u32 -> u32
+u32 @use(u32 k) {
+  u32 *p = @fresh(k), *q, r;
+  if (!p) return 0;
+  r = p[k & 1];
+  free(p);
+  q = @fresh(r);
+  if (!q) return r;
+  r += <%freed:q%%p%>[1];
+  free(q);
+  return r;
+}
+
+family ptrmember
+axes: el=int pl=field ac=offset ct=if ca=own id=state
+K: 6 9 4
+common:
+struct set { u32 n; u32 cells[$K]; };
+helper bump: {"ptr": "u32", "count": ${K+1}, "type": "struct set"}, {"ptr": "u32", "count": 1, "overlap": [0]} -> u32
+u32 @bump(const struct set *s, u32 *m) {
+  <%order:*m += 1;
+  if (s->n >= $K) return 0;%%if (s->n >= $K) return 0;
+  *m += 1;%>
+  return s->cells[s->n];
+}
+main use: u32, u32 -> u32
+u32 @use(u32 k, u32 v) {
+  struct set s;
+  u32 i, r = v;
+  s.n = k;
+  for (i = 0; i < $K; i++) s.cells[i] = v + i;
+  r += @bump(&s, &s.n);
+  return r + @bump(&s, <%offset:&s.cells[$K - 1]%%&s.cells[$K]%>);
+}
+
+family ptrdecimal
+axes: el=int pl=arg ac=index ct=recursion ca=own id=number
+K: 4 6 5
+helper put: u8@1, u32, u32 -> u32
+u32 @put(u8 *d, u32 cap, u32 v) {
+  u32 k = v >= 10 ? @put(d, cap, v / 10) : 0;
+  if (k <%off1:<%%<=%> cap) d[k] = (u8)('0' + v % 10);
+  return k + 1;
+}
+main use: u32 -> u32
+u32 @use(u32 v) {
+  u8 d[$K];
+  u32 n = @put(d, <%count:$K%%10%>, v);
+  <%^nocheck.2:if (n > $K) n = $K;%%%>
+  return d[n - 1];
+}
+
+family ptrconsume
+axes: el=int pl=heap ac=index ct=for ca=library id=allocator
+K: 6 10 4
+helper load: {"ptr": "u32", "len": 1, "heap": true}, u32, u32 -> {"ptr": "u32", "in": 0, "null": true}
+u32 *@load(u32 *p, u32 n, u32 v) {
+  u32 i;
+  if (!(v & 3)) {
+    free(p);
+    return 0;
+  }
+  for (i = 0; <%off1:i < n%%i <= n%>; i++) p[i] = v + i;
+  return p;
+}
+main use: u32 -> u32
+u32 @use(u32 v) {
+  u32 *p = malloc($K * sizeof(u32)), *q, r;
+  if (!p) return 0;
+  q = @load(p, $K, v);
+  if (!q) <%freed_twice:return 0;%%{
+    free(p);
+    return 0;
+  }%>
+  r = q[v % $K];
+  free(q);
+  return r;
+}
+
+family ptrzeroed
+axes: el=int pl=heap ac=index ct=for ca=library id=hashtable
+K: 8 5 16
+helper sum: u32@1, u32 -> u32
+u32 @sum(const u32 *p, u32 n) {
+  u32 i, s = 0;
+  for (i = 0; <%off1:i < n%%i <= n%>; i++) s += p[i];
+  return s;
+}
+main use: u32, u32 -> u32
+u32 @use(u32 a, u32 b) {
+  u32 *t = <%unwritten:calloc($K, sizeof(u32))%%malloc($K * sizeof(u32))%>, r;
+  if (!t) return 0;
+  t[a % $K]++;
+  t[b % $K]++;
+  r = @sum(t, $K) + t[(a + 1) % $K];
+  free(t);
+  return r;
+}
+
+family ptrinterior
+axes: el=int pl=heap ac=walk ct=while ca=library id=allocator
+K: 5 8 6
+helper close: {"ptr": "u32", "len": 1, "heap": true}, u32 -> u32
+u32 @close(u32 *p, u32 n) {
+  u32 s = 0;
+  while (n <%off1:%%+ 1 %>> 0) s += p[--n];
+  free(p);
+  return s;
+}
+main use: u32 -> u32
+u32 @use(u32 v) {
+  u32 *p = malloc($K * sizeof(u32)), *q = p;
+  if (!p) return 0;
+  while (q < p + $K) *q++ = v++;
+  q = p;
+  while (q < p + $K - 1 && (*q & 3)) q++;
+  v ^= *q;
+  return v + @close(<%offset:p%%q%>, 1);
+}
+
+family ptrheaptree
+axes: el=int pl=arg ac=index ct=recursion ca=own id=checksum
+T: u32 u16 u64
+K: 7 10 5
+helper sum: $T@1, u32, u32 -> $T
+$T @sum(const $T *p, u32 n, u32 i) {
+  if (i <%off1:>=%%>%> n) return 0;
+  if (i > 0x3fffffff) return p[i];
+  return p[i] ^ (@sum(p, n, 2 * i + 1) + @sum(p, n, 2 * i + 2));
+}
+main use: $T*$K, u32 -> $T
+$T @use(const $T *a, u32 i) {
+  return @sum(a, <%count:$K%%$K * 2%>, i & 3);
+}
+
+family ptrlap
+axes: el=int pl=arg ac=masked ct=if ca=own id=ringbuffer
+T: u16 u32 u8
+K: 8 4 16
+helper at: {"ptr": "$T", "size": {"args": [1], "mul": 1, "add": 1}}, u32, u32 -> $T
+$T @at(const $T *p, u32 mask, u32 i) {
+  return p[<%off1:i & mask%%i % ((u64)mask + 2)%>];
+}
+main use: $T, u32, u32 -> $T
+$T @use($T s, u32 i, u32 j) {
+  $T a[$K];
+  u32 k;
+  for (k = 0; k < $K; k++) a[k] = s + ($T)k;
+  return @at(a, <%count:$K - 1%%$K%>, i | j) ^ @at(a, $K - 1, j);
+}
+
+family ptrmiddle
+axes: el=int pl=arg ac=end ct=for ca=own id=checksum
+T: u32 u16 u8
+helper sum: $T@1, u32 -> u32
+u32 @sum(const $T *p, u32 n) {
+  u32 i, s = 0;
+  for (i = 0; <%off1:i < n%%i <= n%>; i++) s += (u32)p[i];
+  return s;
+}
+helper body: $T@1, u32 -> u32
+u32 @body(const $T *p, u32 n) {
+  <%^nocheck:if (!n) return 0;%%%>
+  return @sum(p, n - 1) ^ (u32)p[n - 1];
+}
+helper frame: $T@1, u32, u32 -> u32
+u32 @frame(const $T *p, u32 n, u32 skip) {
+  if (skip > n) skip = n;
+  return @body(p + skip, n - <%^offset:skip%%skip / 2%>);
+}
+main use: $T@1, u32, u32 -> u32
+u32 @use(const $T *p, u32 n, u32 k) {
+  return @frame(p, n, k) + @frame(p, n, 1);
+}
+
+family ptrflag
+axes: el=int pl=arg ac=index ct=if ca=own id=state
+T: u32 u64 u16
+K: 6 4 8
+helper get: {"ptr": "$T", "cases": [{"arg": 1, "op": "!=", "to": 0, "count": $K}, {"count": 1}]}, u32 -> $T
+$T @get(const $T *p, u32 all) {
+  $T s = p[0];
+  u32 i;
+  if (!all) return s;
+  for (i = 1; i <%off1:<%%<=%> $K; i++) s ^= p[i];
+  return s;
+}
+main use: $T, u32 -> $T
+$T @use($T x, u32 k) {
+  $T a[$K], b[1];
+  u32 i;
+  for (i = 0; i < $K; i++) a[i] = x + ($T)i;
+  b[0] = x;
+  return @get(<%swap:k & 1 ? a : b%%k & 1 ? b : a%>, k & 1);
+}

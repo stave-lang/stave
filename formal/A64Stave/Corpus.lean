@@ -40,7 +40,7 @@ def liftAll (lines : List String) : List (String × Except String Item) := Id.ru
       let cc := (rest.headD "0").toNat!
       let callees := (rest.drop 1).take cc
       let data := dataOf (rest.drop (1 + cc))
-      let raw := (rest.drop (1 + cc)).filter (!isDatum ·)
+      let raw := (rest.drop (1 + cc)).filter fun s => !isDatum s && !isEdge s
       let ds := callees.filterMap fun c => (done.find? fun p => p.1 == c).bind fun p => p.2.toOption.map (·.d)
       if raw.any (·.startsWith "!") || ds.length != cc then done := (name, .error "callee") :: done
       else match plan (raw.map slotOf) args (widthIn ret) (ds.map fun d => ⟨d.lifted.u.sig, d.total⟩) (locs := locs) (fret := ret == "d") (data := data) with

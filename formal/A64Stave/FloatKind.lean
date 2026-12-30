@@ -85,6 +85,8 @@ def kFlow (cs : List Callee) (a : Area) (cells : List (Nat × May)) : Prog → A
   | .store w _ o v k, vs => match a.key w o with
     | some c => (.cell c, [kU vs v]) :: kFlow cs a cells k vs
     | none => kFlow cs a cells k vs
+  | .loadN _ _ k, vs => kFlow cs a cells k (vs.push (some .bits))
+  | .storeN _ _ _ _ k, vs => kFlow cs a cells k vs
 
 def spots : Prog → List (Width × Option Nat)
   | .bind _ _ k => spots k
@@ -167,6 +169,8 @@ def kNeed (cs : List Callee) (rc : Cls) (a : Area) (ks : Guess) : Prog → Array
   | .callP w g as k, vs => wantAll as (callArgs cs w g) ++ kNeed cs rc a ks k (vs.push (some (kCall cs w g)))
   | .load w o k, vs => kNeed cs rc a ks k (vs.push (kUAt a ks.cells w o))
   | .store w _ o v k, vs => (if kUAt a ks.cells w o = some .dbl then wanted v else []) ++ kNeed cs rc a ks k vs
+  | .loadN _ _ k, vs => kNeed cs rc a ks k (vs.push (some .bits))
+  | .storeN _ _ _ _ k, vs => kNeed cs rc a ks k vs
 
 def kFill (l : List Nat) (k : List May) : List May :=
   k.zipIdx.map fun (c, i) => if c = none ∧ l.contains i then some .dbl else c

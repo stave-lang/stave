@@ -254,7 +254,7 @@ theorem read_w (s : State) (r : Reg) : of64 .w (s.readGpr r .x) = of64 .w (s.rea
   rw [readGpr_eq, readGpr_eq, of64_zx]
   rfl
 
-theorem signI_bitfield {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem signI_bitfield {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {op : BitfieldOp} {w : Width} {rd rn : Reg} {n : BitVec 1} {immr imms : BitVec 6} {v : Reg × Width × E}
     (h : signI (rdE st) (lowE st) ubfmE (.bitfield op w rd rn n immr imms) = some v) :
     ValOk ρ s (.bitfield op w rd rn n immr imms) (ofSI v) := by
@@ -348,7 +348,7 @@ theorem shl_low (x y : BitVec 64) (k : Nat) (hk : 32 ≤ k) (h : ∀ i, i < 32 �
   · rw [decide_eq_true h1, Bool.not_true, Bool.and_false, Bool.false_and, Bool.false_and]
   · rw [h (i - k) (by omega)]
 
-theorem highE_inv {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem highE_inv {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {d rn rm : Reg} {o : Bin} {k : BitVec 6} {v : Reg × Width × E} (h : highE d rn rm o k.toNat (rdE st) (lowE st) = some v) :
     ∃ a e, v = (d, .x, .bin o a e) ∧ s.readGpr rn .x = zx .x (a.ev ρ .x) ∧
       applyShift .x .lsl (s.readGpr rm .x) k.toNat = zx .x (e.ev ρ .x) := by
@@ -365,7 +365,7 @@ theorem highE_inv {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State}
     · exact shl_low _ _ _ hk h3
   · cases h
 
-theorem signI_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem signI_ok {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     {i : Instr} {v : Reg × Width × E} (h : signI (rdE st) (lowE st) ubfmE i = some v) : ValOk ρ s i (ofSI v) := by
   cases i with
   | bitfield op w rd rn n immr imms => exact signI_bitfield hr h
@@ -420,7 +420,7 @@ theorem signI_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} 
     rfl
   | _ => cases h
 
-theorem valX_sound {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem valX_sound {rbase : Nat → BitVec 64} {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s rbase)
     (hf : FlagsOk ρ st.fl s) {i : Instr} {v : VI} (h : valX st i = some v) : ValOk ρ s i v := by
   unfold valX at h
   split at h

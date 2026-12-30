@@ -45,17 +45,23 @@ def goQ (c : Cfg) (src : Rank) : Abs → Nat → Q → Bool
   | _, _, .ret _ => true
   | A, n, .bind w r k => goQ c src (A.bind c.M n w r) (n + 1) k
   | A, n, .ite g t f =>
-    (match assume c.M A g true with | some A => goQ c src A n t | none => true) &&
-      (match assume c.M A g false with | some A => goQ c src A n f | none => true)
+    (match grasp c.M A g true with | some A => goQ c src A n t | none => true) &&
+      (match grasp c.M A g false with | some A => goQ c src A n f | none => true)
   | A, _, .jump h as => jumpQ c src A h as
   | A, n, .callT w g as k => goQ c src (A.push n w (callE c.M A w g as)) (n + 1) k
   | A, n, .callP _ w _ _ k => goQ c src (A.push n w ⟨none, full w⟩) (n + 1) k
   | A, n, .load pc w size o k =>
     let r := landing c.M A o w size
     (has c .wild pc || decide (r.2 + widthBytes w ≤ size)) &&
-      (has c .raw pc || decide (size < r.1 + widthBytes w) || (decide (size < 2 ^ 20) && filled c.M A (r.1, min r.2 (size - widthBytes w)) (widthBytes w))) &&
+      (has c .raw pc || decide (size < r.1 + widthBytes w) || (decide (size < 2 ^ 20) && filled c.M A (r.1, min r.2 (size - widthBytes w)) (widthBytes w)) || reach c.M A o r (widthBytes w)) &&
       goQ c src (A.push n w ⟨none, full w⟩) (n + 1) k
   | A, n, .store pc w size o _ k => (has c .wild pc || decide ((landing c.M A o w size).2 + widthBytes w ≤ size)) && goQ c src (A.write c.M w size o) n k
+  | A, n, .loadN pc h size o k =>
+    let r := landingN c.M A o h size
+    (has c .wild pc || decide (r.2 + nBytes h ≤ size)) &&
+      (has c .raw pc || decide (size < r.1 + nBytes h) || (decide (size < 2 ^ 20) && filled c.M A (r.1, min r.2 (size - nBytes h)) (nBytes h))) &&
+      goQ c src (A.push n .w (smallE h)) (n + 1) k
+  | A, n, .storeN pc h size o _ k => (has c .wild pc || decide ((landingN c.M A o h size).2 + nBytes h ≤ size)) && goQ c src (A.writeB c.M (nBytes h) size o) n k
   | A, n, .note pc t k => (has c t.why pc || noteOk c.M A t) && goQ c src A n k
 
 def headQ (c : Cfg) (qs : List Q) (h : Nat) : Bool :=

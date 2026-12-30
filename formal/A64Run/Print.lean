@@ -84,7 +84,7 @@ partial def pe (ns : Names) (w : Width) (e : E) : String × Nat :=
     let opS := match op with
       | .rbit => ".rbit" | .rev16 => ".rev16" | .rev32 => ".rev32" | .rev64 => ".rev64" | .clz => ".clz"
     let wS := match w with | .w => ".w" | .x => ".x"
-    (s!"evBit {opS} {wS} {pa ns w a}", 1)
+    (s!"(evBit {opS} {wS} {pa ns w a} : BitVec {w.bits})", 1)
 
 end
 
@@ -150,6 +150,8 @@ def usesP (n : Nat) : Prog → Nat
   | .callP _ _ as k => usesA n as + usesP n k
   | .load _ o k => usesE n o + usesP n k
   | .store _ _ o v k => usesE n o + usesE n v + usesP n k
+  | .loadN _ o k => usesE n o + usesP n k
+  | .storeN _ _ o v k => usesE n o + usesE n v + usesP n k
 
 structure Style where
   blocks : List String
@@ -203,7 +205,12 @@ partial def pp (v : Style) (k : Nat) (n : Nat) (ns : Names) (p : Prog) : String 
     pad k ++ s!"ld{w.bits} m {pa ns .x o} >>= fun (v{n} : {tyOf w}) =>\n" ++
       pp v k (n + 1) ((n, ⟨s!"v{n}", w, 2⟩) :: ns) rest
   | .store w size o x rest =>
-    pad k ++ s!"st{w.bits} {size} m {pa ns .x o} {pa ns w x} >>= fun (m : Mem) =>\n" ++ pp v k n ns rest
+    pad k ++ s!"st{w.bits} {size} {if v.mem then "m" else "noMem"} {pa ns .x o} {pa ns w x} >>= fun (m : Mem) =>\n" ++ pp v k n ns rest
+  | .loadN h o rest =>
+    pad k ++ s!"ldN m {pa ns .x o} {h} >>= fun (v{n} : {tyOf .w}) =>\n" ++
+      pp v k (n + 1) ((n, ⟨s!"v{n}", .w, 2⟩) :: ns) rest
+  | .storeN h size o x rest =>
+    pad k ++ s!"stN {size} m {pa ns .x o} {h} {pa ns .w x} >>= fun (m : Mem) =>\n" ++ pp v k n ns rest
 
 def paramName (nm : String) (w : Width) : String :=
   match w, nm.toList with

@@ -1,4 +1,4 @@
-import A64Run.FloatM
+import A64Run.Tls
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -59,12 +59,48 @@ def next1 (s : State) : Option State :=
   | .ask (.pac (.bti _)) t => some (advance t)
   | .ask (.pac .paciasp) t => some (advance t)
   | .ask (.pac .autiasp) t => some (advance t)
-  | .unmodeled w t => execX w t
+  | .ask (.barrier _) t => some (advance t)
+  | .ask (.hint _) t => some (advance t)
+  | .ask (.prefetch _ _) t => some (advance t)
+  | .ask (.clrex _) t => some (advance t)
+  | .ask (.atomic ..) t | .fault (.memAlign _) t => stepAtom t
+  | .unmodeled w t => execY w t
   | _ => none
 
 def runN : Nat → State → Option State
   | 0, s => some s
   | k + 1, s => (next1 s).bind (runN k)
+
+theorem step_tp (s : State) : outTp (step s) = tpOf s := by
+  unfold step
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · rfl
+      · exact instr_tp _ _ _
+
+theorem next1_tp {s t : State} (h : next1 s = some t) : tpOf t = tpOf s := by
+  have h1 := step_tp s
+  unfold next1 at h
+  split at h <;> rename_i h2 <;> first | (rw [h2] at h1) | skip
+  all_goals first
+    | (cases h; done)
+    | (cases h; exact h1)
+    | (cases h; exact (tp_advance _).trans h1)
+    | exact (stepAtom_tp h).trans h1
+    | exact (execY_tp h).trans h1
+
+theorem runN_tp {k : Nat} : ∀ {s t : State}, runN k s = some t → tpOf t = tpOf s := by
+  induction k with
+  | zero => intro s t h; cases h; rfl
+  | succ k ih =>
+    intro s t h
+    unfold runN at h
+    rw [Option.bind_eq_some_iff] at h
+    obtain ⟨s', h1, h2⟩ := h
+    exact (ih h2).trans (next1_tp h1)
 
 def wordAt (m : Mem) (a : BitVec 64) : Option (BitVec 32) :=
   State.readU32 { State.empty with mem := m } a
@@ -97,12 +133,27 @@ inductive Slot where
   | adrAt (rd : Reg) (k : Nat)
   | memLo (op : LoMem) (rt rn : Reg) (k : Nat)
   | litAt (op : LoMem) (rt : Reg) (k : Nat)
+  | tabLo (rd rn : Reg) (k : Nat) (mw : MemWidth) (rel : Bool) (ents : List Nat)
+  | tls (hi : Bool) (rd rn : Reg) (k : Nat)
+  | gotLo (rt rn : Reg) (g k : Nat)
   deriving DecidableEq, Repr
 
 def pcOf (base : BitVec 64) (i : Nat) : BitVec 64 :=
   base + BitVec.ofNat 64 (4 * i)
 
 def pageOf (a : BitVec 64) : BitVec 64 := a &&& ~~~0xfff#64
+
+def EntryAt (img : Mem) (mw : MemWidth) (a : BitVec 64) (v : BitVec 64) : Prop :=
+  match mw with
+  | .b => img a = some (v.setWidth 8) ∧ v.toNat < 2 ^ 8
+  | .h => State.readU16 { State.empty with mem := img } a = some (v.setWidth 16) ∧ v.toNat < 2 ^ 16
+  | .w => wordAt img a = some (v.setWidth 32) ∧ v.toNat < 2 ^ 32
+  | .x => dwordAt img a = some v
+
+def TableAt (img : Mem) (here at_ : BitVec 64) (mw : MemWidth) (rel : Bool) (ents : List Nat) : Prop :=
+  ∀ i e, ents[i]? = some e →
+    if rel then ∃ v : BitVec 32, wordAt img (at_ + BitVec.ofNat 64 (4 * i)) = some v ∧ at_ + v.signExtend 64 = here + BitVec.ofNat 64 e
+    else EntryAt img mw (at_ + BitVec.ofNat 64 (mw.bytes * i)) (BitVec.ofNat 64 e)
 
 def SlotAt (img : Mem) (callee data : Nat → BitVec 64) (a : BitVec 64) : Slot → Prop
   | .word w => wordAt img a = some w
@@ -141,6 +192,11 @@ def SlotAt (img : Mem) (callee data : Nat → BitVec 64) (a : BitVec 64) : Slot 
     | .ldr .w true .x => ∃ w imm, wordAt img a = some w ∧
         decode w = some (.ldrswLit rt imm) ∧ a + (imm.signExtend 64 <<< 2) = data k
     | _ => False
+  | .tabLo rd rn k mw rel ents => (∃ w, ∃ imm : BitVec 12, wordAt img a = some w ∧
+      decode w = some (.addSubImm .add .x rd rn imm false) ∧ imm.setWidth 64 = data k &&& 0xfff#64) ∧ TableAt img a (data k) mw rel ents
+  | .tls hi rd rn _ => ∃ w imm, wordAt img a = some w ∧ decode w = some (.addSubImm .add .x rd rn imm hi)
+  | .gotLo rt rn g k => ∃ w imm, wordAt img a = some w ∧ decode w = some (.ldr .x rt (.unsignedOff rn imm)) ∧
+      imm.setWidth 64 <<< 3 = data g &&& 0xfff#64 ∧ dwordAt img (data g) = some (data k)
 
 def BlobAt (img : Mem) (bs : List (BitVec 8)) (base : BitVec 64) : Prop :=
   base.toNat + bs.length ≤ 2 ^ 64 ∧ ∀ j b, bs[j]? = some b → img (base + BitVec.ofNat 64 j) = some b
