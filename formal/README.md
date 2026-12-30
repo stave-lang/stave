@@ -1716,6 +1716,7 @@ call through a register at word `PC`, and `&aI|NAME|SPEC` and `&gJ|NAME|SPEC` fo
   `[assume got:fixed]`: the linked program keeps this definition and this load, and nothing writes the table.
 - A finding that rests on an invented answer of unknown code is `unknown`, never `input`.
 - An `input` of a function with a local symbol that code of the same object calls is `unknown` in the table of covered functions, unless the debug information says that the code is not optimised: the compiler may have dropped a test that none of these calls needs.
+- A function that returns or uses a register in which a call of a function without a result left something is `unknown` (`A64Stave/results.py`): the C text forgot to set the result. The rule reads the machine code, no theorem does. It accepts a register that the code of the callee never writes, as gcc keeps values over such calls, and it knows calls that never return.
 - A jump without a relocation to the first byte behind a function is no tail call. Unoptimised code of clang ends an unreachable branch that way, and it then runs into the next function. A real tail call to the function that stands directly behind is refused with it.
 
 - Nothing says that such a function ends. The model has a number of rounds, and the theorem holds for each number.

@@ -1,6 +1,6 @@
 import os, re, struct
 
-import atomics, border, fresh, objects, outside, regions, safety, variadic
+import atomics, border, fresh, objects, outside, regions, results, safety, variadic
 
 HEAD = ['function', 'object', 'symbol', 'covered', 'verdict', 'basis', 'class', 'kind', 'address', 'theorem', 'assumes', 'open', 'cause', 'detail', 'source', 'silent']
 CLASS = {'outside': 'stops', 'access': 'stops', 'null': 'stops', 'brk': 'stops', 'trap': 'stops', 'unwritten': 'unwritten', 'freed': 'heap', 'freed_twice': 'heap',
@@ -478,6 +478,10 @@ def table(program, paths, names, rows_of, where, loose):
             found[n][0].update(covered='no', verdict='unknown', cause=why_not)
     held = [n for n, (j, _, _) in found.items() if j['verdict'] in ('proved', safety.ONE_ARRAY)]
     below = {c for n in held for c in under(n) if c not in held}
+    empty = results.open_(program, whole, [*held, *below])
+    for n in held:
+        if found[n][0]['verdict'] == 'proved' and (at := next((c for c in [n, *sorted(under(n))] if c in empty), None)):
+            found[n][0].update(covered='no', verdict='unknown', cause=empty[at] if at == n else f'calls {at}: {empty[at]}')
     names = {**{c: rested(rows_of.get(c, [])) | about(program, whole[c], raw(program, whole[c]), program.said.get(objects.place(whole[c]), (0, None))[1]) for c in below}, **{n: used[n] for n in held}}
     for n in atomics.open_(program, whole, under, names, variadic.signature):
         names[n] = names[n] | {atomics.OPEN}

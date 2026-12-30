@@ -5,7 +5,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STAVE = os.path.join(HERE, '..', '..', 'A64Stave')
 sys.dont_write_bytecode = True
 sys.path[:0] = [STAVE, os.path.join(STAVE, '..', 'A64Run')]
-import atomics, chain, extra, fresh, objects, outside, own, shapes, silent, verdict
+import atomics, chain, extra, fresh, objects, outside, own, results, shapes, silent, verdict
 
 TOOL = '''#!{python}
 import os, sys, time
@@ -372,14 +372,51 @@ def aligned(same):
 PTR = {'ptr': 'u32', 'count': 4}
 
 
-def laid(said, goal, bind={}):
+def laid(said, goal, bind={}, gives={}):
     program, at = Program(said), 0
     for n, d in list(program.names.items()):
         program.names[n] = d = d._replace(value=at, bind=bind.get(n, 1))
         at += d.size
-    program.said = {objects.place(d): (d, said[n][0], 'u32') for n, d in program.names.items()}
+    program.said = {objects.place(d): (d, said[n][0], gives.get(n, 'u32')) for n, d in program.names.items()}
     program.words = {d.value: [f'{0x94000000 | (program.names[goal[n]].value - d.value) // 4 - k & 0x3ffffff:x}' if w == BL else w for k, w in enumerate(said[n][1])] for n, d in program.names.items()}
     return program
+
+
+EMPTY = {
+    'returns what a void call left': (['u32'], 'u32', [BL, RET], 'quiet', 'no'),
+    'gives no result itself': (['u32'], 'void', [BL, RET], 'quiet', 'yes'),
+    'sets its result after the call': (['u32'], 'u32', [BL, '52800020', RET], 'quiet', 'yes'),
+    'sets it on one way only': (['u32'], 'u32', [BL, '34000053', '52800020', RET], 'quiet', 'no'),
+    'loads its result': ([PTR], 'u32', ['aa0003f3', BL, 'b9400260', RET], 'quiet', 'yes'),
+    'loads it with an exclusive load': ([PTR], 'u32', ['aa0003f3', BL, '885f7e60', RET], 'quiet', 'yes'),
+    'adds in memory and gives the old value': ([PTR], 'u32', ['aa0003f3', BL, 'b8330260', RET], 'quiet', 'yes'),
+    'uses what the call left': (['u32'], 'u32', [BL, '11000400', RET], 'quiet', 'no'),
+    'stores what the call left': ([PTR], 'void', ['aa0003f3', BL, 'b9000260', RET], 'quiet', 'no'),
+    'returns the result of the call': (['u32'], 'u32', [BL, RET], 'word', 'yes'),
+    'takes a float for a word': (['u32'], 'u32', [BL, RET], 'real', 'no'),
+    'takes a word for a float': (['u32'], 'f64', [BL, RET], 'word', 'no'),
+    'returns the float of the call': (['u32'], 'f64', [BL, RET], 'real', 'yes'),
+    'sets a float after the call': (['u32'], 'f64', [BL, '1e6e1000', RET], 'quiet', 'yes'),
+    'only compares the float': (['u32'], 'f64', [BL, '1e602008', RET], 'quiet', 'no'),
+    'nothing sets the result': ([], 'u32', ['52800021', RET], '', 'no'),
+    'hands its argument back': (['u32'], 'u32', [RET], '', 'yes'),
+    'keeps its argument over a call that leaves it alone': (['u32'], 'u32', [BL, RET], 'calm', 'yes'),
+    'keeps it over a call that stores two vectors there': (['u32'], 'u32', [BL, RET], 'pair', 'yes'),
+    'fails and never comes back': (['u32'], 'u32', ['34000060', '52800020', RET, BL, '11000400'], 'dies', 'yes'),
+    'hands a float back as a word': (['f64'], 'u32', [RET], '', 'no'),
+}
+
+
+def given_back(same):
+    out = {}
+    for n, (args, ret, words, goal, _) in EMPTY.items():
+        said = {'f': (args, words), 'above': (args, [BL, RET]), 'quiet': (['u32'], ['52800020', RET]), 'word': (['u32'], ['52800020', RET]), 'real': (['f64'], ['52800020', '1e6e1000', RET]), 'calm': (['u32'], ['b4000041', RET, 'd1000421', '17fffffd']), 'pair': (['u32'], ['ad000001', RET]), 'dies': (['u32'], ['d503201f', '17ffffff'])}
+        program = laid(said, {'above': 'f', **({'f': goal} if goal else {})}, {}, {'f': ret, 'above': ret, 'quiet': 'void', 'real': 'f64', 'calm': 'void', 'pair': 'void', 'dies': 'void'})
+        got = {r[0]: r[3] for r in verdict.table(program, None, program.names, {m: [ALL(m)] for m in said}, lambda n: '', {})}
+        out[n] = got['f']
+        same(f'its caller, {n}', got['above'], got['f'])
+        same(f'the called ones, {n}', {got[m] for m in ('quiet', 'word', 'real', 'calm', 'pair', 'dies')}, {'yes'})
+    same('a result that nothing gives', out, {n: t[4] for n, t in EMPTY.items()})
 
 
 def blocks_of_the_heap(same):
@@ -521,6 +558,7 @@ def main():
     replaced(same)
     aligned(same)
     blocks_of_the_heap(same)
+    given_back(same)
     inward(same)
     hollow(same)
     falls(same)
