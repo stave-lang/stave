@@ -216,7 +216,7 @@ def run(d, name, obj, cases, said, *more):
     corpus(root, obj, cases)
     for x in ('A64Stave', 'A64Run', '.lake/build/bin'):
         os.makedirs(f'{tools}/{x}')
-    for x in ('a64safe', 'a64outside', 'a64var', 'a64lift', 'a64need', 'a64pass'):
+    for x in ('a64safe', 'a64outside', 'a64var', 'a64lift', 'a64need', 'a64pass', 'a64ub'):
         open(f'{tools}/.lake/build/bin/{x}', 'w').close()
     os.makedirs(f'{tools}/.lake/build/lib/lean')
     with open(f'{tools}/.lake/build/lib/lean/A64Safe.olean.hash', 'w') as f:

@@ -107,8 +107,8 @@ class Aims:
 
     def arrays(self, f):
         own = f == self.main
-        rows = {n: [v for v in l if v.own == own] for n, l in self.world.arrays.items()}
-        return {n: l for n, l in rows.items() if l and n not in f.params}
+        rows = {n: [v for v in l if v.own == own and (n not in f.params or v.lent)] for n, l in self.world.arrays.items()}
+        return {n: l for n, l in rows.items() if l}
 
     def solve(self):
         jobs = []

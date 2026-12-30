@@ -136,7 +136,7 @@ def code(obj, data, d):
                 if op == 0b000101 and d.value <= to < d.value + d.size:
                     out.append(f'{w:x}')
                     continue
-                t = obj.local_at(d.section, to)
+                t = None if op == 0b000101 and to == d.value + d.size else obj.local_at(d.section, to)
                 out.append('!jump' if t is None else (f'@{call(t.name)}' if op == 0b100101 else f'%tail:{call(t.name)}'))
             else:
                 out.append(f'{w:x}')

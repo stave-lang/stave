@@ -8,7 +8,7 @@ CHECKED = {'addresses'}
 OF_KIND = {'stack:8M': 'stack', 'aligned:args': 'align', 'aligned:loaded': 'align', 'aligned:heap': 'align', 'quad_elems': 'align', 'args_writable': 'const_write', 'loaded_writable': 'const_write', 'loaded_alive': 'dangling'}
 BESIDE_OUTSIDE = {'stores_outside_frame', 'in_bounds'}
 OF_CHECKS = {'sanitizer', *CHECKED}
-REFUSED = set('globals:section border:base effects:table callee:pointer blocks malloc:noreuse free:mapped page_zero'.split())
+REFUSED = set('globals:section border:base effects:table callee:pointer blocks malloc:noreuse free:mapped page_zero aligned:offset heap:written'.split())
 APART = WORDS + SYSTEM
 NAMED = PLAIN | set(WORDS) | set(FACTS)
 OF = ('need', 'words')
@@ -28,7 +28,7 @@ MEANS = {'outside': ACCESS, 'access': ACCESS, 'crosses': FRAME, 'beside': FRAME,
          'signed_overflow': {'signed', 'min_div'}, 'div': {'div0', 'min_div'}, 'object': {'null', 'align', 'read', 'write', 'freed', 'dangling'}, 'bounds': {'read', 'write', 'inner'}, 'local_bounds': {'read', 'write', 'inner'}, 'pointer': {'ptr_arith'},
          'bool_enum': {'bool'}, 'missing_return': {'no_return'}, 'builtin_zero': {'builtin0'}, 'function_type': {'fn_type'}, 'float_cast': {'float_int'}, 'unreachable': {'unreachable', 'falls'}}
 CLASSES = {'stops': ACCESS | FRAME | {'trap', 'jump', 'nullfn', 'falls'}, 'unwritten': {'unwritten', 'heap_unwritten'}, 'endless': {'end', 'stack'}, 'hides': {'div0', 'min_div', 'shift'}, 'contract': {'contract', 'call'}, 'heap': {'freed', 'freed_twice', 'bad_free'}}
-SEEN = set('read write null freed freed_twice unwritten div0 min_div shift contract nullfn end'.split())
+SEEN = set('read write null freed freed_twice unwritten heap_unwritten div0 min_div shift contract nullfn end'.split())
 RESULT = 'result'
 TRUTH = {'end': 'falls', 'endless': 'end'}
 SIZE = {'u8': 1, 'i8': 1, 'bool': 1, 'void': 1, 'u16': 2, 'i16': 2, 'u32': 4, 'i32': 4, 'f32': 4, 'u64': 8, 'i64': 8, 'f64': 8}

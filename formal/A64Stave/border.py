@@ -200,17 +200,17 @@ def grain(debug, at, deep=0):
 class Var:
     def __init__(self, debug, d, base):
         at = debug.get(d, TYPE)
-        self.name, self.line, self.type, self.array = debug.get(d, 0x03), debug.get(d, 0x3b), shape(debug, at), d['tag'] == VARIABLE and has_array(debug, at)
+        self.name, self.line, self.type, self.array = debug.get(d, 0x03), debug.get(d, 0x3b), shape(debug, at), has_array(debug, at)
         said = debug.places(d)
         self.homes, self.stays = {p for b in said if (p := place_of(b, base))}, all(isinstance(b, bytes) and (not b or b[-1] == 0x9f or b[0] != 0x91 and not 0x70 <= b[0] <= 0x8f) for b in said)
         self.home, self.size, self.one, self.firm, self.place = min(self.homes) if len(self.homes) == 1 else None, size_of(debug, at), scalar(debug, at), firm(debug, at), None
-        self.own, self.param, self.points = True, False, points(debug, at)
+        self.own, self.param, self.points, self.lent = True, False, points(debug, at), d['tag'] == PARAM
         self.grain, self.fast = grain(debug, at), any(b[:1] in (b'\x03', b'\xa1') for b in said if isinstance(b, bytes))
 
 
 class Frame:
     def __init__(self, debug, d):
-        self.vars, self.name, self.flat, self.inside = [], debug.get(d, 0x03), True, set()
+        self.vars, self.name, self.flat, self.inside, self.times = [], debug.get(d, 0x03), True, set(), {}
         self.said = [(self.name, debug.get(d, 0x3b))]
         base, said, inner = base_of(debug.get(d, BASE_)), debug.producer(d), False
 
@@ -220,7 +220,9 @@ class Frame:
                 k = debug.dies[k]
                 if k['tag'] in (BLOCK, INLINED):
                     inner = inner or k['tag'] == INLINED
-                    self.inside |= {debug.get(k, 0x03)} if k['tag'] == INLINED else set()
+                    if k['tag'] == INLINED:
+                        name = debug.get(k, 0x03)
+                        self.inside, self.times[name] = self.inside | {name}, self.times.get(name, 0) + 1
                     walk(k, own and k['tag'] == BLOCK)
                 elif k['tag'] in (VARIABLE, PARAM):
                     self.vars.append(Var(debug, k, base))
@@ -230,6 +232,7 @@ class Frame:
                         self.said.append((self.vars[-1].name, self.vars[-1].line))
         walk(d, True)
         self.arrays = any(v.array for v in self.vars)
+        self.slow = not re.search(r'(^| )-O(?!0)', said) if said.startswith('GNU C') else 'clang version' in said and not d.keys() & {0x7a, 0x2117, 0x3fe1}
         if said.startswith('GNU C'):
             self.plain = not re.search(r'(^| )-O(?!0)', said) and all(v.home or v.fast or not v.size for v in self.vars)
         else:
@@ -781,7 +784,7 @@ class Proof:
         out = {v for l in self.walk.made.values() for x in l for v in ([] if x is None else self.world.holding(x, x + 1))}
         lost = any(x is None for l in self.walk.made.values() for x in l)
         self.walk = Walk(code, lambda at: lost or any(v in out for v in self.world.holding(at, at + 8)) or not self.world.holding(at, at + 8) and not self.world.free(at, at + 8), jumps, self.world.span, calls, back)
-        self.count, self.parts, self.said, self.lent = {}, {}, {}, None
+        self.count, self.parts, self.said, self.lent, self.strays = {}, {}, {}, None, ...
         for i in range(len(self.walk.ws)):
             self.parts[i] = self.around(i)
         self.past, self.vague = self.over()
@@ -869,6 +872,56 @@ class Proof:
         said = [source.read(self.text, [(n, self.text.toks[a:b])], self.aims.of_part, {}) for n, (a, b) in enumerate(self.text.parts) if lo <= a and b <= hi]
         return [r for s in said for r in s.past], any(s.wild for s in said)
 
+    def hears(self, n):
+        if self.sole:
+            return source.read(self.text, [(n, self.text.toks[slice(*self.text.parts[n])])], self.aims.of_part, self.count.get(n, {}))
+        toks = self.text.expand(self.text.toks[slice(*self.text.parts[n])])
+        got = None if toks is None or nameless(toks, self.text) else settled(toks, self.sight.of_part(n), self.text)
+        return got and source.read(self.text, [(n, got[0])], self.sight.of_part, self.count.get(n, {}))
+
+    def lands(self):
+        out = {}
+        for i, rows in self.walk.seen.items():
+            if not self.parts[i] or len(self.parts[i]) != 1:
+                continue
+            spots = set()
+            for r in rows:
+                at = {None} if r is None or r[0] == 'far' else {r[2]} if r[0] == 'sp' else {x for s in sites(r[0]) for x in self.walk.made.get(s, {None})}
+                spots |= {v.name for x in at for v in ([] if x is None else self.world.holding(x, x + 1))}
+            out.setdefault(self.parts[i][0][0], []).append(frozenset(spots))
+        return out
+
+    def loosened(self):
+        if not self.text or not self.aims or not self.aims.main or not self.world.body or not self.sight.main:
+            return None
+        fns = [g for g in self.aims.reached if g == self.aims.main or g.name in self.f.inside]
+        if not self.f.inside <= {g.name for g in fns}:
+            return None
+        out, lands = [], self.lands()
+        for g in fns:
+            times = 1 if g == self.aims.main else self.f.times.get(g.name, 1)
+            for n, (a, b) in enumerate(self.text.parts):
+                if g.lo <= a and b <= g.hi and a < b:
+                    said, here = self.hears(n), lands.get(n, [])
+                    if said is None or said.wild:
+                        return None
+                    out += [names for names in set(said.hits) if sum(bool(names & l) for l in here) < times * said.hits.count(names)]
+                    out += [None] * (said.through and not here)
+        return out
+
+    def steady(self, vs):
+        if self.strays is ...:
+            self.strays = self.loosened()
+        names = {v.name for v in vs}
+        return self.strays is not None and all(l is not None and l <= names for l in self.strays)
+
+    def exact(self, i, a, b):
+        said = self.hears(self.parts[i][0][0]) if self.parts[i] and len(self.parts[i]) == 1 and self.sight else None
+        if said is None or said.wild:
+            return False
+        same = [j for j, rows in self.walk.seen.items() if self.parts[j] == self.parts[i] and any(r and r[0] == 'sp' and r[2] is not None and r[2] < b and a < r[2] + r[3] for r in rows)]
+        return len(same) <= sum(x <= a and b <= y for x, y in said.exact)
+
     def around(self, i):
         path, line, col = self.debug.position(self.section, self.value + 4 * i)
         return self.text.around(line, col) if self.text and path == self.path and line > 0 else None
@@ -943,14 +996,22 @@ class Proof:
 
     def start(self, i, at, use):
         vs = self.world.holding(at, at + 1)
-        if len({(v.place, v.size) for v in vs}) > 1:
+        near = [v for v in self.world.places if any(v.place < w.place + w.size and w.place < v.place + v.size for w in vs)]
+        shared = len({(v.place, v.size) for v in near}) > 1
+        if shared:
+            i = i if self.f.plain else use
             said = self.read(i)
             self.how.add(self.by)
             more = None if self.text is None or self.sole else self.heard(i)
-            vs = [v for v in vs if said and v.name in said.names or more and v.name in more[0].names]
-        if not vs or len({(v.place, v.size) for v in vs}) > 1 or not (self.fits(i, at, at + 1, vs) or not self.f.plain and self.fits(use, at, at + 1, vs, self.stores(use))):
+            vs = [v for v in near if said and v.name in said.names or more and v.name in more[0].names]
+        if not vs or len({(v.place, v.size) for v in vs}) > 1 or not vs[0].place <= at < vs[0].place + vs[0].size:
             return None
-        return vs[0].place, vs[0].size
+        if not (self.fits(i, at, at + 1, vs, shared and self.stores(i)) or not self.f.plain and self.fits(use, at, at + 1, vs, self.stores(use))):
+            return None
+        return (vs[0].place, vs[0].size) if self.f.plain or self.alone(vs) or self.steady(vs) else None
+
+    def alone(self, vs):
+        return not any(self.wide.wide(v) and v not in vs for v in self.f.vars)
 
     def walked(self, base, i):
         said = self.read(i)
@@ -961,7 +1022,7 @@ class Proof:
         vs = [v for v in self.f.vars if v.array and v.name == name]
         if len(vs) != 1 or name not in said.loose or vs[0].place is None or not vs[0].place <= base <= vs[0].place + vs[0].size:
             return None
-        return vs[0].place, vs[0].size
+        return (vs[0].place, vs[0].size) if self.f.plain or self.alone(vs) or self.steady(vs) else None
 
     def home(self, i, row, saves):
         if row is None:
@@ -992,8 +1053,10 @@ class Proof:
             two = [self.home(i, (form, base, at + k * n // 2, n // 2, load, (r,), vec, wide), saves) for k, r in enumerate(regs)]
             return None if None in two else (at, n)
         if not vs:
-            return (at, n) if self.world.free(at, at + n) and self.fits(i, at, at + n, [], not load) else None
+            return (at, n) if self.world.free(at, at + n) and self.fits(i, at, at + n, [], not load) and (self.f.plain or self.alone([]) or self.steady([])) else None
         if not load and any(v.one and v.size != n and not self.part(i, v, at, n) for v in vs) or not self.fits(i, at, at + n, vs, not load):
+            return None
+        if not (self.f.plain or self.alone(vs) or self.exact(i, at, at + n) or self.steady(vs)):
             return None
         v = min(vs, key=lambda v: v.size)
         return v.place, v.size

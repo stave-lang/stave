@@ -20,7 +20,7 @@ def kind(t):
 
 class Var:
     def __init__(self, **x):
-        self.__dict__.update(x)
+        self.__dict__.update({'lent': x.get('param', False), **x})
 
 
 class Told:
@@ -45,7 +45,7 @@ class Told:
 def run(x, text=None, words=None):
     code = b''.join(int(w, 16).to_bytes(4, 'little') for w in (words or x['words']).split())
     vs = [Var(name=n, line=l, type=kind(t), array=a, home=h and tuple(h), stays=not h, grain=None, size=z, one=o, firm=f, place=None, own=more[0] if more else True, param=more[1] if more else l == x['at'][0][1] and not a, points=more[2] if more else n in ('p', 'q')) for n, l, t, a, h, z, o, f, *more in x['vars']]
-    f = types.SimpleNamespace(vars=vs, arrays=True, inside=set(), plain=x['plain'], said=[(x['name'], next(k for k, l in enumerate(x['text'].split(chr(10)), 1) if f"{x['name']}(" in l))])
+    f = types.SimpleNamespace(vars=vs, arrays=True, inside=set(), times={}, plain=x['plain'], said=[(x['name'], next(k for k, l in enumerate(x['text'].split(chr(10)), 1) if f"{x['name']}(" in l))])
     down, fp, _ = border.steps(code)
     return border.Proof(Told(x, x['text'] if text is None else text), 0, 0, code, f, down, fp).all()
 
@@ -53,8 +53,8 @@ def run(x, text=None, words=None):
 with open(os.path.join(HERE, 'borders.json')) as f:
     cases = {(x['name'], x['level']): x for x in json.load(f)}
 
-ODD = {('bad_fix', 'O0'): [2, 3, 20], ('bad_mac', 'O0'): [2, 3, 20], ('bad_ptr', 'O0'): [6], ('bad_ptr2', 'O0'): [7], ('bad_cast', 'O0'): [2, 3], ('bad_row', 'O2'): [2, 4, 6, 7, 10, 11, 14, 15, 17],
-       **{(n, 'O1'): [11, 12] for n in ('bad_walk', 'bad_first', 'bad_int', 'bad_addr', 'bad_field', 'bad_par')}, ('bad_name', 'O1'): [16, 17, 22], ('bad_cond', 'O1'): [16], ('bad_reload', 'O0'): [11, 15],
+ODD = {('bad_fix', 'O0'): [2, 3, 20], ('bad_mac', 'O0'): [2, 3, 20], ('bad_ptr', 'O0'): [6], ('bad_ptr2', 'O0'): [7], ('bad_cast', 'O0'): [2, 3], ('bad_row', 'O2'): [0, 2, 4, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17], ('ok_two', 'O2'): [6, 8, 11, 16, 25], ('ok_walk', 'O1'): [20],
+       **{(n, 'O1'): [11, 12, 16] for n in ('bad_walk', 'bad_first', 'bad_int', 'bad_addr')}, **{(n, 'O1'): [11, 12] for n in ('bad_field', 'bad_par')}, ('bad_name', 'O1'): [16, 17, 22], ('bad_cond', 'O1'): [16, 20], ('bad_reload', 'O0'): [11, 15],
        ('bad_swap', 'O0'): [26, 27, 32, 34, 39, 41], ('bad_mask', 'O0'): [26, 27, 32, 34, 39, 41], ('bad_and', 'O0'): [26, 27, 32, 34, 39, 41], ('bad_wrap', 'O0'): [28, 29, 33, 37], ('bad_undef', 'O0'): [26, 27, 32, 34, 39, 41], ('bad_if', 'O0'): [28, 29, 33, 37], ('bad_part', 'O0'): [28, 29, 33, 37], ('bad_lit', 'O0'): [28, 29, 30, 31, 32, 33, 37, 41], ('bad_sole', 'O0'): [14], ('bad_hdr', 'O0'): [40, 41, 42, 43]}
 for key, x in cases.items():
     same(' '.join(key), run(x)[1], ODD.get(key, []))
@@ -123,7 +123,7 @@ SAVE = ('stp x29, x30', 'a9be7bfd'), ('cbz w0', '34000060'), ('str x19', 'f9000b
 
 
 def kept(words, plain=False):
-    f = types.SimpleNamespace(vars=[Var(name='t', line=2, type=ROW, array=True, home=('s', 24), stays=False, grain=None, size=8, one=False, firm=False, place=None, own=True, param=False, points=False)], arrays=True, inside=set(), plain=plain, said=[('f', 1)])
+    f = types.SimpleNamespace(vars=[Var(name='t', line=2, type=ROW, array=True, home=('s', 24), stays=False, grain=None, size=8, one=False, firm=False, place=None, own=True, param=False, points=False)], arrays=True, inside=set(), times={}, plain=plain, said=[('f', 1)])
     x = {'name': 'f', 'at': [[0, 0, 0]], 'calls': []}
     code = b''.join(int(w, 16).to_bytes(4, 'little') for w in words)
     down, fp, _ = border.steps(code)
@@ -163,7 +163,7 @@ NEED = {'fill2': [8], 'fill4': [16], 'mix': [4, 4]}
 
 def handed(x, text=None, flat=False):
     vs = [Var(name=n, line=l, type=t and kind(t), array=a, home=h and tuple(h), stays=not h, grain=None, size=z, one=o, firm=f, place=None, own=own, param=param, points=points) for n, l, t, a, h, z, o, f, own, param, points in x['vars']]
-    f = types.SimpleNamespace(vars=vs, arrays=any(v.array for v in vs), inside=set(x.get('inside', ())), plain=x['plain'], said=[(x['name'], next(k for k, l in enumerate(lent['text'].split(chr(10)), 1) if f"{x['name']}(" in l))])
+    f = types.SimpleNamespace(vars=vs, arrays=any(v.array for v in vs), inside=set(x.get('inside', ())), times={}, plain=x['plain'], said=[(x['name'], next(k for k, l in enumerate(lent['text'].split(chr(10)), 1) if f"{x['name']}(" in l))])
     told, names = Told(x, lent['text'] if text is None else text), [n for _, n in x['calls']]
     told.known = {'u32', 'u8', 'u64', 'in', *NEED}
     told.elf = types.SimpleNamespace(jumps={}, relocs={0: {4 * i: (283, k, 0) for k, (i, _) in enumerate(x['calls'])}}, syms=[(n, 2, 1, 256 * sorted(NEED).index(n), 4) for n in names])
@@ -189,17 +189,19 @@ same('two scalars, without the text', handed(shown['one_bad', 'O0'], '')[0], [])
 same('a call that the text does not show', handed(shown['mid_ok', 'O0'], lent['text'].replace('fill2(a); fill2(&a[2])', 'copy2(a); copy2(&a[2])')), ([], False))
 same('a float moves the registers', handed(shown['mix_bad', 'O0'], flat=True)[1], False)
 
-taken = lent['taken']
+taken, moved = lent['taken'], lent['moved']
 
 
-def started(x, text=None, inside=None, said=True):
+def started(x, text=None, inside=None, said=True, taken=taken):
     vs = [Var(name=n, line=l, type=t and kind(t), array=a, home=h and tuple(h), stays=not h, grain=None, size=z, one=o, firm=f, place=None, own=own, param=param, points=points) for n, l, t, a, h, z, o, f, own, param, points in x['vars']]
     line = next(k for k, l in enumerate(taken['text'].split(chr(10)), 1) if f"{x['name']}(" in l)
     told = Told(x, taken['text'] if text is None else text)
     told.known, told.leans = {'u32', 'u64', 'duo', 'put', 'two', 'one', x['name']}, {}
-    told.frames = {(0, 0): types.SimpleNamespace(vars=vs if said else [], arrays=any(v.array for v in vs), inside=set(x.get('inside', ()) if inside is None else inside), plain=x['plain'], said=[(x['name'], line)])}
+    told.frames = {(0, 0): types.SimpleNamespace(vars=vs if said else [], arrays=any(v.array for v in vs), inside=set(x.get('inside', ()) if inside is None else inside), times={}, plain=x['plain'], said=[(x['name'], line)])}
     code = b''.join(int(w, 16).to_bytes(4, 'little') for w in x['words'].split())
     t = border.tokens(told, 0, 0, code)
+    if taken is moved:
+        return [k for k in t if k[:2] in ('&=', '&-', '&@')]
     return [int(k[3:]) for k in t if k.startswith('&-:')], '&*' in t, border.unsure(told, 0, 0), border.busy(code, {})
 
 
@@ -216,7 +218,14 @@ shown = {(x['name'], x['level']): x for x in taken['cases']}
 same('a macro that the text does not hold', bool(started(shown['read_ok', 'O0'], taken['text'].replace('u32 r = p[0]', 'u32 r = PEEK(0)'))[0]), True)
 same('the address goes to a function that returns a pointer', bool(started(shown['call_ok', 'O1'], taken['text'].replace('void put(', 'u32 *put('))[0]), True)
 
+for x in moved['cases']:
+    same(f'the places of {x["name"]} {x["level"]}', started(x, taken=moved), x['said'])
+shown = {x['name']: x['said'] for x in moved['cases']}
+same('an array of a parameter is an array', ['&-:3' in shown[n] for n in ('given_bad', 'given_ok')], [True, False])
+same('the array that the statement names, not the one that had the slot before', '&=14:32:16:1' in shown['slot_bad'], True)
+same('an access that stands in a later line', [any(k.startswith('&-:') for k in shown[n]) for n in ('walk_bad', 'later_bad', 'base_bad', 'put_bad', 'mask_ok', 'slot_ok')], [True] * 4 + [False] * 2)
+
 for w in wrong:
     print('WRONG', w)
-print(f'{len(cases) + len(lent["cases"]) + len(taken["cases"])} functions, {len(wrong)} wrong')
+print(f'{len(cases) + len(lent["cases"]) + len(taken["cases"]) + len(moved["cases"])} functions, {len(wrong)} wrong')
 sys.exit(bool(wrong))

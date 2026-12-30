@@ -1,6 +1,6 @@
 import os, re, struct
 
-import border, objects, outside, regions, safety, variadic
+import atomics, border, fresh, objects, outside, regions, safety, variadic
 
 HEAD = ['function', 'object', 'symbol', 'covered', 'verdict', 'basis', 'class', 'kind', 'address', 'theorem', 'assumes', 'open', 'cause', 'detail', 'source', 'silent']
 CLASS = {'outside': 'stops', 'access': 'stops', 'null': 'stops', 'brk': 'stops', 'trap': 'stops', 'unwritten': 'unwritten', 'freed': 'heap', 'freed_twice': 'heap',
@@ -12,7 +12,7 @@ LIBRARY = set('memcpy memmove memset memcmp memchr strlen strnlen strcpy strncpy
 SILENT = ('const_write', 'falls', 'stack', 'dangling', 'heap_unwritten', 'format', 'align', 'float_int')
 CUTS = ('shift', 'align', 'float_int')
 NAMED = set('types:debug types:sigs types:clone len:debug len:sigs buffers globals fields links objects:apart one_thread no_pac floats_ok fpcr0 border:debug border:source source:given isa:wide aligned:atomic excl_ends len:ptrdiff top_byte guard:fixed got:fixed tls:block'.split())
-NEVER = {'border:base', 'globals:section'}
+NEVER = {'border:base', 'globals:section', 'aligned:offset', 'heap:written'}
 NAMED_OF = ('need', 'words')
 STANDARD = set('memcpy memmove memset memcmp memchr strlen strnlen strcpy strncpy strcat strncat strcmp strncmp strchr strrchr strstr malloc calloc realloc aligned_alloc reallocarray free abort exit '
                'printf fprintf sprintf snprintf vsnprintf puts __stack_chk_fail'.split())
@@ -22,6 +22,7 @@ STACK = 8 << 20
 FIXED = re.compile(r'\.(?:rodata|data\.rel\.ro)(?:\.\S+)?')
 READ = {'ptr', 'len', 'count', 'fields', 'at', 'type', 'align', 'zero', 'overlap'}
 GIVEN, POINTER = 'given:', 'pointer:'
+INWARD = 'only code of this object calls it, and the compiler may have dropped a test that none of these calls needs'
 STATED, POINTED = 'covered under the stated contract of a foreign function', 'proved under the stated contract of a function that a pointer leads to'
 BY_ALL = ('all', 'whole', 'model', 'outside', 'unwritten', 'access', 'frame', 'callee', 'div0', 'min_div', 'shift', 'end', 'brk')
 SETTLED = ('proved', 'absent')
@@ -34,6 +35,7 @@ CUT = 'the machine cuts a shift amount, and the words do not say whether the C t
 ODD = 'the machine gives a result, and the words do not say whether the C text allows it'
 TEXTS = [(re.compile(r'assumes a CPU without pointer authentication'), 'no_pac'), (re.compile(r'valid pointer slots holding mapped buffers'), 'fields'),
          (re.compile(r'is a whole section of|no symbol gives the size of'), 'globals:section'), (re.compile(r'FloatsOk'), 'floats_ok')]
+HOLLOW = re.compile(r'load of 100000 bytes .*rests on the contract of [^;]*\b(?:strcpy|strncpy|snprintf)\b')
 INVENTED = re.compile(r'invented answer|assumes of [^:;]+: it returns')
 STRANGE = re.compile(r'assumes of ([^:;]+): it returns')
 AIMED = {'the function that a pointer leads to': 'pointer'}
@@ -258,6 +260,7 @@ def silent(rows):
 
 def judge(rows, words):
     told = [[*t[:3], 'unknown', '', 'seen only with an invented answer of a callee', *t[6:]] if t[3] == 'input' and not t[4] and INVENTED.search(t[5]) else t for t in rows if t[3] != 'hint']
+    told = [[*t[:3], 'unknown', '', 'seen only in a text whose bytes the contract of a callee leaves open', *t[6:]] if t[3] == 'input' and not t[4] and HOLLOW.search(t[5]) else t for t in told]
     told = [t for t in told if t[2] not in SILENT or t[3] == 'input' and t[2] not in CUTS]
     if not told:
         return dict(verdict='unknown', cause='no row for this function', detail=next((t[5] for t in rows if t[2:4] == ['all', 'hint']), ''))
@@ -340,6 +343,11 @@ def vague(program, d):
         border.tokens(debug, d.section, d.value, code)
         return border.unsure(debug, d.section, d.value)
     return border.busy(code, getattr(o.elf, 'jumps', {}).get((d.section, d.value), {}))
+
+
+def narrowed(program, d):
+    frame = getattr(getattr(program.objects[d.path], 'debug', None), 'frames', {}).get((d.section, d.value))
+    return d.bind == objects.LOCAL and not getattr(frame, 'slow', False)
 
 
 def lends(program, d, rows):
@@ -458,6 +466,8 @@ def table(program, paths, names, rows_of, where, loose):
             j.update(covered='no', verdict='unknown', cause=why)
         if j['verdict'] in ('proved', safety.ONE_ARRAY):
             a |= {x for t in rows_of.get(n, []) if t[2] in ('border', 'weak') and t[3] == 'hint' for x in names_of(t[5])}
+            if fresh.asks(a):
+                a |= {x for t in rows_of.get(n, []) if fresh.shown([t]) for x in names_of(t[5])} if fresh.shown(rows_of.get(n, [])) and not fresh.unread(a) else {fresh.OPEN}
             a |= {*about(program, d, words, args), *(f'weak:{w}' for w in loose.get(n, ())), *(['border:base'] if lends(program, d, rows) else [])}
         found[n], used[n] = (j, args, sorted(x[7:] for x in a if x.startswith('callee:'))), a
     whole, above = graph(program, dict(todo))
@@ -468,7 +478,10 @@ def table(program, paths, names, rows_of, where, loose):
             found[n][0].update(covered='no', verdict='unknown', cause=why_not)
     held = [n for n, (j, _, _) in found.items() if j['verdict'] in ('proved', safety.ONE_ARRAY)]
     below = {c for n in held for c in under(n) if c not in held}
-    used.update(handed({**{c: rested(rows_of.get(c, [])) | about(program, whole[c], raw(program, whole[c]), program.said.get(objects.place(whole[c]), (0, None))[1]) for c in below}, **{n: used[n] for n in held}}, under, held))
+    names = {**{c: rested(rows_of.get(c, [])) | about(program, whole[c], raw(program, whole[c]), program.said.get(objects.place(whole[c]), (0, None))[1]) for c in below}, **{n: used[n] for n in held}}
+    for n in atomics.open_(program, whole, under, names, variadic.signature):
+        names[n] = names[n] | {atomics.OPEN}
+    used.update(handed(names, under, held))
     for n in held:
         if found[n][0]['verdict'] == 'proved' and (late := against(used[n], found[n][1])):
             found[n][0].update(covered='no', verdict='unknown', cause=late)
@@ -492,6 +505,9 @@ def table(program, paths, names, rows_of, where, loose):
     for n, (j, _, _) in found.items():
         if j['verdict'] == 'input' and j.get('covered') == 'yes' and (l := beyond(used[n], fine)):
             j.update(covered='no', cause='it rests on ' + ', '.join(l))
+    for n, (j, _, _) in found.items():
+        if j['verdict'] == 'input' and j.get('covered') == 'yes' and above.get(n, set()) - {n} and narrowed(program, whole[n]):
+            j.update(covered='no', verdict='unknown', cause=INWARD)
     out = []
     for n, d in todo:
         j = found[n][0]

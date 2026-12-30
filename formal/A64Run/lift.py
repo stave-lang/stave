@@ -979,7 +979,7 @@ def linked_constants(obj, code, start, allow_writable=False, home=None):
 
 
 def leaves(w, i, size):
-    return w >> 26 == 0b000101 and not 0 <= i + 4 * sext(w & 0x3ffffff, 26) < size
+    return w >> 26 == 0b000101 and not 0 <= i + 4 * sext(w & 0x3ffffff, 26) <= size
 
 
 def slots(obj, name, allow_writable=False):

@@ -1523,7 +1523,7 @@ model, a Lean function on 32 and 64 bit words. The model is printed as Stave, th
 theorem each join the old bytes to the model and the model to that IR.
 
 ```
-cd formal; lake build A64Stave A64Safe a64print a64join a64safe a64outside a64var a64need a64pass
+cd formal; lake build A64Stave A64Safe a64print a64join a64safe a64outside a64var a64need a64pass a64ub
 python3 A64Stave/chain.py OLD.o f g --sigs functions.json --out DIR --stave STAVE --std STD_DIR
 ```
 
@@ -1548,6 +1548,9 @@ the compiler made from another one (`f.isra.0`, `f.part.0`) gets the result type
   Whether an address is taken is read from the C text. When the text is missing or not understood (an unknown macro, a line of another file, `alloca`, an object without a name), every variable in the frame counts as one whose address is taken, and without a text an access is accepted
   only when no second variable can lie in the frame. When each address goes only to a called function that returns nothing or a number of at most 4 bytes, the place at the call is checked and the other accesses go to the variables by their names. A function that hands out an own address, or loads through one that is not known,
   gets `border:base` unless the row `whole` is proved. A function that uses no frame beyond the saved registers needs none of this.
+  An array inside a struct or union that comes by value counts as an array. When two variables share one place, an access belongs to the variable that the statement of the access names. In optimised code the line table can give a load the line of the statement that uses the value, and two arrays can share
+  one base register, so an access that lands in a variable is accepted only when it is the only variable that an index or an address can leave, when the statement names exactly these bytes, or when each access of the text whose index can leave another array is found in the machine code, inside that array and under its own line.
+  A right function is lost when the compiler dropped such an access, for example the second load of `t[i] = x; u[i] = t[i];`.
   The reader follows which local arrays a pointer variable can point into (`A64Stave/aims.py`), when the function never takes the address of the pointer, and it understands `memcpy`, `memmove` and `memset` of a constant length inside one array. A fixed place outside
   every variable belongs to the compiler when the statement names no array with a free index; in code without optimization an access without a source line counts so only when every access to that place has the same position and size, and a fixed place of a variable counts only when the statement names this variable with a fixed place that covers the bytes. Not read there, so `crosses unknown`: a comparison, `&&`, `||`, `!` or `?:` in an index, an index that has the same value for all arguments (`(k & 1) & 2`), a constant or a step of it outside of 0 to 2^31-1, `6[a]`, a place counted from the address of another variable (`(&x)[1]`). Not read in any code: a macro that is defined twice, below `#if`, after its use or taken back by `#undef`, an enum name with two values in the object, a statement with a directive inside it, a struct read or written through a cast of an address, a part of a value without a name (`f(k).v[2]`). The debug information alone confirms an access only when no other variable of the frame lies in memory. A text with `optimize` in it does not count as code without optimization. An unrolled loop that cannot run, and one line of an inlined function that serves two arrays, stay `crosses unknown`. `beside`: the index reaches a place that
   other instructions use with a constant offset or begin at, or a store goes one element past what is ever read there, with the verdict `if_one_array`: for all inputs it stays in the bytes that the row names, and that is no error only if those bytes are one array. A row `end`
@@ -1581,6 +1584,7 @@ the compiler made from another one (`f.isra.0`, `f.part.0`) gets the result type
 - Two more programs work on what is still open. `a64need` looks at a function with a pointer whose length nobody gives. Its row `need` speaks about accesses only and never makes a function covered. The text of the need names each variable of the object that the function uses, with the size that the proof takes for it.
   `a64pass` looks at a function that calls own functions, together with all of them: when Lean accepts `NAME.own`, the rows `outside` and `whole` of this theorem take the place of the open ones. A proved caller counts as `unknown`
   as long as a function below it has an open place that the theorem does not settle, for example the border between two local arrays.
+- A proved function that asks `malloc` or `realloc` for memory is also given to `a64ub` (`A64Stave/fresh.py`). It counts only when Lean accepts the theorem `heap_unwritten` for it, and its row takes the names of that theorem. A block of another function that hands out new memory has no such theorem and never counts.
 - `port.summary.tsv` counts the functions (joined; for `--safety` all proved, proved if an area is one array, an input, unknown, refused) and every reason, with the smallest function that has it. A time limit is a reason
   of its own (`no answer in N s`), never an answer. The exit code is 0 when everything is proved, 1 when not, 2 when a step failed. With `--safety` that counts every row of every
   function, callees too; with `--no-lean` nothing is proved and the code is not 0.
@@ -1711,6 +1715,8 @@ call through a register at word `PC`, and `&aI|NAME|SPEC` and `&gJ|NAME|SPEC` fo
 - `%gotlo:RT:RN:G:K` is the load of the address of object `K` from the table of addresses at `G`: `Placed` says that the image holds it there. The object must be defined in the same file with a known size.
   `[assume got:fixed]`: the linked program keeps this definition and this load, and nothing writes the table.
 - A finding that rests on an invented answer of unknown code is `unknown`, never `input`.
+- An `input` of a function with a local symbol that code of the same object calls is `unknown` in the table of covered functions, unless the debug information says that the code is not optimised: the compiler may have dropped a test that none of these calls needs.
+- A jump without a relocation to the first byte behind a function is no tail call. Unoptimised code of clang ends an unreachable branch that way, and it then runs into the next function. A real tail call to the function that stands directly behind is refused with it.
 
 - Nothing says that such a function ends. The model has a number of rounds, and the theorem holds for each number.
   The row `whole` says it. When the end of a loop rests on the zero at the end of a text, `NAME.lean` holds one theorem more, `NAME.ended`. Its certificate (`A64Safe.Ends.ok`) has relations between the variables
@@ -1860,7 +1866,7 @@ Each row names what its theorem takes as given and nothing here proves. A caller
 | `got:fixed` | the linked program keeps this definition and this load, and nothing writes the table of addresses |
 | `table:fixed:SECTION` | nothing writes this section, which the object marks as read-only; the row uses its bytes: a constant, a jump table, a table of functions or the zero byte of a text |
 | `tls:block` | the linker and the loader put the variables of the thread where the code looks for them, and no other thread has their address |
-| `one_thread`, `aligned:atomic` | no other thread writes the same memory during the run; the address of an atomic access is a multiple of its size |
+| `one_thread`, `aligned:atomic` | no other thread writes the same memory during the run; a pointer that the caller hands over is aligned for its type. That the address of each atomic access is then a multiple of its size is checked by a filter over the machine code (`A64Stave/atomics.py`), no theorem does |
 | `excl_ends` | an exclusive store succeeds at some time: only finitely many of a run fail |
 | `isa:wide` | the machine definition of some vector instructions, which was compared with a processor |
 | `no_pac` | the processor does not sign return addresses |
@@ -1883,7 +1889,7 @@ Rows of `silent.py` and `checked.py` have names of their own. Each counts only f
 | `loaded_alive` | `dangling` | an address that is read from memory leads to a living object |
 | `sanitizer` | a check of `checked.py` | the compiler puts its checks where C forbids something |
 
-Names that appear in rows and never count, among them: `callee:F` (code that nobody looked at returns and keeps the saved registers), `pointer:F` and `callee:pointer` (a call through a pointer), `weak:F` (another object can replace `F`, which the function or one of its callees uses), `globals:section` (the code reads a whole section, or an object whose size no symbol gives), `effects:table` (of an instruction only the written registers are known),
+Names that appear in rows and never count, among them: `aligned:offset` (nothing shows that the address of an atomic access, here or in a callee, is a multiple of its size), `heap:written` (nothing shows that each byte that is read from a new block of `malloc`, `realloc`, `aligned_alloc`, `reallocarray` or a function of `--given` was written before), `callee:F` (code that nobody looked at returns and keeps the saved registers), `pointer:F` and `callee:pointer` (a call through a pointer), `weak:F` (another object can replace `F`, which the function or one of its callees uses), `globals:section` (the code reads a whole section, or an object whose size no symbol gives), `effects:table` (of an instruction only the written registers are known),
 `border:base` (nothing shows from which variable an access starts; also when the object has no debug information about the variables and the function uses its own frame for more than the saved registers), `blocks` (a pointer argument is the start of a living block of the heap), `stack:N` above the usual limit, with an `N` that depends on an argument, or `stack:?` when the size was not found.
 
 ### What is not proved

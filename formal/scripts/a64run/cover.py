@@ -5,7 +5,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STAVE = os.path.join(HERE, '..', '..', 'A64Stave')
 sys.dont_write_bytecode = True
 sys.path[:0] = [STAVE, os.path.join(STAVE, '..', 'A64Run')]
-import chain, extra, objects, outside, own, shapes, verdict
+import atomics, chain, extra, fresh, objects, outside, own, shapes, silent, verdict
 
 TOOL = '''#!{python}
 import os, sys, time
@@ -330,6 +330,108 @@ def replaced(same):
     same('a call through the table of a shared library may reach another function', got, [set(), {'own'}, {'own'}])
 
 
+ATOMIC = {
+    'offset 2 at O1': (0, 'a9bf7bfd 910003fd aa0003e2 2a0103e0 91000841 94000000 a8c17bfd d65f03c0', {5: 'ldadd4'}, '+0x14'),
+    'offset 4 at O1': (0, 'a9bf7bfd 910003fd aa0003e2 2a0103e0 91001041 94000000 a8c17bfd d65f03c0', {5: 'ldadd4'}, ''),
+    'offset 2 at O0': (0, 'd100c3ff a9027bfd 910083fd f81f83a0 b81f43a1 f85f83a8 b85f43a9 b90013e9 b94013e0 91000901 94000000 b9000fe0 b9400fe0 a9427bfd 9100c3ff d65f03c0', {10: 'ldadd4'}, '+0x28'),
+    'offset 4 at O0': (0, 'd100c3ff a9027bfd 910083fd f81f83a0 b81f43a1 f85f83a8 b85f43a9 b90013e9 b94013e0 91001101 94000000 b9000fe0 b9400fe0 a9427bfd 9100c3ff d65f03c0', {10: 'ldadd4'}, ''),
+    'an index of bytes': (0, 'a9bf7bfd 910003fd 92400821 8b010001 52800020 94000000 a8c17bfd d65f03c0', {5: 'swp4'}, '+0x14'),
+    'an index of words': (0, 'a9bf7bfd 910003fd 927e0021 8b010001 52800020 94000000 a8c17bfd d65f03c0', {5: 'swp4'}, ''),
+    'a load at offset 2': (0, '91000800 88dffc00 d65f03c0', {}, '+0x4'),
+    'a store at offset 2': (0, '91000800 889ffc01 d65f03c0', {}, '+0x4'),
+    'a store at offset 4': (0, '91001000 889ffc01 d65f03c0', {}, ''),
+    'eight bytes at offset 4': (1, 'a9bf7bfd 910003fd 91001001 d2800020 94000000 a8c17bfd d65f03c0', {4: 'ldadd8'}, '+0x10'),
+    'eight bytes at offset 8': (1, 'a9bf7bfd 910003fd 91002001 d2800020 94000000 a8c17bfd d65f03c0', {4: 'ldadd8'}, ''),
+    'eight bytes of an array of words': (0, 'c8dffc00 d65f03c0', {}, '+0x0'),
+    'an odd place of the own frame': (2, 'a9be7bfd 910003fd 290203e0 290303e0 91006be1 52800020 94000000 b9401be0 a8c27bfd d65f03c0', {6: 'ldadd4'}, '+0x18'),
+    'a word of the own frame': (2, 'a9be7bfd 910003fd 290203e0 290303e0 910063e1 52800020 94000000 b9401be0 a8c27bfd d65f03c0', {6: 'ldadd4'}, ''),
+    'a pointer that was loaded': (0, 'f9400001 885f7c20 d65f03c0', {}, '+0x4'),
+    'two ways, one of them odd': (0, '34000041 91000800 885f7c00 d65f03c0', {}, '+0x8'),
+    'a number of the caller': (2, '885f7c00 d65f03c0', {}, '+0x0'),
+}
+
+
+def aligned(same):
+    got = {}
+    for n, (k, words, calls, _) in ATOMIC.items():
+        code = b''.join(int(w, 16).to_bytes(4, 'little') for w in words.split())
+        elf = types.SimpleNamespace(data=lambda s, v, z: code, relocs={1: {4 * i: (283, j, 0) for j, i in enumerate(calls)}}, syms=[(f'__aarch64_{c}_acq_rel', 2, 0, 0, 0) for c in calls.values()], jumps={}, sec=[])
+        program = types.SimpleNamespace(objects={'/x.o': types.SimpleNamespace(elf=elf)})
+        got[n] = atomics.odd(program, objects.Def('/x.o', 'f', 1, 0, len(code), 1), [[{'ptr': 'u32', 'count': 4}, 'u32'], [{'ptr': 'u64', 'count': 4}, 'u64'], ['u64']][k], [])
+    same('the address of an atomic access', got, {n: t[3] for n, t in ATOMIC.items()})
+    line = '[assume aligned:atomic excl_ends]'
+    said = {'near': ([PTR], ['91001000', '88dffc00', RET]), 'off': ([PTR], ['91000800', '88dffc00', RET]), 'leaf': ([PTR, 'u32'], ['88dffc00', RET]), 'ask_near': ([PTR], ['91001000', BL, RET]),
+            'ask_off': ([PTR], ['91000800', BL, RET]), 'ask_deep': ([PTR], [BL, RET])}
+    goal = {'ask_near': 'leaf', 'ask_off': 'leaf', 'ask_deep': 'ask_off'}
+    program = laid(said, goal)
+    rows = {n: WHOLE(n, f'every run ends; {line}' if n not in goal else 'every run ends') for n in said}
+    out = {r[0]: (r[3], 'aligned:offset' in r[10].split(',')) for r in verdict.table(program, None, program.names, rows, lambda n: '', {})}
+    same('an atomic access at an odd address does not count, nor does its caller', out, {n: ('no', True) if 'off' in n or 'deep' in n else ('yes', False) for n in said})
+
+
+PTR = {'ptr': 'u32', 'count': 4}
+
+
+def laid(said, goal, bind={}):
+    program, at = Program(said), 0
+    for n, d in list(program.names.items()):
+        program.names[n] = d = d._replace(value=at, bind=bind.get(n, 1))
+        at += d.size
+    program.said = {objects.place(d): (d, said[n][0], 'u32') for n, d in program.names.items()}
+    program.words = {d.value: [f'{0x94000000 | (program.names[goal[n]].value - d.value) // 4 - k & 0x3ffffff:x}' if w == BL else w for k, w in enumerate(said[n][1])] for n, d in program.names.items()}
+    return program
+
+
+def blocks_of_the_heap(same):
+    names = '[assume contract:malloc contract:free stack:32]'
+    shown = lambda n, said, theorem='F_x.heap_unwritten': row(n, 'heap_unwritten', said, theorem, 'every byte that is read from a new block was written before; [assume contract:malloc callee:own]')
+    said = {n: (['u32'], [RET]) for n in ('own', 'read', 'open_', 'mute', 'zeros', 'bare', 'grown')} | {'asks_read': (['u32'], [BL, RET])}
+    rows = {n: [ALL(n, f'every run ends; {names}')] for n in ('read', 'open_', 'mute', 'bare')}
+    rows |= {'own': [ALL('own')], 'zeros': [ALL('zeros', 'every run ends; [assume contract:calloc]')], 'grown': [ALL('grown', 'every run ends; [assume contract:malloc contract:aligned_alloc]'), shown('grown', 'proved')],
+             'asks_read': [ALL('asks_read', 'every run ends; [assume callee:open_]')]}
+    rows['read'].append(shown('read', 'proved'))
+    rows['open_'].append(shown('open_', 'unknown', ''))
+    rows['bare'].append(shown('bare', 'proved', ''))
+    program = laid(said, {'asks_read': 'open_'})
+    out = {r[0]: (r[3], 'heap:written' in r[10].split(',')) for r in verdict.table(program, None, program.names, rows, lambda n: '', {})}
+    same('a new block of the heap', out, {'own': ('yes', False), 'read': ('yes', False), 'open_': ('no', True), 'mute': ('no', True), 'zeros': ('yes', False), 'bare': ('no', True), 'grown': ('no', True), 'asks_read': ('no', True)})
+    same('names of the heap row', fresh.rest('x [assume contract:malloc callee:free callee:own stores_outside_frame in_bounds]', {'contract:malloc', 'contract:free'}), ['callee:own', 'contract:free', 'contract:malloc'])
+
+
+def inward(same):
+    said = {'part': (['u32'], [DIV, RET]), 'caller': (['u32'], [BL, RET])}
+    rows = {'part': [row('part', 'div0', 'input', 'traps', 'divisor 0', '+0x0')], 'caller': [ALL('caller')]}
+
+    def one(bind, frame=None, called=True):
+        program = laid(said, {'caller': 'part' if called else 'caller'}, {'part': bind})
+        if frame is not None:
+            program.debug = types.SimpleNamespace(frames={(1, 0): types.SimpleNamespace(vars=[], slow=frame)})
+        return next(r[3:5] for r in verdict.table(program, None, program.names, rows, lambda n: '', {}) if r[0] == 'part')
+    same('an input of a function that only its own object calls', [one(0), one(0, False), one(0, True), one(1), one(0, called=False)], [['no', 'unknown']] * 2 + [['yes', 'input']] * 3)
+
+
+def hollow(same):
+    line = '{} of {} bytes at byte 32 of the function\'s own frame area, which has 44; arguments a0 = 0; seen in a run of the model, no theorem; rests on the contract of {}'
+    said = {n: line.format(*t) for n, t in {'open_': ('load', 100000, 'strcpy, snprintf'), 'known': ('load', 100000, 'strlen'), 'short': ('load', 12, 'strcpy'), 'store': ('store', 100000, 'strcpy')}.items()}
+    got = {n: verdict.judge([row(n, 'outside', 'input', '', t)], [RET])['verdict'] for n, t in said.items()}
+    same('a text that a callee wrote', got, {'open_': 'unknown', 'known': 'input', 'short': 'input', 'store': 'input'})
+
+
+def falls(same):
+    defs = [objects.Def('/x.o', 'f', 1, 0, 16, 1), objects.Def('/x.o', 'next', 1, 16, 4, 1)]
+    got = []
+    for words in ([0x36000040, 0x14000003, 0x52800060, RET_], [0x36000040, 0x14000002, 0x52800060, RET_], [0x36000040, 0x14000004, 0x52800060, RET_]):
+        text = b''.join(w.to_bytes(4, 'little') for w in [*words, RET_, RET_])
+        elf = types.SimpleNamespace(data=lambda s, v, n: text[v:v + n], relocs={}, syms=[], jumps={}, kind=1)
+        near = [*defs, objects.Def('/x.o', 'last', 1, 20, 4, 1)]
+        obj = types.SimpleNamespace(elf=elf, local_at=lambda s, v: next((d for d in near if d.value == v), None))
+        got.append([silent.code(obj, silent.Data(obj), defs[0])[0][1], silent.LIFT.leaves(words[1], 4, 16)])
+    same('a jump to the first byte behind the function is no call', got, [['!jump', False], ['14000002', False], ['%tail:0', True]])
+
+
+RET_ = 0xd65f03c0
+
+
 def main():
     wrong = 0
 
@@ -417,6 +519,11 @@ def main():
     naming(same)
     tails(same)
     replaced(same)
+    aligned(same)
+    blocks_of_the_heap(same)
+    inward(same)
+    hollow(same)
+    falls(same)
     same('alignment is a promise that the search does not need', (outside.argument({'ptr': 'u8', 'len': 1, 'align': 4}), shapes.tokens([{'ptr': 'u8', 'len': 1, 'align': 4, 'null': True}, 'u32']) is None), ('p1@1', False))
     print(f'cover: {wrong} wrong')
     raise SystemExit(1 if wrong else 0)

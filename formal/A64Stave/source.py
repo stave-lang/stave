@@ -286,7 +286,7 @@ def load(path, digest, beside=None):
 class Said:
     def __init__(self):
         self.names, self.bad, self.wild, self.through, self.loose, self.past = set(), [], '', False, set(), []
-        self.asked, self.open, self.exact, self.marks = {}, set(), [], set()
+        self.asked, self.open, self.exact, self.marks, self.hits = {}, set(), [], set(), []
 
     def stop(self, why):
         self.wild = self.wild or why
@@ -515,6 +515,29 @@ def moves(toks, world):
                 if len(seen) > 1:
                     return apart(t.tree)
     return None
+
+
+def spread(tree):
+    op = tree[0]
+    if op == 'num':
+        return tree[1], tree[1]
+    if op in ('atom', 'cast') or len(tree) == 2:
+        return None
+    a, b = spread(tree[1]), spread(tree[2])
+    if op == '&':
+        most = [x[1] for x in (a, b) if x and x[0] >= 0]
+        return (0, min(most)) if most else None
+    if a is None or b is None or min(*a, *b) < 0 or op not in ('+', '*'):
+        return None
+    return (a[0] + b[0], a[1] + b[1]) if op == '+' else (a[0] * b[0], a[1] * b[1])
+
+
+def stays(toks, world, n):
+    try:
+        two = spread(Term(toks, world).tree) if len(toks) <= 200 else None
+    except (Unread, RecursionError):
+        return False
+    return two is not None and 0 <= two[0] and two[1] < n
 
 
 def choice(toks):
@@ -817,6 +840,7 @@ def lent(toks, k, world, out, star=False):
     if 0 <= k < len(toks) and toks[k][0] == 'name' and toks[k][1] in world.outer and toks[k][1] not in world.arrays and not (k and toks[k - 1][1] in ('.', '->')) and (not star or toks[k + 1:k + 2] == [] or toks[k + 1][1] in ('+', '-', ')', '++', '--', '=')):
         out.names |= world.outer[toks[k][1]]
         out.loose |= world.outer[toks[k][1]]
+        out.hits += [world.outer[toks[k][1]]] * bool(world.outer[toks[k][1]])
     else:
         out.through = True
 
@@ -963,9 +987,9 @@ def mention(toks, k, world, out, source):
         while k < len(toks) and toks[k][1] == '[':
             k = (close(toks, k) or len(toks)) + 1
         return k
-    ends, inner = [k], []
+    ends, inner, far = [k], [], False
     for r in world.arrays[name]:
-        j, kind, off, free, bad = k, r.type, 0, False, False
+        j, kind, off, free, bad, slack = k, r.type, 0, False, False, False
         slips = []
         while j < len(toks) and toks[j][1] in ('[', '.', '->'):
             if toks[j][1] == '[':
@@ -982,7 +1006,7 @@ def mention(toks, k, world, out, source):
                     out.stop(f'an index of {name} that is not read')
                     v = 0
                 if v == 'var':
-                    free = True
+                    free, slack = True, slack or not stays(toks[j + 1:end], world, kind[1])
                     slips.append((moves(toks[j + 1:end], world) or 0, kind[1], width(kind[2])))
                 else:
                     bad, off = bad or not 0 <= v < kind[1], off + v * width(kind[2])
@@ -1013,7 +1037,7 @@ def mention(toks, k, world, out, source):
             if v is None:
                 out.stop(f'a place counted from {name} that is not read')
             elif v == 'var':
-                free = True
+                free, slack = True, slack or after == '-' or not stays(toks[j + 1:end], world, kind[1])
                 v = moves(toks[j + 1:end], world) or 0
                 slips.append((v if after == '+' else -v, kind[1], width(kind[2])))
             else:
@@ -1039,6 +1063,8 @@ def mention(toks, k, world, out, source):
             out.exact.append((r.place + off, r.place + off + (cast if read else width(kind[2]))))
         if free or kind[0] == 'array' or held or last != j:
             out.loose.add(name)
+        far = far or slack and (read or not held and (kind[0] != 'array' or before == '*'))
+    out.hits += [frozenset([name])] * bool(far)
     for a, b in inner:
         walk(toks[a:b], world, out, source)
     return max(ends)

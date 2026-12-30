@@ -131,10 +131,10 @@ class Tool:
                 if f.endswith('.py'):
                     with open(os.path.join(FORMAL, d, f), 'rb') as x:
                         h.update(x.read())
-        for t in ('a64safe', 'a64outside', 'a64var', 'a64lift', 'a64need', 'a64pass'):
+        for t in ('a64safe', 'a64outside', 'a64var', 'a64lift', 'a64need', 'a64pass', 'a64ub'):
             p = os.path.join(FORMAL, '.lake', 'build', 'bin', t)
             if not os.path.exists(p):
-                raise SystemExit(f'{p}: not built, first: cd formal; lake build a64lift a64safe a64outside a64var a64need a64pass A64Safe A64Stave')
+                raise SystemExit(f'{p}: not built, first: cd formal; lake build a64lift a64safe a64outside a64var a64need a64pass a64ub A64Safe A64Stave')
             with open(p, 'rb') as x:
                 h.update(hashlib.sha256(x.read()).digest())
         h.update(library(FORMAL))

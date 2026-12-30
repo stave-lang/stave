@@ -14,13 +14,13 @@ WHOLE, PART, BLOCK = 500, 250, 60
 NOT_LIFTER = ('float operation', 'the result depends on the bits of a NaN', 'division', 'frame', 'shift', 'name', 'offset', 'recursion')
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
-import border, extra, known, objects, outside, own, safety, verdict
+import border, extra, fresh, known, objects, outside, own, safety, verdict
 printer = __import__('print')
 
 ABOUT = '''From an old AArch64 object file to Stave source, its IR, and one Lean file with the proof that both compute the same.
 Steps: 1 lift and print, 2 emit the IR and build the program from the IR text, 3 compare and write the Lean file, 4 let Lean check it,
-5 with --safety: search and prove what can stop or hide a trap (needs a64safe; for functions with pointers or calls of unknown code also a64outside, a64var, a64need and a64pass).
-Needs: python3, Lean of formal/lean-toolchain, a stave compiler with its std folder, and once `cd formal; lake build A64Stave A64Safe a64print a64join a64safe a64outside a64var a64need a64pass`.
+5 with --safety: search and prove what can stop or hide a trap (needs a64safe; for functions with pointers or calls of unknown code also a64outside, a64var, a64need and a64pass, for functions that ask the heap for memory also a64ub).
+Needs: python3, Lean of formal/lean-toolchain, a stave compiler with its std folder, and once `cd formal; lake build A64Stave A64Safe a64print a64join a64safe a64outside a64var a64need a64pass a64ub`.
 With --vm NAME step 2 runs in that lima machine, and --stave and --std name files there.
 A function that was refused stays in ops.stv, below a line that begins with "// not proved:".
 A folder in place of the object file means every .o file in it. More than %d functions are worked on in blocks (--block), each in a folder of its own,
@@ -303,7 +303,7 @@ def mark(pkg, row, symbols, entries, typed):
 
 
 def sound(text):
-    m = re.fullmatch(r"'(old_\w+(?:\.\w+)+)' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)", text.strip())
+    m = re.fullmatch(r"'((?:old|F)_\w+(?:\.\w+)+)' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)", text.strip())
     return {m[1]} if m and set((m[2] or '').replace(',', ' ').split()) <= AXIOMS else set()
 
 
@@ -385,7 +385,7 @@ def rooms(a, table):
                 t[5] += f'; {size} bytes of stack below the entry are mapped [assume stack:{size}]'
 
 
-def safety_step(a, order, refused, where, more, loose={}, second=lambda table: ([], []), third=lambda table: (table, []), starts=(), under=lambda n: ()):
+def safety_step(a, order, refused, where, more, loose={}, second=lambda table: ([], []), third=lambda table: (table, []), heap=lambda table: [], starts=(), under=lambda n: ()):
     job = safety.Safety(a, order, os.path.join(BIN, 'a64safe'), library(), run_lean)
     job.search()
     keys = None if a.no_lean else job.check()
@@ -399,6 +399,7 @@ def safety_step(a, order, refused, where, more, loose={}, second=lambda table: (
     done = {t[0] for t in settled if t[2] == 'all' and t[3] == 'proved'}
     table, slow = third(verdict.without(table, closed | done) + settled)
     rooms(a, table)
+    lost = heap(table)
     table += [[n, '', 'weak', 'hint', '', f'{weak_text(l)} [assume {" ".join("weak:" + x for x in l)}]'] for n, l in loose.items()]
     table += [[n, '', 'border', 'hint', '', text] for n, text in starts]
     verdict.through(table, under)
@@ -409,7 +410,7 @@ def safety_step(a, order, refused, where, more, loose={}, second=lambda table: (
     with open(rows, 'w') as f:
         f.write(''.join('\t'.join(t) + '\n' for t in [safety.HEAD, *table]))
     print('safety', rows, file=sys.stderr)
-    return table, list(dict.fromkeys([*job.broken, *late, *bad, *slow]))
+    return table, list(dict.fromkeys([*job.broken, *late, *bad, *slow, *lost]))
 
 
 def cover_table(a, program, wanted, table, where, loose):
@@ -642,6 +643,7 @@ def main():
         table, bad = safety_step(a, order, refused, where, lambda failed: outside.run(a, program, who, failed, os.path.join(BIN, 'a64outside'), library, run_lean), loose,
                                  lambda table: extra.settle(a, program, who, table, os.path.join(BIN, 'a64outside'), library(), run_lean),
                                  lambda table: own.settle(a, program, who, table, os.path.join(BIN, 'a64pass'), library(), run_lean),
+                                 lambda table: fresh.settle(a, program, who, table, os.path.join(BIN, 'a64ub'), run_lean),
                                  ((n, text) for n, d in who.items() if d and (text := border.told(program.objects[d.path].debug, d.section, d.value))), under)
         broken += bad
         more, groups = safety.summary(table, every, sizes)
