@@ -165,6 +165,8 @@ def main():
             v = 'shown' if fit else 'against' if any(rules.breaks(args.get(k), r['detail']) for r in hit) else 'unsure' if hit else 'other' if shown else 'open'
             hit = fit or hit
             said = [r for r in rs if r['verdict'] == 'proved' and r['theorem'] and r['basis'] == 'theorem' and r['address'] in ('', t['place'])]
+            if t['kind'] == 'contract' and not whole:
+                said = [r for r in said if r['kind'] in ('contract', 'format') or not any(x.startswith('callee:') for x in r['names'])]
             here = t['place'].startswith('+') and 'contract' not in kinds
             trap = checked and ':' in t['note']
             claims = whole and (trap or bool(kinds & (WHOLE | {'const_write', 'dangling'}))) or [r for r in said if (r.get('brk') or r['kind'] in ANY if trap else fits(r['kind'], kinds if r['kind'] == 'stack' else kinds - {'stack'}) and not (r['kind'] in ('outside', 'access') and (r['address'] or not here)))]

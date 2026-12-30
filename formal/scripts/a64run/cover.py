@@ -164,14 +164,14 @@ RET, DIV, LSL = 'd65f03c0', '1ac10800', '1ac12000'
 ALL = lambda n, detail='every run ends': row(n, 'all', 'proved', 'safe', detail)
 TWO = [{'ptr': 'u32', 'len': 2, 'overlap': [1]}, {'ptr': 'u32', 'len': 2}, 'u32']
 SIGS = {
-    'whole': (['u32'], [RET]), 'strict': (['u32'], [DIV, RET]), 'gap': (['u32'], [RET]), 'bad': (['u32'], [DIV, RET]), 'run': (['u32'], [RET]), 'cut': (['u32'], [LSL, RET]),
+    'whole': (['u32'], [RET]), 'strict': (['u32', 'u32'], [DIV, RET]), 'gap': (['u32'], [RET]), 'bad': (['u32'], [DIV, RET]), 'run': (['u32'], [RET]), 'cut': (['u32'], [LSL, RET]),
     'array': (['u32'], [RET]), 'refused': (['u32'], [RET]), 'nothing': (['u32'], [RET]), 'untyped': (None, [RET]), 'asks': (['u32'], [RET]), 'asked': (['u32'], [RET]),
     'uses': (['u32'], [RET]), 'copies': (['u32'], [RET]), 'loop': (['u32'], [RET]), 'odd': ([{'ptr': 'u32', 'len': 1, 'strange': 2}, 'u32'], [RET]), 'signed': ([{'ptr': 'u32', 'len': 1}, 'i32'], [RET]),
     'takes': ([{'ptr': 'u32', 'len': 1}, 'u32'], [RET]), 'gives': (['u32'], [RET]), 'mark': (['u32'], [DIV, RET]), 'kept': (['u32'], [RET]),
     'strange': (['u32'], [RET]), 'stops': (['u32'], [RET]), 'text': ([{'ptr': 'u8', 'zero': True}], [RET]), 'inner': (['u32'], [RET]), 'needed': (['u32'], [RET]), 'user': (['u32'], ['97ffffff', RET]), 'root': (['u32'], [RET]), 'fresh': (['u32'], [RET]), 'quiet': (['u32'], [RET]), 'tilt': (['u32'], [RET]),
     'spans': (['u32'], [RET]), 'spans_named': (['u32'], [RET]), 'spans_alone': (['u32'], [RET]),
     'half': (['u32'], [RET]), 'lone': (['u32'], [RET]), 'hidden': (['u32'], [DIV, RET]), 'away': (['u32'], [RET]), 'calls': (['u32'], [RET]), 'lane': (['u32'], [RET]), 'even': ([{'ptr': 'u32', 'len': 1, 'align': 4}, 'u32'], [RET]),
-    'given': (['u32'], ['97ffffff', RET]), 'crossed': (['u32'], [RET]), 'top': (['u32'], ['97ffffff', RET]), 'higher': (['u32'], ['97ffffff', RET]), 'mute': (['u32'], [RET]), 'trusts': (['u32'], ['97ffffff', RET]), 'shown': (['u32'], [RET]), 'placed': (['u32'], [RET]), 'based': (['u32'], [RET]), 'read_by': (['u32'], [RET]),
+    'given': (['u32', 'u32'], ['97ffffff', RET]), 'crossed': (['u32'], [RET]), 'top': (['u32'], ['97ffffff', RET]), 'higher': (['u32'], ['97ffffff', RET]), 'mute': (['u32'], [RET]), 'trusts': (['u32'], ['97ffffff', RET]), 'shown': (['u32'], [RET]), 'placed': (['u32'], [RET]), 'based': (['u32'], [RET]), 'read_by': (['u32'], [RET]),
     'filled': (['u32'], [RET]), 'twice': (TWO, [RET]), 'shared': (TWO, [RET]), 'maybe': ([{'fn': ['u32'], 'ret': 'u32', 'null': True}], [RET]), 'endless_text': ([{'ptr': 'u8', 'len': 1}, 'u32'], [RET]), 'deep': (['u32'], [RET]), 'deeper': (['u32'], [RET]), 'page': (['u32'], [RET]),
     'flag_two': (['u32', 'bool'], [RET]), 'flag_one': (['u32', 'bool'], [RET]), 'flag_flat': (['u32', 'bool'], [RET]),
 }
@@ -257,12 +257,12 @@ SIG = "def old_{}.unit : Fn where\n  words := []\n  sig := ⟨[.w, .w], .w, {}, 
 
 
 def naming(same):
-    program = Program({n: (['u32'], w) for n, (w, *_) in CASES.items()})
+    program = Program({n: (['u32', 'u32'], w) for n, (w, *_) in CASES.items()})
     at = 0
     for n, d in list(program.names.items()):
         program.names[n] = d = d._replace(value=at)
         at += d.size
-    program.said = {objects.place(d): (d, ['u32'], 'u32') for d in program.names.values()}
+    program.said = {objects.place(d): (d, ['u32', 'u32'], 'u32') for d in program.names.values()}
     program.words = {d.value: CASES[n][0] for n, d in program.names.items()}
     last = {n: k for k, n in enumerate(program.names)}
     for n, d in program.names.items():
@@ -360,8 +360,8 @@ def aligned(same):
         got[n] = atomics.odd(program, objects.Def('/x.o', 'f', 1, 0, len(code), 1), [[{'ptr': 'u32', 'count': 4}, 'u32'], [{'ptr': 'u64', 'count': 4}, 'u64'], ['u64']][k], [])
     same('the address of an atomic access', got, {n: t[3] for n, t in ATOMIC.items()})
     line = '[assume aligned:atomic excl_ends]'
-    said = {'near': ([PTR], ['91001000', '88dffc00', RET]), 'off': ([PTR], ['91000800', '88dffc00', RET]), 'leaf': ([PTR, 'u32'], ['88dffc00', RET]), 'ask_near': ([PTR], ['91001000', BL, RET]),
-            'ask_off': ([PTR], ['91000800', BL, RET]), 'ask_deep': ([PTR], [BL, RET])}
+    said = {'near': ([PTR], ['91001000', '88dffc00', RET]), 'off': ([PTR], ['91000800', '88dffc00', RET]), 'leaf': ([PTR, 'u32'], ['88dffc00', RET]), 'ask_near': ([PTR, 'u32'], ['91001000', BL, RET]),
+            'ask_off': ([PTR, 'u32'], ['91000800', BL, RET]), 'ask_deep': ([PTR, 'u32'], [BL, RET])}
     goal = {'ask_near': 'leaf', 'ask_off': 'leaf', 'ask_deep': 'ask_off'}
     program = laid(said, goal)
     rows = {n: WHOLE(n, f'every run ends; {line}' if n not in goal else 'every run ends') for n in said}
@@ -404,13 +404,23 @@ EMPTY = {
     'keeps it over a call that stores two vectors there': (['u32'], 'u32', [BL, RET], 'pair', 'yes'),
     'fails and never comes back': (['u32'], 'u32', ['34000060', '52800020', RET, BL, '11000400'], 'dies', 'yes'),
     'hands a float back as a word': (['f64'], 'u32', [RET], '', 'no'),
+    'returns a saved register that one way sets': (['u32', 'u32'], 'u32', ['a9be7bfd', 'f9000bf3', '35000040', '11000433', BL, '2a1303e0', 'f9400bf3', 'a8c27bfd', RET], 'quiet', 'no'),
+    'returns a saved register that both ways set': (['u32', 'u32'], 'u32', ['a9be7bfd', 'f9000bf3', '2a1f03f3', '35000040', '11000433', BL, '2a1303e0', 'f9400bf3', 'a8c27bfd', RET], 'quiet', 'yes'),
+    'stores half of a saved register': (['u32'], 'void', ['b9000bf3', RET], '', 'no'),
+    'reads a register that the call may have changed': (['u32', 'u32'], 'u32', [BL, '2a0103e0', RET], 'word', 'yes'),
+    'reads one that the call did change': (['u32', 'u32'], 'u32', [BL, '2a0803e0', RET], 'word', 'no'),
+    'decides by flags of a value that nothing set': (['u32'], 'u32', ['7100013f', '54000040', '52800020', RET], '', 'no'),
+    'sets it where it goes on after a trap': (['u32'], 'u32', ['34000040', 'd4207d00', '52800020', RET], '', 'yes'),
+    'loads with a sign and adds': ([PTR], 'u64', ['b9800008', '8b080100', RET], '', 'yes'),
+    'takes one lane': (['f64'], 'f64', ['5e180400', RET], '', 'yes'),
+    'widens a vector': (['f64'], 'f64', ['2f20a400', RET], '', 'yes'),
 }
 
 
 def given_back(same):
     out = {}
     for n, (args, ret, words, goal, _) in EMPTY.items():
-        said = {'f': (args, words), 'above': (args, [BL, RET]), 'quiet': (['u32'], ['52800020', RET]), 'word': (['u32'], ['52800020', RET]), 'real': (['f64'], ['52800020', '1e6e1000', RET]), 'calm': (['u32'], ['b4000041', RET, 'd1000421', '17fffffd']), 'pair': (['u32'], ['ad000001', RET]), 'dies': (['u32'], ['d503201f', '17ffffff'])}
+        said = {'f': (args, words), 'above': (args, [BL, RET]), 'quiet': (['u32'], ['52800020', RET]), 'word': (['u32'], ['52800020', RET]), 'real': (['u32'], ['52800020', '1e6e1000', RET]), 'calm': (['u32'], ['d2800061', 'b4000041', RET, 'd1000421', '17fffffd']), 'pair': (['u32'], ['6f00e400', '6f00e401', 'ad000001', RET]), 'dies': (['u32'], ['d503201f', '17ffffff'])}
         program = laid(said, {'above': 'f', **({'f': goal} if goal else {})}, {}, {'f': ret, 'above': ret, 'quiet': 'void', 'real': 'f64', 'calm': 'void', 'pair': 'void', 'dies': 'void'})
         got = {r[0]: r[3] for r in verdict.table(program, None, program.names, {m: [ALL(m)] for m in said}, lambda n: '', {})}
         out[n] = got['f']
