@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-import contextlib, os, re, stat, sys, tempfile, types
+import contextlib, os, re, signal, stat, subprocess, sys, tempfile, time, types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STAVE = os.path.join(HERE, '..', '..', 'A64Stave')
 sys.dont_write_bytecode = True
 sys.path[:0] = [STAVE, os.path.join(STAVE, '..', 'A64Run')]
-import atomics, chain, extra, fresh, objects, outside, own, results, shapes, silent, verdict
+import atomics, chain, extra, fresh, leanrun, objects, outside, own, results, shapes, silent, verdict
 
 TOOL = '''#!{python}
 import os, sys, time
@@ -26,7 +26,19 @@ if n == 'old_none':
 if n == 'old_seen':
     print(n + '\\t+0x4\\tdiv0\\tinput\\t\\tseen in a run of the model, no theorem')
     sys.exit()
-write('.safe.lean', 'old_refuse' if n in ('old_refuse', 'old_wide') else n)
+if n == 'old_again' and 'firm' not in sys.argv:
+    print(n + '\\t\\tend\\tunknown\\t\\tno measure')
+    sys.exit()
+if n in ('old_firm', 'old_again', 'old_shaky') and 'firm' in sys.argv:
+    write('.firm0.lean', 'old_refuse' if n == 'old_shaky' else n)
+    print(n + '\\t+0x8\\tcrosses\\topen\\t' + n + '.safe\\tthe index stays in bytes 0 to 7')
+    print(n + '\\t+0xc\\tcrosses\\tunknown\\t\\tstray')
+elif 'firm' in sys.argv:
+    write('.firm0.lean', 'old_refuse', 3)
+else:
+    write('.safe.lean', 'old_refuse' if n in ('old_refuse', 'old_wide', 'old_firm', 'old_shaky') else n)
+if n in ('old_firm', 'old_shaky') and 'firm' not in sys.argv:
+    print(n + '\\t+0x8\\tcrosses\\topen\\t' + n + '.safe\\tthe index stays in bytes 0 to 3')
 if n == 'old_wide':
     write('.more1.lean', n)
 print(n + '\\t\\tall\\topen\\t' + n + '.safe\\tevery run ends')
@@ -51,20 +63,30 @@ with open(os.path.join(sys.argv[1], 'needs.tsv'), 'w') as f:
 
 PASS = '''#!{python}
 import os, sys
-names = [l.split()[1] for l in sys.stdin.read().splitlines()]
+asked = dict(l.split()[1:3] for l in sys.stdin.read().splitlines())
+names = list(asked)
 with open(os.environ['STUB_LOG'], 'a') as f:
     f.write('pass ' + ' '.join(names) + ' / ' + ' '.join(sys.argv[2:]) + '\\n')
 if 'old_crash' in names:
     sys.exit(3)
 rows = []
+HALF = 'not lifted: return at +4: x0 or d0 holds no known value of the result type'
+SAID = {{'old_leaf': ('alone', '-', 'the contract has no form that a caller can check'), 'old_breaks': ('open', '-', 'not lifted: call at +0: an argument without a known value'),
+        'old_weak': ('open', '-', 'no complete theorem: old_weak  end unknown  no measure'), 'old_number': ('open', '-', HALF), 'old_hurt': ('open', '-', 'not lifted: call at +0: no value')}}
 for n in names:
-    if n in ('old_open', 'old_shy', 'old_far', 'old_weak'):
+    half = n == 'old_nothing' and asked[n] == 'x'
+    print('\\t'.join([n, *(('open', '-', '', HALF) if half else (SAID[n][0], SAID[n][1], 'buffers', SAID[n][2]) if n in SAID else ('own', 'callee', 'buffers', ''))]))
+    if n == 'old_nothing' and not half:
+        rows += [(n, '', k, 'open', n + '.own', 'every own function returns') for k in ('outside', 'whole')]
+        with open(os.path.join(sys.argv[1], n + '.lean'), 'w') as f:
+            f.write('#print axioms ' + n + '.own\\n')
+    elif n in ('old_open', 'old_shy', 'old_far', 'old_weak'):
         with open(os.path.join(sys.argv[1], n + '.lean'), 'w') as f:
             f.write('refused ' * (n == 'old_far' or n == 'old_shy' and n not in sys.argv[2:]) + '#print axioms ' + n + '.own\\n')
         rows += [(n, '', k, 'open', n + '.own', 'every own function returns, once Lean accepts the theorem; [assume buffers]') for k in (('outside',) if n == 'old_weak' else ('outside', 'whole'))]
         rows.append((n, '+0x4', 'beside', 'if_one_array', n + '.own', 'area'))
     elif n == 'old_breaks':
-        rows += [(n, '+0x8', 'contract', 'input', '', 'seen in a run of the model, no theorem'), (n, '', 'outside', 'unknown', '', 'no plan')]
+        rows += [(n, '+0x8', 'contract', 'input', '', 'seen in a run of the model, no theorem'), (n, '', 'outside', 'part', n + '.outside', 'no plan')]
 with open(os.path.join(sys.argv[1], 'pass.tsv'), 'w') as f:
     f.write(''.join('\\t'.join(r) + '\\n' for r in rows))
 '''
@@ -87,7 +109,7 @@ def lean(a, path, more='', olean=None):
     good, errors, code = set(), {}, 0
     for n in re.findall(r'(?m)^#print axioms (\S+)\.safe$', src):
         if n == 'old_refuse':
-            errors, code = {m: 'type mismatch' for m in re.findall(r'(?m)^theorem (old_\w+)\.safe', src) if m in ('old_refuse', 'old_wide')}, 1
+            errors, code = {m: 'type mismatch' for m in re.findall(r'(?m)^theorem (old_\w+)\.safe', src) if m in ('old_refuse', 'old_wide', 'old_firm', 'old_shaky')}, 1
         else:
             good.add(n + '.safe')
     return good, errors, code
@@ -105,11 +127,19 @@ def owned(a, path, more='', olean=None):
 
 def passes(top, same):
     program = types.SimpleNamespace(key=lambda d: d.name)
-    calls = {'leaf': [], 'open': ['leaf'], 'shy': ['open'], 'far': ['leaf'], 'weak': ['leaf'], 'breaks': ['leaf'], 'done': ['leaf'], 'leans': ['leaf'], 'crash': ['alone'], 'alone': [], 'lost': ['alone2'], 'alone2': []}
+    calls = {'nothing': ['leaf'], 'number': ['leaf'], 'leaf': [], 'open': ['leaf'], 'shy': ['open'], 'far': ['leaf'], 'weak': ['leaf'], 'breaks': ['leaf'], 'done': ['leaf'], 'leans': ['leaf'], 'crash': ['alone'], 'alone': [], 'lost': ['alone2'], 'alone2': [], 'torn': [], 'hurt': ['torn'], 'mute': ['leaf']}
     who = {n: objects.Def('/x.o', n, 1, 4 * k, 4, 1) for k, n in enumerate(calls)}
     old, a, tool = (outside.slots, outside.request), Args(), os.path.join(top, own.TOOL)
-    outside.slots = lambda program, d: ([], [*(who[c] for c in calls[d.name]), objects.Def('', 'foreign', 0, 0, 0, 0)])
-    outside.request = lambda program, d: None if d.name in ('lost', 'alone2') else f'fn old_{d.name} w 0 0 d65f03c0'
+    program.said = {objects.place(d): (d, [], {'nothing': 'void', 'number': 'u64'}.get(n, 'u32')) for n, d in who.items()}
+    program.said[objects.place(who['mute'])] = (who['mute'], None, 'u32')
+
+    def slots(program, d):
+        if d.name == 'torn':
+            raise objects.Refused('no code')
+        return ['@0'], [*(who[c] for c in calls[d.name]), objects.Def('', 'foreign', 0, 0, 0, 0)]
+
+    outside.slots = slots
+    outside.request = lambda program, d: None if d.name in ('lost', 'alone2', 'mute') or not outside.slots(program, d) else f'fn old_{d.name} {outside.answer(program, d)} 0 0 d65f03c0'
     a.out, a.name = top, 'z'
     table = [row(n, 'model', 'unknown', '', 'not lifted')[:6] for n in calls if n not in ('done', 'leans')] + [row('open', 'whole', 'unknown')[:6], row('open', 'freed', 'unknown')[:6], ALL('done')[:6], ALL('leans', 'every run ends; assumes of leaf: it returns')[:6]]
     try:
@@ -120,6 +150,7 @@ def passes(top, same):
             os.chmod(tool, os.stat(sys.executable).st_mode | stat.S_IXUSR)
             open(os.environ['STUB_LOG'], 'w').close()
             got, broken = own.settle(a, program, who, table, tool, 'library', owned)
+            halves, program.halves = program.halves, set()
             again = own.settle(a, program, who, table, tool, 'library', owned)
             a.no_lean, a.name = True, 'zz'
             bare, _ = own.settle(a, program, who, table, tool, 'library', owned)
@@ -127,17 +158,25 @@ def passes(top, same):
         outside.slots, outside.request = old
     said = {}
     for t in got:
-        said.setdefault(t[0], []).append((t[2], t[3], t[4]))
+        if t[3] != 'hint':
+            said.setdefault(t[0], []).append((t[2], t[3], t[4]))
+    noform = 'the call goes to leaf, which has no contract: the contract has no form that a caller can check'
+    same('the reason of a64pass stays', {t[0]: t[5] for t in got if t[2:4] == [verdict.OWN, 'hint']},
+         {'breaks': f'not lifted: call at +0: an argument without a known value; {noform}', 'weak': 'no complete theorem: end: no measure', 'far': 'Lean does not accept the theorem with the callees: type mismatch',
+          'number': 'not lifted: return at +4: x0 or d0 holds no known value of the result type', 'crash': 'a64pass stopped with exit 3: ',
+          'lost': 'not asked: a64pass has no form for the types of its signature', 'hurt': 'not lifted: call at +0: no value; the call goes to torn, which has no contract: no code', 'mute': 'not asked: its signature is not known'})
+    same('only the low half of what a void function leaves is asked for', (sorted(halves), outside.result('u64', True), outside.result('u32', True)), ([objects.place(who['nothing'])], 'x', 'w'))
     good = [('outside', 'proved', 'own'), ('whole', 'proved', 'own'), ('beside', 'if_one_array', 'own')]
     left = [('model', 'unknown', '')]
     same('own calls', {n: sorted(said[n]) for n in calls if n not in ('done', 'leans')},
-         {**{n: left for n in calls if n not in ('done', 'leans')}, 'open': sorted([('freed', 'unknown', ''), *good]), 'shy': sorted(good), 'breaks': sorted([*left, ('contract', 'input', '')])})
+         {**{n: left for n in calls if n not in ('done', 'leans')}, 'nothing': good[:2], 'open': sorted([('freed', 'unknown', ''), *good]), 'shy': sorted(good), 'breaks': sorted([*left, ('contract', 'input', '')])})
+    same('alone caller names uncontracted own callee', own.reasons(program, {'top': (who['open'], ['leaf']), 'leaf': (who['leaf'], [])}, {'top': ('', 'no contract'), 'leaf': ('', 'the contract has no form that a caller can check')})('top'), noform)
     same('rows that were proved stay', (said['done'], said['leans']), ([('all', 'proved', 'safe')], [('all', 'proved', 'safe')]))
     same('own calls broken', (len(broken), again), (1, (got, broken)))
     same('own calls without Lean', [t for t in bare if t[4] == 'own' or t[2] == 'whole' and t[3] != 'unknown'], [])
     with open(os.environ['STUB_LOG']) as f:
         log = [l.split() for l in f]
-    same('the names that Lean refused, with their callees, get the wider text', [l[l.index('/') + 1:] for l in log if l[-1] != '/'], [['old_far', 'old_leaf', 'old_open', 'old_shy']])
+    same('the names that Lean refused, with their callees, get the wider text', [l[l.index('/') + 1:] for l in log if l[-1] != '/'], [['old_breaks', 'old_far', 'old_leaf', 'old_open', 'old_shy']])
     same('a function whose rows are all proved is not asked for', any('old_done' in l for l in log), False)
 
 
@@ -279,6 +318,9 @@ def naming(same):
     del program.debug
     same('a start that is not known, an address that is handed out', got, {(False, False): [False] * 3, (True, False): [True] * 3, (False, True): [True, True, False]})
     same('a proof of the whole keeps the row of a vector shift', [t[2] for t in verdict.without(rows['lanes_said'] + rows['word_shift'], {'lanes_said', 'word_shift'})], ['whole', 'outside', 'shift', 'whole', 'outside'])
+    stale = [row('f', 'crosses', 'unknown', '', 'old', '+0x8'), row('f', 'beside', 'if_one_array', '', 'old', '+0x8'), row('f', 'crosses', 'unknown', '', 'other', '+0xc')]
+    fixed = [row('f', 'crosses', 'proved', 'safe', 'ok', '+0x8'), row('f', 'all', 'proved', 'safe', 'ok')]
+    same('proved crosses supersedes stale crosses/beside at same address only', [(t[1], t[2], t[3]) for t in verdict.without(stale, {'f'}, fixed)], [('+0xc', 'crosses', 'unknown')])
     whole, above = verdict.graph(types.SimpleNamespace(objects={k: types.SimpleNamespace(elf=program, at={}) for k in program.objects}, key=program.key), program.names)
     table = [t for l in rows.values() for t in l]
     verdict.through(table, verdict.beneath(above))
@@ -301,6 +343,89 @@ def naming(same):
         same('the frame is named', [verdict.names_of(t[5]) for t in l], [['stack:48'], [], ['stack:32'], ['stack:?'], ['stack:96'], [], []])
     text = 'theorem old_low.settled : True := trivial\n\ntheorem old_f.own : True := trivial\n'
     same('the theorem of a callee counts too', [bool(own.unbacked(text, 'old_f', {'old_f.own', *more}, set())) for more in ((), ('old_low.settled',))], [True, False])
+
+
+ASKS = '''#!{python}
+import os, sys
+line = sys.stdin.read().split('\\n')[0].split()
+n, ret = line[1:3]
+if ret == 'x':
+    print(n + '\\t\\toutside\\tunknown\\t\\tnot lifted: return at +8: x0 or d0 holds no known value of the result type')
+else:
+    with open(os.path.join(sys.argv[1], n + '.lean'), 'w') as f:
+        f.write('#print axioms ' + n + '.outside\\n')
+    print(n + '\\t\\toutside\\topen\\t' + n + '.outside\\tno access outside the buffers')
+'''
+
+
+def halved(same):
+    kinds = {'nothing': 'void', 'word': 'u32', 'number': 'u64', 'place': {'ptr': 'u32'}}
+    who = {n: objects.Def('/x.o', n, 1, 4 * k, 4, 1) for k, n in enumerate(kinds)}
+    program, a, old = types.SimpleNamespace(said={objects.place(d): (d, [], kinds[n]) for n, d in who.items()}), Args(), outside.lines_of
+    outside.lines_of = lambda program, d: f'fn old_{d.name} {outside.answer(program, d)} 0 0 d65f03c0'
+    try:
+        with tempfile.TemporaryDirectory() as top:
+            a.out, tool = top, os.path.join(top, 'tool')
+            with open(tool, 'w') as f:
+                f.write(ASKS.format(python=sys.executable))
+            os.chmod(tool, os.stat(tool).st_mode | stat.S_IXUSR)
+            rows, broken = outside.run(a, program, who, list(who), tool, lambda: 'library', lambda a, path: ({m for m in re.findall(r'#print axioms (\S+)', open(path).read())}, {}, 0))
+    finally:
+        outside.lines_of = old
+    same('a void function is asked for the low half of x0, a function with a result is not', ({t[0]: t[3] for t in rows}, broken), ({'nothing': 'proved', 'word': 'proved', 'number': 'unknown', 'place': 'unknown'}, []))
+
+
+def causes(same):
+    model, tell = lambda n: row(n, 'model', 'unknown', '', 'call at +0: an argument without a known value'), lambda n, text: row(n, verdict.OWN, 'hint', '', text)
+    said = {n: (['u32'], [LSL, RET]) for n in ('mute', 'called', 'unset', 'rings', 'seen', 'run')} | {'asks': (['u32'], [BL, RET]), 'holds': ([PTR], [RET]), 'better': (['u32'], [RET]), 'blocks': (['u32'], [RET]), 'over': (['u32'], [BL, RET])}
+    rows = {'mute': [model('mute')], 'called': [model('called'), tell('called', 'not lifted: call at +0: an argument; the call goes to holds, which has no contract: a global')], 'better': [ALL('better'), tell('better', 'no plan')],
+            'unset': [row('unset', 'unset', 'unknown', '', 'reads x9'), tell('unset', 'no plan')], 'rings': [row('rings', 'end', 'unknown', '', 'no measure'), tell('rings', 'a cycle of calls without a number that falls')],
+            'seen': [row('seen', 'shift', 'input', 'wide', 'amount 40', '+0x0')], 'run': [row('run', 'shift', 'input', '', 'amount 40', '+0x0')], 'holds': [ALL('holds')], 'asks': [ALL('asks', 'every run ends; assumes of holds: it returns'), tell('asks', 'a global of a callee')],
+            'blocks': [ALL('blocks', 'every run ends; [assume contract:malloc]'), row('blocks', 'heap_unwritten', 'hint', '', 'a byte may not be written')], 'over': [ALL('over', 'every run ends; assumes of blocks: it returns')]}
+    out = {r[0]: (r[3], r[4], r[5], r[12]) for r in verdict.table(laid(said, {'asks': 'holds', 'over': 'blocks'}), None, laid(said, {'asks': 'holds', 'over': 'blocks'}).names, rows, lambda n: '', {})}
+    same('the reason in the table', out, {
+        'mute': ('no', 'refused', 'none', 'call at N: an argument without a known value'), 'called': ('no', 'refused', 'none', 'own: not lifted: call at N: an argument; the call goes to F, which has no contract: a global'), 'better': ('yes', 'proved', 'theorem', ''),
+        'unset': ('no', 'unknown', 'none', 'unset: reads x9'), 'rings': ('no', 'unknown', 'none', 'own: a cycle of calls without a number that falls'), 'seen': ('no', 'input', 'theorem', verdict.CUT), 'run': ('no', 'input', 'run', verdict.CUT),
+        'holds': ('yes', 'proved', 'theorem', ''), 'asks': ('no', 'unknown', 'theorem', f'calls F: {verdict.PASS[0]}; own: a global of a callee'), 'blocks': ('no', 'proved', 'theorem', 'it rests on heap:written: a byte may not be written'),
+        'over': ('no', 'proved', 'theorem', 'it rests on heap:written: F: a byte may not be written')})
+
+
+GREEDY, LONG = 'import time\nx = []\nwhile True:\n    x.append(bytearray(b"x" * (8 << 20)))\n    time.sleep(0.02)', 'import subprocess, sys\nsubprocess.run([sys.executable, "-c", "import time; time.sleep(50)"])'
+
+
+def alive(p):
+    try:
+        os.kill(p, 0)
+        return subprocess.run(['ps', '-o', 'stat=', '-p', str(p)], capture_output=True, text=True).stdout.strip()[:1] not in ('', 'Z')
+    except OSError:
+        return False
+
+
+def ends(same):
+    beside = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(50)'], start_new_session=True)
+    try:
+        calm = leanrun.run([sys.executable, '-c', 'import sys; print(sys.stdin.read()); sys.exit(3)'], 20, 4000, 'word')
+        t = time.monotonic()
+        full, slow = leanrun.run([sys.executable, '-c', GREEDY], 40, 200), leanrun.run([sys.executable, '-c', 'print(7, flush=True)\n' + LONG], 1)
+        same('a program over the memory limit ends, one over the time too, each with all that it started', (calm, full.late, full.returncode, slow, time.monotonic() - t < 30), (leanrun.Done('word\n', '', 3, ''), 'memory', None, leanrun.Done('7\n', '', None, 'time'), True))
+        same('a program beside them goes on', beside.poll(), None)
+        with tempfile.TemporaryDirectory() as top:
+            note = os.path.join(top, 'note')
+            inner = f'import os, time\nwith open({note + "_"!r}, "w") as f:\n    f.write(str(os.getpid()))\nos.rename({note + "_"!r}, {note!r})\ntime.sleep(50)'
+            above = subprocess.Popen([sys.executable, '-c', f'import sys\nsys.path.insert(0, {STAVE!r})\nimport leanrun\nleanrun.run([sys.executable, "-c", {inner!r}], 60)'], start_new_session=True)
+            last = time.monotonic() + 20
+            while not os.path.exists(note) and time.monotonic() < last:
+                time.sleep(0.05)
+            with open(note) as f:
+                child = int(f.read())
+        os.killpg(above.pid, signal.SIGKILL)
+        above.wait()
+        while alive(child) and time.monotonic() < last:
+            time.sleep(0.05)
+        same('it ends when the program that started it is killed', alive(child), False)
+    finally:
+        beside.kill()
+        beside.wait()
 
 
 def tails(same):
@@ -512,7 +637,7 @@ def main():
     same('silent kinds', {r[0]: r[15] for r in out if r[15]}, {'quiet': 'stack:unknown', 'tilt': 'align:input'})
     given = [ALL('a'), *(row('a', k, 'unknown') for k in ('contract', 'freed', 'null', 'new_kind', 'stack', 'outside', 'end', 'model')), row('b', 'end', 'unknown')]
     same('rows that a whole theorem settles', [(t[0], t[2]) for t in verdict.without(given, {'a'})], [('a', 'all'), *(('a', k) for k in ('contract', 'freed', 'null', 'new_kind', 'stack')), ('b', 'end')])
-    same('Lean over its memory limit is late, a refusal is not', [chain.full(*x) for x in (('', -6), ('excessive memory consumption detected', 1), ('type mismatch', 1), ('', 0))], [True, True, False, False])
+    same('Lean over its memory limit is late, a refusal is not', [leanrun.full(*x) for x in (('', -6), ('excessive memory consumption detected', 1), ('type mismatch', 1), ('', 0))], [True, True, False, False])
     same('summary', verdict.summary(out)[0][1:3], [len(YES), len(SIGS)])
     with tempfile.TemporaryDirectory() as top:
         os.environ['STUB_LOG'] = os.path.join(top, 'log')
@@ -546,6 +671,17 @@ def main():
                                  'crash': rows.get('crash')})
             same('crash', (rows['crash'][:2], broken), (('all', 'unknown'), 1))
             same('second run asks again only for the crash', run(), (rows, 1, 1, 0))
+            todo[:], given[:], a.name = ['firm', 'again', 'shaky'], [row(n, 'end', 'unknown', '', 'no measure')[:6] for n in ('firm', 'again', 'shaky')], 'z'
+            second = [('+0x8', 'crosses', 'proved', 'safe', 'the index stays in bytes 0 to 7'), ('', 'all', 'proved', 'safe', 'every run ends'), ('+0xc', 'crosses', 'unknown', '', 'stray')]
+            for _ in range(2):
+                rows, _ = quiet()
+                same('the second search brings its own rows', {n: [tuple(t[1:6]) for t in rows if t[0] == n] for n in todo},
+                     {'firm': second, 'again': second, 'shaky': [('', 'all', 'unknown', '', 'Lean: type mismatch')]})
+            one, part = ('scalar', 1), ('struct', 16, {'a': (0, ('array', 8, ('scalar', 1))), 'b': (8, ('array', 8, ('scalar', 1)))})
+            near = [types.SimpleNamespace(place=-16 * k, size=16, array=x, type=t) for k, (x, t) in enumerate([(True, ('array', 16, one)), (True, part), (False, ('struct', 16, {'a': (0, one)})),
+                    (True, ('array', 1, part)), (True, ('array', 2, ('array', 8, one))), (True, None)], 1)]
+            same('an array inside the variable is no place of its own', [extra.parted(f'fn f &* &={k}:{16 * k}:16:read &-:9', near) == f'fn f &* &={k}:{16 * k}:16:read &-:9' for k in range(1, 8)],
+                 [True, False, True] + [False] * 4)
             given[:] = [row(n, 'outside', 'unknown', '', 'a pointer argument without a length')[:6] for n in ('bare', 'free', 'fell')]
             extra.outside.request = lambda program, d: f'fn old_{d} w 2 p4 w 0 d65f03c0'
             todo[:] = ['bare', 'free', 'fell']
@@ -563,6 +699,9 @@ def main():
         finally:
             extra.outside.request = old
         passes(top, same)
+    ends(same)
+    halved(same)
+    causes(same)
     naming(same)
     tails(same)
     replaced(same)

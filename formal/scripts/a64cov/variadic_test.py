@@ -149,4 +149,17 @@ def copied(name, *shapes):
 for kept in (True, (False, [('x', 0)]), None):
     assert copied('sum.constprop.0', ['u32', '...'], 'u32', kept) and not copied('sum.constprop.0', ['u32'], 'u32', kept) and not copied('sum', ['u32', '...'], 'u32', kept)
 assert verdict.named('words:list') and not verdict.named('words:') and not verdict.named('words')
+
+def check_astray(src, is_c):
+    d = objects.Def('/x.o', 'v', 1, 0, 4, 1)
+    v = types.SimpleNamespace(name='n', one=True, points=False, type=('scalar', 4))
+    f = types.SimpleNamespace(vars=[v], said=[('v', 4)], c=is_c)
+    s = source.Source(src)
+    dbg = types.SimpleNamespace(frames={(1, 0): f}, position=lambda sec, val: ('/x.c', 4), source=lambda p: s, given=set(), values={}, leans={})
+    prog = types.SimpleNamespace(objects={'/x.o': types.SimpleNamespace(debug=dbg)})
+    return variadic.astray(prog, d)
+
+wrapped_c = '#ifdef __cplusplus\nextern "C" {\n#endif\nu32 v(u32 n, ...) { return n; }\n#ifdef __cplusplus\n}\n#endif\n'
+assert check_astray(wrapped_c, True) == ''
+assert 'the C text is not there' in check_astray(wrapped_c, False)
 print('variadic: the calls that pass too few words, or pass one by chance, and the functions that take words nobody passes, are refused')

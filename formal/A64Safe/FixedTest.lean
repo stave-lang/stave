@@ -101,4 +101,46 @@ def guessed_ := "fn old_digits w 2 w p1*11 0 d10043ff 529999a9 910003e6 d2800024
 #guard settled "fn old_halves w 2 w w 0 1ac10800 d65f03c0" == ["+0x0", "div0", "input"]
 #guard settled "fn old_shares w 1 w 1 !other a9bf7bfd 910003fd @0 52800141 1ac00820 a8c17bfd d65f03c0" == ["+0x10", "div0", "unknown"]
 
+def owned (line : String) : Option (List (Nat × Nat × Nat) × List Nat) := (lifted line).bind fun (r, l) =>
+  ((List.range l.blocks.length).mapM fun h => sblock l.o h (l.blocks.toArray[h]!)).map fun bs => ((areasOf r l.o.u bs.toArray).cross, strayed r l.o.u bs.toArray)
+
+def pair := "fn old_pair w 1 w 0 d10103ff 531f7808 531e740a 71000c1f 290403ff b000109 290003ff 290527e8 290127e8 b000148 290623ea 290223ea 531f7928 531d7009 4b000129 290727e8 290327e8 54000081 52800020 910103ff d65f03c0 12000808 910083e9 910003ea b8685929 b8685948 b090100 910103ff d65f03c0 &32:32 &64:32 &* &=4:32:32 &=6:64:32 &=7:32:32 &=8:64:32 &=10:32:32 &=11:64:32 &=15:32:32 &=16:64:32 &=24:32:32 &=25:64:32"
+
+#guard owned pair == some ([(24, 32, 64), (25, 0, 32)], [])
+#guard (owned (pair.replace "&=24:32:32" "&=24:64:32")).map (·.1) == some [(24, 0, 32), (25, 0, 32)]
+#guard (owned (pair.replace " &=24:32:32" "")).map (·.1) == some [(25, 0, 32)] && (owned (pair ++ " &-:24")) == some ([(25, 0, 32)], [24])
+#guard (owned (pair ++ " &=24:64:32")).map (·.1) == some [(25, 0, 32)] && owned (pair ++ " &=24:32:32") == some ([(25, 0, 32)], []) && (owned (pair.replace " &*" "")).map (·.1) == some []
+#guard (owned (pair.replace "&=6:64:32" "&=6:32:32")).map (·.2) == some [6] && (owned (pair.replace " &=6:64:32" "")).map (·.2) == some [6]
+#guard questTx { t := { bufs := [], invs := fun _ _ => "" }, spans := fun _ _ => [], rank := fun _ _ => [], now := [] } [] [] 0 [] (.callP 3 .x outBase [(.w, .lit 0), (.x, .lit 3)] (.ret (.lit 0))) == "False"
+#guard noteTx [] (.cross (.lit 9) 8 16) == "8 ≤ (9#64).toNat ∧ (9#64).toNat < 16" && noteTx [] (.near (.lit 9) 8 16) == "False"
+
+def most (m : Nat) (d : Nat := 0) : OutRow.Fact := .le ⟨[(1, .par 0)], d⟩ ⟨[], m⟩
+def under (d : Nat) : OutRow.Fact := .le ⟨[(1, .par 0)], d⟩ ⟨[(1, .par 1)], 0⟩
+def met (l : List (BitVec 32 × BitVec 32)) : Array (Cx × Array Val) := (l.map fun (a, b) => ((default : Cx), #[Val.w a, Val.w b])).toArray
+
+#guard [12, 86, 6, 40].all (fun m => firmly [15, 16, 17] #[] (most m) == []) && [16, 255, 65535, 2 ^ 32 - 2, 1].all fun m => firmly [15, 16, 17] #[] (most m) == [most m]
+#guard firmly [] (met [(7, 9)]) (most 7) == [most 7] && firmly [] (met [(5, 9)]) (most 7) == [] && firmly [16] #[] (most 19 3) == [most 19 3]
+#guard firmly [] (met [(1, 6), (2, 7), (3, 9)]) (under 5) == [under 5, under 4] && firmly [] (met [(1, 9), (2, 10), (6, 11)]) (under 5) == [] && firmly [] (met [(1, 6), (2, 9), (3, 11)]) (under 5) == [under 0]
+#guard ([7, 2 ^ 32 - 7, 0, 2 ^ 31].map fun n => Term.val default #[Val.w (BitVec.ofNat 32 n)] ⟨⟨[(1, .par 0)], 0⟩, ⟨[], 0⟩, 2 ^ 32⟩) == [7, 7, 0, 2 ^ 31]
+
+def kept (line : String) (fs : List OutRow.Fact) : List OutRow.Fact := match lifted line with
+  | some (r, l) => ((do
+      let as := allArgsL r l
+      let seen ← drive l as [1, 2, 3, 5, 9] 4 60
+      let hs := (List.range l.blocks.length).toArray
+      let np (h : Nat) := (l.o.u.heads[h]?.map (·.params.length)).getD 0
+      let atoms := hs.map fun h => ((List.range (np h)).map (atomOf as seen.heads[h]!)).toArray
+      let s : Study := ⟨l, as, seen.heads, atoms, hs.map fun h => if h == 1 then fs else [], [], marksOf l.o.u.code⟩
+      return (← amended s hs 200 12).1.facts.getD 1 [] : OutRow.R (List OutRow.Fact)).run 0x1234567).1
+  | none => []
+
+def nine := "fn nine w 1 p4*9 0 aa1f03e9 2a1f03e8 b869680a 91001129 f100913f 4a080148 54ffff81 2a0803e0 d65f03c0"
+def many := "fn many w 2 p4@1 w 0 34000121 aa0003e8 2a1f03e0 2a0103e9 b840450a f1000529 4a000140 54ffffa1 d65f03c0 2a1f03e0 d65f03c0"
+def peak (k : Nat) : OutRow.Fact := .le ⟨[(1, .par 2)], 0⟩ ⟨[], k⟩
+def fours : OutRow.Fact := .mod ⟨[(1, .par 2)], 0⟩ 4 0
+
+#guard kept nine [peak 32, fours] == [peak 32, fours]
+#guard kept nine [peak 28, fours] == [fours]
+#guard kept many [peak 40] == []
+
 end A64Safe.FixedTest

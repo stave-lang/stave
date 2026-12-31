@@ -210,6 +210,68 @@ theorem step {i j k : Nat} {s : Sub} (hk : k ≤ 64) (h : (s i).toNat ≤ (s j).
     exact Nat.mul_mod_right _ _
   exact ⟨Nat.zero_le _, Nat.le_of_eq e⟩
 
+def brimF (i j k : Nat) : Fact := ⟨.x, (((Lin.atom j).sub (.atom i)).sub (.atom k)).norm .x, 0, half⟩
+
+def pastF (i j k : Nat) : Fact := ⟨.x, ((Lin.atom k).sub ((Lin.atom j).sub (.atom i))).norm .x, 1, half⟩
+
+def runF (i j : Nat) : Fact := ⟨.x, ((Lin.atom j).sub (.atom i)).norm .x, 0, half⟩
+
+theorem run {i j : Nat} {s : Sub} (h : (s i).toNat ≤ (s j).toNat) (hl : (s j).toNat - (s i).toNat < 2 ^ 63) : (runF i j).on s := by
+  have e : nat .x ((runF i j).l.val s) = (s j - s i).toNat := by
+    unfold runF
+    rw [nat_norm, Lin.val_sub, Lin.val_atom, Lin.val_atom]
+    rfl
+  refine ⟨Nat.zero_le _, ?_⟩
+  show nat .x ((runF i j).l.val s) ≤ half
+  rw [e, BitVec.toNat_sub_of_le (BitVec.le_def.2 h)]
+  unfold half
+  omega
+
+theorem brim {i j k n : Nat} {s : Sub} (hn : (s k).toNat = n) (h : (s i).toNat ≤ (s j).toNat) (hl : (s j).toNat - (s i).toNat < 2 ^ 63) (hk : 1 * n ≤ (s j).toNat - (s i).toNat) : (brimF i j k).on s := by
+  have h1 : (s j - s i).toNat = (s j).toNat - (s i).toNat := BitVec.toNat_sub_of_le (BitVec.le_def.2 h)
+  have h2 : (s j - s i - s k).toNat = (s j).toNat - (s i).toNat - n := by
+    rw [BitVec.toNat_sub_of_le (BitVec.le_def.2 (by rw [h1, hn]; omega)), h1, hn]
+  have e : nat .x ((brimF i j k).l.val s) = (s j - s i - s k).toNat := by
+    unfold brimF
+    rw [nat_norm, Lin.val_sub, Lin.val_sub, Lin.val_atom, Lin.val_atom, Lin.val_atom]
+    rfl
+  refine ⟨Nat.zero_le _, ?_⟩
+  show nat .x ((brimF i j k).l.val s) ≤ half
+  rw [e, h2]
+  unfold half
+  omega
+
+theorem past {i j k n : Nat} {s : Sub} (hn : (s k).toNat = n) (h : (s i).toNat ≤ (s j).toNat) (hk : ¬ 1 * n ≤ (s j).toNat - (s i).toNat) (hj : n < 2 ^ 63) : (pastF i j k).on s := by
+  have h1 : (s j - s i).toNat = (s j).toNat - (s i).toNat := BitVec.toNat_sub_of_le (BitVec.le_def.2 h)
+  have h2 : (s k - (s j - s i)).toNat = n - ((s j).toNat - (s i).toNat) := by
+    rw [BitVec.toNat_sub_of_le (BitVec.le_def.2 (by rw [h1, hn]; omega)), h1, hn]
+  have e : nat .x ((pastF i j k).l.val s) = (s k - (s j - s i)).toNat := by
+    unfold pastF
+    rw [nat_norm, Lin.val_sub, Lin.val_sub, Lin.val_atom, Lin.val_atom, Lin.val_atom]
+    rfl
+  constructor
+  · show 1 ≤ nat .x ((pastF i j k).l.val s)
+    rw [e, h2]
+    omega
+  · show nat .x ((pastF i j k).l.val s) ≤ half
+    rw [e, h2]
+    unfold half
+    omega
+
+theorem low_w (a : BitVec 32) : (a.setWidth 64).toNat = a.toNat := by
+  rw [BitVec.toNat_setWidth]
+  exact Nat.mod_eq_of_lt (Nat.lt_trans a.isLt (by decide))
+
+theorem shorter {a : BitVec 64} {m n : Nat} {t : Bufs} {M : Mem} (h : m ≤ n) (hc : Covers ((a, n) :: t) M) : Covers ((a, m) :: t) M := fun b hb x hx => by
+  rcases List.mem_cons.1 hb with rfl | hb
+  · exact hc _ (List.mem_cons_self ..) x (Nat.lt_of_lt_of_le hx h)
+  · exact hc b (List.mem_cons_of_mem _ hb) x hx
+
+theorem under {b : BitVec 64 × Nat} {t u : Bufs} {M : Mem} (h : Covers t M → Covers u M) (hc : Covers (b :: t) M) : Covers (b :: u) M := fun c hb x hx => by
+  rcases List.mem_cons.1 hb with rfl | hb
+  · exact hc _ (List.mem_cons_self ..) x hx
+  · exact h (fun d hd => hc d (List.mem_cons_of_mem _ hd)) c hb x hx
+
 theorem len_gap {a b : BitVec 64} (h : a.toNat ≤ b.toNat) : (b - a).toNat = b.toNat - a.toNat := BitVec.toNat_sub_of_le (BitVec.le_def.2 h)
 
 end A64Safe.Region

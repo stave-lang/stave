@@ -158,6 +158,12 @@ def locsOf (l : List Arg) : List Nat := Id.run do
       x := x + 1
   return if l.any (·.fl) then out else []
 
+inductive ArgForm where
+  | null (c : Count)
+  | upto (k : Nat)
+  | cases (k : Nat) (l : List (Nat × Nat × Nat))
+  deriving Repr
+
 structure Req where
   name : String
   ret : Width
@@ -184,6 +190,8 @@ structure Req where
   fixed : Bool := false
   rests : List String := []
   sects : List (Nat × List (BitVec 8)) := []
+  forms : List (Nat × ArgForm) := []
+  line : String := ""
 
 def section_ : String := "globals:section"
 
@@ -223,9 +231,10 @@ def twice (n : Nat) (gmap : List (Nat × Nat × Nat)) (code : List Slot) : Bool 
 def reqOf0 (l : String) : Option Req :=
   match (l.splitOn " ").filter (· ≠ "") with
   | "fn" :: name :: ret :: argc :: rest => do
-    let args ← (rest.take argc.toNat!).mapM argOf
-    let rest := rest.drop argc.toNat!
-    let cc := (rest.headD "0").toNat!
+    let n ← argc.toNat?
+    let args ← (rest.take n).mapM argOf
+    let rest := rest.drop n
+    let cc ← (rest.headD "0").toNat?
     let cs := (rest.drop 1).take cc
     let known := cs.filter (!·.startsWith "!")
     let strange := cs.filter (·.startsWith "!")

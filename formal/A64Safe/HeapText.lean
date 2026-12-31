@@ -11,6 +11,11 @@ open A64 A64Run A64Run.Plan A64Run.OutPlan A64Run.Emit A64Run.Print A64Safe.Heap
 open A64Safe.OutRow (tx cndTx wS mwS eS blkS newVar rhsTx keyS)
 open A64Safe.KnowText (GTx askT sizeT pairT backT allT fitDeal)
 
+structure Hushed where
+  text : String
+  pre : String
+  wants : String
+
 structure Tw where
   w : Want
   st : Study1
@@ -20,6 +25,7 @@ structure Tw where
   drops : List (Nat × Nat) := []
   ns : List Nat := []
   base : List Blk := []
+  hushed : Option Hushed := none
 
 def Tw.d (t : Tw) : Nat := match t.mes with
   | some m => (m.foldl (fun n l => max n l.length) 0)
@@ -164,7 +170,7 @@ def dealT1 (t : Tw) (ns : Names) (id : Nat) (v d L A N : String) (D : Deal) (gs 
           let n := sizeT gs [] s
           s!"(∀ {v} {d} : BitVec 64, ∀ {N'} : Blocks1, (∀ (b : BitVec 64) (n : Nat), 0 < n → {N} b n → {N'} b n) → (¬ {v} = 0#64 → {N'} {v} ({n})) →\n  (¬ {v} = 0#64 → {v}.toNat + {n} < 18446744073709551616) → (∀ (b : BitVec 64) (n : Nat), {N} b n → 0 < n → 0 < {n} → ¬ b = {v}) →\n  {k L A N'})"
         | b => s!"(∀ {v} {d} : BitVec 64, {backT gs [] v b}{k L A N})"
-    let clears := allT (D.apart.map (pairT gs [] D.spans))
+    let clears := allT (D.apart.map fun (i, j) => if parted (note i).1 (note j).1 then "True" else pairT gs [] D.spans (i, j))
     let frees := match D.frees with
       | none => after L A N
       | some i => match KnowText.argT gs i, (note D.spans.length).1 with
@@ -201,6 +207,7 @@ def atom1Tx (t : Tw) (ns : Names) (ps : Array String) : Atom1 → String
   | .par i => s!"{ps[i]!}.toNat"
   | .off i g k => s!"({if k == 0 then ps[i]! else s!"{ps[i]!} + {k}#64"} - {regTx g}).toNat"
   | .neg i => s!"(0#64 - {ps[i]!}).toNat"
+  | .up i k => s!"({ps[i]!} + {k}#64).toNat"
   | .src j => t.parN j
   | .mul i j => s!"({ps[i]!}.toNat * {t.parN j})"
   | .gv j r => s!"(g {j} {refTx t ns r}).toNat"
@@ -230,11 +237,13 @@ def fact1Tx (t : Tw) (ns : Names) (ps : Array String) (L A N : String) : Fact1 �
     let x := refTx t ns r
     let live := if null then s!"¬ {x} = 0#64 → " else ""
     let m := lin1Tx t ns ps n
-    [s!"({live}{if pos then s!"0 < {m} → " else ""}{N} {x} ({m}))", s!"({live}{x}.toNat + {m} < 18446744073709551616)"]
+    let some_ := match r with | .at _ => !null && !pos | _ => false
+    [s!"({live}{if pos then s!"0 < {m} → " else ""}{N} {x} ({m}))", s!"({live}{x}.toNat + {m} < 18446744073709551616)"] ++ if some_ then [s!"0 < {x}.toNat"] else []
   | .alive => []
   | .is i j => [s!"{t.baseN j} = {ps[i]!}"]
   | .less a b => [s!"rk {refTx t ns a} < rk {refTx t ns b}"]
   | .twin i j => [s!"{ps[i]!}.toNat = {ps[j]!}.toNat"]
+  | .apart i j => [s!"(¬ (0 < {ps[i]!}.toNat ∧ {ps[i]!}.toNat ≤ {ps[j]!}.toNat ∧ {ps[j]!}.toNat ≤ {ps[i]!}.toNat))"]
   | .there j => [s!"¬ {t.baseN j} = 0#64"]
   | .full => [s!"{L} = top"]
 
@@ -297,8 +306,9 @@ def bodyT (t : Tw) (h : Nat) (cur : List String) (ns : Names) (n i : Nat) (L A N
     let (ns', v) := newVar ns n w
     strictT t (trapLT ns as) s!"∀ {v} : {tyOf w}, {bodyT t h cur ns' (n + 1) i L A N k}"
   | .callP w g as k =>
+    if g < outBase then "False" else
     match as with
-    | (_, a) :: _ =>
+    | (.x, a) :: _ =>
       let l := pullOf w (g - outBase)
       let (ns', v) := newVar ns n w
       let nt := (noteAt t (h * 1000 + i)).1
@@ -471,10 +481,11 @@ def srcT (f : String) (t : Tw) (gmap : List (Nat × Nat × Nat)) (strange : Bool
   let globFields := if hasGlob then s!"\n  globs := {ls toString t.w.globs}\n  gmap := {ls (fun (k, m, off) => s!"({k}, {m}, {off})") gmap}" else ""
   let dealsTx := if u.deals.isEmpty then "" else s!"\n    deals := {ls (fun (d : Nat × Deal) => s!"({keyS d.1}, {d.2.text})") u.deals}"
   let once_ := !t.ns.isEmpty
-  let run := if once_ then s!"(A64Safe.Chk.onces {ls toString t.ns} {f}.blocks)" else s!"{f}.blocks"
+  let still := if t.hushed.isSome then s!"(A64Safe.Chk.hush {f}.blocks)" else s!"{f}.blocks"
+  let run := if once_ then s!"(A64Safe.Chk.onces {ls toString t.ns} {still})" else still
   let outs := if u.outs.isEmpty then "" else s!"\n    outs := {u.outs}"
   let mut out := s!"def {f}.fn : OFn where\n  js := {ls toString t.st.l.o.js}\n  room := {t.st.l.o.room}{globFields}\n  u := \{\n    code := {wrapWords (u.code.map srcSlot)}\n    sig := {srcSig u.sig}\n    lo := {u.lo}\n    size := {u.size}\n    heads := [\n      {",\n      ".intercalate (u.heads.map srcHead)}]\n    callees := []\n    data := {ls (fun v => s!"0x{hex16 v}#64") u.data}{dealsTx}{outs} }\n\n"
-  out := out ++ s!"def {f}.blocks : List Blk :=\n  [{",\n   ".intercalate ((if once_ then t.base else blocks).map blkS)}]\n\n"
+  out := out ++ s!"def {f}.blocks : List Blk :=\n  [{",\n   ".intercalate ((if once_ || t.hushed.isSome then t.base else blocks).map blkS)}]\n\n"
   out := out ++ s!"theorem {f}.checked : {f}.fn.checkG {f}.blocks = true := by kernel_rfl\n\n"
   out := out ++ s!"def {f}.shapes : List Shape :=\n  [{",\n   ".intercalate (t.w.shapes.map shapeS)}]\n\n"
   out := out ++ s!"def {f}.hints : Hints :=\n  [{",\n   ".intercalate (blocks.zipIdx.map fun (b, h) => hintS t h b)}]\n\n"
@@ -519,6 +530,21 @@ def srcT (f : String) (t : Tw) (gmap : List (Nat × Nat × Nat)) (strange : Bool
   let zero := (List.replicate (t.argc + t.w.globs.length + 2) "rfl") ++ at0
   let h0 := s!"(show {factT t 0 ((List.range (t.argc + t.w.globs.length)).map t.baseN) "top" "top" own0} from {String.join (zero.map fun p => s!"⟨{p}, ")}True.intro{String.join (zero.map fun _ => "⟩")})"
   let same := s!"(P := {f}.plan{app}) (N := {own0}) {f}.checked"
+  if let some q := t.hushed then
+    let H := if heapy then "H" else "[]"
+    let all := if hasGlob then s!"({vs} ++ {globList}.map Val.x)" else vs
+    let preTx := s!"\n    (hpre : A64Safe.meets {all} {q.pre} = true)"
+    let same := s!"(o := {f}.fn) (as := {vs}) (gs := {globList}) (P := {f}.plan{app}) (N := {own0}) {f}.hushed {f}.silent rfl hpre {f}.checked"
+    out := out ++ q.text ++ s!"theorem {f}.hushed : Hushes {f}.fn.u.sig.ret {t.argc + t.w.globs.length} {run} {f}.blocks := {if once_ then "hushes_once (by kernel_rfl) rfl" else "hushes"}\n\n"
+    if strange then
+      let strangeTx := s!" (hs : Strange img base callee {f}.fn M s{if heapy then " H" else ""})"
+      if t.d > 0 && t.strict && t.many then
+        out := out ++ s!"theorem {f}.settled{top}{strangeTx}{preTx} :\n    WholeC base {f}.fn {f}.blocks {q.wants} s {vs} {globList} M {H} := by\n  kernel_exact whole_ask_calm_h {same} rfl ⟨data, hl, hd, {gm}⟩ hp rfl ha hM rfl (Nat.succ_ne_zero _) rfl rfl (by kernel_rfl) ({f}.stays{app}{roomA}{lawP}) {h0} hS hs\n\n#print axioms {f}.settled\n\n"
+      return out ++ s!"theorem {f}.outside{top}{strangeTx}{preTx} (k : Nat) :\n    ∃ ans, Heard {f}.fn.u base s ans ∧ FineC {f}.fn {f}.blocks {q.wants} s {vs} {globList} M {H} k ans := by\n  kernel_exact outside_ask_calm_h {same} rfl ⟨data, hl, hd, {gm}⟩ hp rfl ha hM rfl ({f}.stays{app}{roomA}{lawP}) {h0} hS hs k\n\n#print axioms {f}.outside\n\n"
+    out := out ++ s!"theorem {f}.outside{top}{preTx} (k : Nat) :\n    A64Safe.FineG {f}.fn {f}.blocks s {vs} {globList} M k [] := by\n  kernel_exact outside_calm_h {same} rfl rfl ⟨data, hl, hd, {gm}⟩ hp rfl ha hM rfl ({f}.stays{app}{roomA}{lawP}) {h0} hS k\n\n#print axioms {f}.outside\n\n"
+    if t.d > 0 && t.strict then
+      out := out ++ s!"theorem {f}.settled{top}{preTx} :\n    Whole {f}.fn {f}.blocks s {vs} {globList} M := by\n  kernel_exact whole_calm_h {same} rfl rfl ⟨data, hl, hd, {gm}⟩ hp rfl ha hM rfl (Nat.succ_ne_zero _) rfl (by kernel_rfl) ({f}.stays{app}{roomA}{lawP}) {h0} hS\n\n#print axioms {f}.settled\n\n"
+    return out
   if strange then
     let fine := if heapy then s!"A64Safe.Heap.FineH {f}.fn {f}.blocks s {vs} {globList} M H" else s!"A64Safe.FineG {f}.fn {f}.blocks s {vs} {globList} M"
     let strangeTx := s!" (hs : Strange img base callee {f}.fn M s{if heapy then " H" else ""})"

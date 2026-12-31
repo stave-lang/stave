@@ -94,10 +94,14 @@ theorem no_globs {gs : List (BitVec 64)} {ps : List Need.Part} {M : Mem} (h : gl
   rw [h]
   exact fun _ hb => nomatch hb
 
-theorem some_globs {gs : List (BitVec 64)} {ps : List Need.Part} {M : Mem} {B : Bufs} (h : globs gs ps = B) (hc : Covers B M) :
+theorem some_globs {gs : List (BitVec 64)} {ps : List Need.Part} {M : Mem} {B : Bufs} (h : globs gs ps = B.map fun b => (b.1 + 0#64, b.2)) (hc : Covers B M) :
     ∀ b, b ∈ globs gs ps → ∀ y : BitVec 64, (y - b.1).toNat < b.2 → (M y).isSome = true := by
   rw [h]
-  exact hc
+  intro b hb
+  obtain ⟨c, h1, rfl⟩ := List.mem_map.1 hb
+  dsimp only
+  rw [BitVec.add_zero]
+  exact hc c h1
 
 end A64Safe.Pass
 

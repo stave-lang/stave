@@ -2,7 +2,7 @@ import argparse, collections, glob, json, os, re, struct, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import given, objects
+import given, leanrun, objects
 
 LIFT = objects.lifter()
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -190,29 +190,28 @@ def request(obj, data, d, name, sig, known, externs):
     return ' '.join(['ub', name, ret, str(len(args)), *args, str(len(calls)), *map(flags, calls), *words, *(data.out[k] for k in used)]), [{t[k] for k in used if k in t} for t in (data.texts, data.far)]
 
 
-def check(path, limit):
-    try:
-        r = subprocess.run(['lake', 'env', 'lean', os.path.abspath(path)], cwd=HERE, capture_output=True, text=True, timeout=limit)
-    except subprocess.TimeoutExpired:
-        return set(), f'no answer in {limit} s'
+def check(path, limit, memory=0):
+    r = leanrun.lean([os.path.abspath(path)], limit, memory)
+    if r.late:
+        return set(), leanrun.why(r, limit, memory)
     good = {m[1] for m in re.finditer(r"'([^']+)' depends on axioms: \[([^\]]*)\]", r.stdout) if set(re.split(r',\s*', m[2])) <= AXIOMS}
     good |= set(re.findall(r"'([^']+)' does not depend on any axioms", r.stdout))
     bad = next((l for l in r.stdout.splitlines() if ' error' in l), '')
     return good, bad
 
 
-def told(base, limit):
-    good, bad = check(base + '.ub.lean', limit)
+def told(base, limit, memory=0):
+    good, bad = check(base + '.ub.lean', limit, memory)
     if os.path.exists(base + '.heap.ub.lean'):
-        more, worse = check(base + '.heap.ub.lean', 5 * limit)
+        more, worse = check(base + '.heap.ub.lean', 5 * limit, memory)
         good, bad = good | more, bad or worse
     return good, bad
 
 
-def settle(folder, rows, jobs, limit):
+def settle(folder, rows, jobs, limit, memory=0):
     names = sorted({r[0] for r in rows if r[4]})
     with ThreadPoolExecutor(jobs) as pool:
-        said = dict(zip(names, pool.map(lambda n: told(os.path.join(folder, re.sub(r'\W', '_', n)), limit), names)))
+        said = dict(zip(names, pool.map(lambda n: told(os.path.join(folder, re.sub(r'\W', '_', n)), limit, memory), names)))
     out = []
     for r in rows:
         if r[4]:
@@ -306,8 +305,10 @@ def main():
     p.add_argument('--no-lean', action='store_true')
     p.add_argument('--jobs', type=int, default=2)
     p.add_argument('--limit', type=int, default=120)
+    p.add_argument('--lean-memory', type=int, default=8000, help='MB for one Lean, 0 for no limit')
     p.add_argument('--given', nargs='+', action='extend', default=[], metavar='FILE')
     a = p.parse_args()
+    os.environ[leanrun.LIMIT] = str(a.limit)
     with open(os.path.join(a.corpus, 'functions.json')) as f:
         funcs = json.load(f)
     funcs = funcs['functions'] if isinstance(funcs, dict) else funcs
@@ -345,7 +346,7 @@ def main():
         if r.returncode:
             return lost + [[n[:-2], f, '', k, 'unknown', '', f'a64ub stopped with exit {r.returncode}: {r.stderr.strip()[-200:]}'] for f in l for k in KINDS]
         rows = [x.split('\t') for x in r.stdout.splitlines() if x.count('\t') == 5]
-        return lost + [[n[:-2], *r] for r in noted(lent(rest_on(rows if a.no_lean else settle(work, rows, 1, a.limit), own), own, stated), notes)]
+        return lost + [[n[:-2], *r] for r in noted(lent(rest_on(rows if a.no_lean else settle(work, rows, 1, a.limit, a.lean_memory), own), own, stated), notes)]
     with ThreadPoolExecutor(a.jobs) as pool:
         rows = [r for l in pool.map(one, found) for r in l]
     if a.lines:

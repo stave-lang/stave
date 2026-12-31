@@ -80,11 +80,11 @@ def newVal (s : Study) (c : Cx) (as : Array Val) (a : Atom) : R Nat := do
   | 6 => return ((← below 4) + 1) * (cs.headD 5)
   | _ => anyVal 64
 
+def loose (a : Arg) : Bool := a.size == 0 && !a.ghost && !a.block && !a.live && !a.fl
+
 def bent (args : List Arg) (c : Cx) : R Cx := do
   let cs := ends args
-  let js := ((List.range args.length).filter fun j => match args[j]? with
-    | some a => a.size == 0 && !a.ghost && !a.block && !a.live && !a.fl && !cs.contains j
-    | none => false).toArray
+  let js := ((List.range args.length).filter fun j => (args[j]?.map loose).getD false && !cs.contains j).toArray
   if js.isEmpty then return c
   let j ← pick js
   let cur := natOf (c.as.getD j default)
@@ -153,11 +153,25 @@ def short (args : List Arg) (c : Cx) : R Cx := do
   let c' := sized args c k
   return if c'.bufs.all (fun (_, p, n) => p.toNat + n < 2 ^ 64) then c' else c
 
-def gen (s : Study) (h : Nat) (fs : List Fact) : R (Option (Cx × Array Val)) := do
+def most : Fact → Option (Atom × Nat)
+  | .le ⟨[(1, a)], 0⟩ ⟨[], k⟩ => some (a, k)
+  | _ => none
+
+def raised (args : List Arg) (c : Cx) (k : Nat) : R Cx := do
+  let c' := sized args c (k + 1 + (← below 64))
+  return if (← below 4) != 0 && c'.bufs.all (fun (_, p, n) => p.toNat + n < 2 ^ 64) then c' else c
+
+def gen (s : Study) (h : Nat) (fs : List Fact) (rim : Option (Atom × Nat) := none) : R (Option (Cx × Array Val)) := do
   let pool := s.seen[h]!
   if pool.isEmpty then return none
   for _ in [0:24] do
     let (c, as0) ← pick pool
+    if let (0, some (a, k)) := (h, rim) then
+      let c ← raised s.args c k
+      let c := match a with
+        | .arg j => if (ends s.args).contains j || !(s.args[j]?.map loose).getD false then c else { c with as := c.as.modify j fun v => valOf (widOf v) (k + 1) }
+        | _ => c
+      return some (c, (c.as.take c.bArg).toArray)
     if h == 0 then
       let c ← if (← below 2) == 0 then fewer s.args c else pure c
       let c ← if (← below 4) == 0 then bent s.args c else pure c
@@ -196,10 +210,16 @@ def gen (s : Study) (h : Nat) (fs : List Fact) : R (Option (Cx × Array Val)) :=
         let v := (Lin.mk ts n).val c as0 - k
         c.relive (c.blocks.modify ((j - c.bArg) / 2) fun (p, _) => (p, v))
       | _ => c) c
+    let c ← match rim with
+      | some (_, k) => raised s.args c k
+      | none => pure c
     let mut as := as0
     let ats := s.atoms[h]!
     if !ats.isEmpty then
       let mut hit : List Nat := []
+      if let some (a, k) := rim then
+        as := setAtom c as a k
+        hit := (a.idx.map ([·])).getD []
       for _ in [0:← below 4] do
         let a ← pick ats
         as := setAtom c as a (← newVal s c as a)
@@ -240,8 +260,8 @@ def provsOfAtoms (ats : Array Atom) : List Prov :=
     | .off _ b _ => .buf b
     | _ => .plain
 
-def trial (s : Study) (facts : Array (List Fact)) (h : Nat) (fs : List Fact) : R (Option Trial) := do
-  let some (c, as) ← gen s h fs | return none
+def trial (s : Study) (facts : Array (List Fact)) (h : Nat) (fs : List Fact) (rim : Option (Atom × Nat) := none) : R (Option Trial) := do
+  let some (c, as) ← gen s h fs rim | return none
   let ps := if h == 0 then c.provs.take c.bArg else provsOfAtoms s.atoms[h]!
   let q0 := aimAt s (← below 4) (startMach c (← rnd) false)
   let (x, q) ← goBlk true s.l.o.u.sig.ret s.l.blocks.toArray[h]! as.toList q0 ps
@@ -393,6 +413,51 @@ def bounds (s : Study) (np : Nat → Nat) (tries : Nat) (tight : Bool) : R Study
         s := { s with facts := s.facts.modify h fun l => (l ++ more).eraseDups }
   return s
 
+def lose (l : List Fact) (f : Fact) (g : Option Fact) : List Fact :=
+  let left := l.filter (· != f)
+  match f with
+  | .le _ ⟨[], _⟩ => left
+  | _ => (left ++ g.toList).eraseDups
+
+def amended (s : Study) (hs : Array Nat) (tries turns : Nat) : R (Study × Bool) := do
+  let rims (s : Study) (h : Nat) := ((if h == 0 then s.facts.toList.flatten else s.facts[h]!).filterMap most).eraseDups.toArray
+  let mut s := s
+  let mut hurt := false
+  for _ in [0:turns] do
+    let mut any := false
+    for h in hs do
+      for i in [0:tries] do
+        let ks := rims s h
+        let rim := if i % 2 == 0 || ks.isEmpty then none else ks[i / 2 % ks.size]?
+        if let some t ← trial s s.facts h s.facts[h]! rim then
+          if !t.lost.isEmpty then
+            any := true
+            s := { s with facts := t.lost.foldl (fun fs (h, f, g) => fs.modify h fun l => lose l f g) s.facts }
+    if !any then return (s, hurt)
+    hurt := true
+  return (s, hurt)
+
+def pared (s : Study) (hs : Array Nat) : R (Study × Study) := do
+  let mut s := s
+  let mut wide := s
+  for (round, hi) in [(0, 3), (1, 8), (2, 8)] do
+    for h in hs do
+      for r in [0:hi] do
+        if (round > 0 || r == 2) && !(s.seen[h]!).isEmpty then
+          for f in s.facts[h]! do
+            if rank f == r then
+              let fs := s.facts[h]!.filter (· != f)
+              if ← fits s (s.facts.set! h fs) h fs 1200 then s := { s with facts := s.facts.set! h fs }
+    if round == 0 then wide := s
+  return (s, wide)
+
+def unhurt (s : Study) (hs : Array Nat) (tries : Nat) : R Bool := do
+  for h in hs do
+    for _ in [0:tries] do
+      if let some t ← trial s s.facts h s.facts[h]! then
+        if t.bad.isSome then return false
+  return true
+
 def study (l : OLifted) (args : List Arg) (seen : Seen) : R (Study × Study × List Nat) := do
   let hs := (List.range l.blocks.length).toArray
   let np (h : Nat) := (l.o.u.heads[h]?.map (·.params.length)).getD 0
@@ -414,17 +479,17 @@ def study (l : OLifted) (args : List Arg) (seen : Seen) : R (Study × Study × L
     for _ in [0:600] do
       if let some t ← trial s s.facts h s.facts[h]! then
         if let some e := t.bad then if !weak.contains e.pc then weak := weak ++ [e.pc]
-  let mut wide := s
-  if weak.isEmpty then
-    for (round, hi) in [(0, 3), (1, 8), (2, 8)] do
-      for h in hs do
-        for r in [0:hi] do
-          if (round > 0 || r == 2) && !(s.seen[h]!).isEmpty then
-            for f in s.facts[h]! do
-              if rank f == r then
-                let fs := s.facts[h]!.filter (· != f)
-                if ← fits s (s.facts.set! h fs) h fs 1200 then s := { s with facts := s.facts.set! h fs }
-      if round == 0 then wide := s
-  return (nearby s, nearby wide, weak)
+  if !weak.isEmpty then return (nearby s, nearby s, weak)
+  let (thin, wide) ← pared s hs
+  let seed ← get
+  let (_, hurt) ← amended thin hs tries 1
+  let (_, hurt') ← amended wide hs tries 1
+  if !hurt && !hurt' then
+    set seed
+    return (nearby thin, nearby wide, weak)
+  let (firm, _) ← amended s hs tries 48
+  if !(← unhurt firm hs 600) then return (nearby thin, nearby wide, weak)
+  let (thin', wide') ← pared firm hs
+  return (nearby (if hurt then thin' else thin), nearby wide', weak)
 
 end A64Safe.OutRow

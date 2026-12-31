@@ -65,6 +65,35 @@ theorem hint_sx (x : BitVec 32) : (x.toNat < 2147483648 ∧ (x.signExtend 64).to
     right
     omega
 
+theorem hint_sdiv (x y : BitVec 32) (k : Nat) (h : y.toNat = k) (h1 : 1 < k) (h2 : k < 2147483648) :
+    (x.toNat < 2147483648 ∧ (A64Run.sdiv x y).toNat = x.toNat / k) ∨
+      (2147483648 ≤ x.toNat ∧ (4294967296 - x.toNat) / k = 0 ∧ (A64Run.sdiv x y).toNat = 0) ∨
+      (2147483648 ≤ x.toNat ∧ 0 < (4294967296 - x.toNat) / k ∧ (A64Run.sdiv x y).toNat = 4294967296 - (4294967296 - x.toNat) / k) := by
+  have hx := x.isLt
+  have hy : y.toInt = (k : Int) := by
+    rw [BitVec.toInt_eq_toNat_of_lt (by omega), h]
+  have hd : A64Run.sdiv x y = BitVec.ofInt 32 (x.toInt.tdiv k) := by
+    unfold A64Run.sdiv
+    rw [hy, ite_eq_right]
+    rw [beq_iff_eq]
+    omega
+  rw [hd, BitVec.toNat_ofInt]
+  rcases Nat.lt_or_ge x.toNat 2147483648 with hs | hs
+  · left
+    refine ⟨hs, ?_⟩
+    have hq : x.toNat / k ≤ x.toNat := Nat.div_le_self _ _
+    rw [BitVec.toInt_eq_toNat_of_lt (by omega), ← Int.ofNat_tdiv]
+    generalize x.toNat / k = q at hq ⊢
+    omega
+  · right
+    have hi : x.toInt = -((4294967296 - x.toNat : Nat) : Int) := by
+      rw [BitVec.toInt_eq_toNat_cond]
+      omega
+    have hq : (4294967296 - x.toNat) / k ≤ 4294967296 - x.toNat := Nat.div_le_self _ _
+    rw [hi, Int.neg_tdiv, ← Int.ofNat_tdiv]
+    generalize (4294967296 - x.toNat) / k = q at hq ⊢
+    omega
+
 theorem hint_on {w : Nat} {x : BitVec w} {i : Nat} (h : x.getLsbD i = true) : x.toNat / 2 ^ i % 2 = 1 := by
   rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq] at h
   exact of_decide_eq_true h
@@ -86,6 +115,12 @@ open Lean Elab Tactic Meta in
 def A64Safe.hintsOf (t : Expr) (quots : Array (Expr × Expr × Expr × Expr)) : MetaM (Array Expr) := do
   let args := t.getAppArgs
   if t.isAppOf ``BitVec.signExtend then return #[← mkAppM ``A64Safe.hint_sx #[args[2]!]]
+  if t.isAppOfArity ``A64Run.sdiv 3 then
+    let some ⟨w, v⟩ ← getBitVecValue? args[2]! | return #[]
+    if w != 32 || v.toNat < 2 || 2147483648 ≤ v.toNat then return #[]
+    let k := mkNatLit v.toNat
+    return #[← mkAppM ``A64Safe.hint_sdiv #[args[1]!, args[2]!, k, ← mkDecideProof (← mkEq (← mkAppM ``BitVec.toNat #[args[2]!]) k),
+      ← mkDecideProof (← mkLt (mkNatLit 1) k), ← mkDecideProof (← mkLt k (mkNatLit 2147483648))]]
   if args.size != 6 then return #[]
   let x := args[4]!
   let y := args[5]!
@@ -128,7 +163,7 @@ def A64Safe.bitOf (t h : Expr) : MetaM (Array Expr) := do
 
 open Lean Elab Tactic Meta in
 elab "sum_hints" : tactic => withMainContext do
-  let marks := [``HAnd.hAnd, ``HOr.hOr, ``HDiv.hDiv, ``HMod.hMod, ``BitVec.signExtend, ``HMul.hMul, ``HXor.hXor, ``HShiftRight.hShiftRight]
+  let marks := [``HAnd.hAnd, ``HOr.hOr, ``HDiv.hDiv, ``HMod.hMod, ``BitVec.signExtend, ``HMul.hMul, ``HXor.hXor, ``HShiftRight.hShiftRight, ``A64Run.sdiv]
   let mut es : Array Expr := #[← instantiateMVars (← getMainTarget)]
   let mut quots : Array (Expr × Expr × Expr × Expr) := #[]
   for d in ← getLCtx do
@@ -153,7 +188,7 @@ elab "sum_hints" : tactic => withMainContext do
     if e.getUsedConstants.any marks.contains then
       Lean.Meta.forEachExpr e fun t => do
         if t.hasLooseBVars then return
-        if t.isAppOfArity ``BitVec.signExtend 3 || t.isAppOfArity ``HSub.hSub 6 || marks.any fun c => t.isAppOfArity c 6 then
+        if t.isAppOfArity ``BitVec.signExtend 3 || t.isAppOfArity ``A64Run.sdiv 3 || t.isAppOfArity ``HSub.hSub 6 || marks.any fun c => t.isAppOfArity c 6 then
           if !(← found.get).contains t then
             if (← inferType t).isAppOf ``BitVec then found.modify (·.push t)
   for t in ← found.get do

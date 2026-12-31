@@ -20,6 +20,7 @@ inductive Atom1 where
   | par (i : Nat)
   | off (i : Nat) (g : Reg1) (k : Nat)
   | neg (i : Nat)
+  | up (i k : Nat)
   | src (j : Nat)
   | mul (i j : Nat)
   | gv (j : Nat) (r : Ref)
@@ -44,6 +45,7 @@ inductive Fact1 where
   | less (a b : Ref)
   | there (j : Nat)
   | twin (i j : Nat)
+  | apart (i j : Nat)
   | full
   deriving DecidableEq, Repr
 
@@ -65,6 +67,7 @@ def Atom1.val? (w : Want) (s : Samp) : Atom1 → Option Nat
   | .par i => (s.as[i]?).map natOf
   | .off i g k => (s.reg w g).bind fun (p, _) => (s.as[i]?).map fun v => (BitVec.ofNat 64 (natOf v + k) - p).toNat
   | .neg i => (s.as[i]?).map fun v => (0#64 - BitVec.ofNat 64 (natOf v)).toNat
+  | .up i k => (s.as[i]?).map fun v => (BitVec.ofNat 64 (natOf v + k)).toNat
   | .src j => s.c.par[j]?
   | .mul i j => (s.as[i]?).bind fun v => (s.c.par[j]?).map fun n => natOf v * n
   | .gv j r => (s.ref r).bind fun a => (s.c.objs.find? (·.a == a)).bind fun o => (o.gs.lookup j).map (·.toNat)
@@ -88,6 +91,7 @@ def Fact1.holds (w : Want) (s : Samp) : Fact1 → Bool
     | some a => (null && a == 0#64) || (pos && n.val w s == 0) || s.blks.any fun (p, m) => p == a && m == n.val w s
   | .alive => s.A == s.c.top
   | .twin i j => (s.as[i]?).map natOf == (s.as[j]?).map natOf
+  | .apart i j => match s.as[i]?, s.as[j]? with | some a, some b => natOf a == 0 || natOf a != natOf b | _, _ => false
   | .there j => match s.c.base[j]? with | some p => p != 0#64 | none => false
   | .less a b => match s.ref a, s.ref b with | some x, some y => s.c.rk x < s.c.rk y | _, _ => false
   | .is i j => (s.as[i]?).map natOf == (s.c.base[j]?).map (·.toNat)
@@ -186,7 +190,10 @@ def regText (w : Want) (ss : Array Samp) (i : Nat) (self : Bool) (bases : List N
 
 def numOf (w : Want) (ss : Array Samp) (i : Nat) : Atom1 :=
   let val (s : Samp) : Nat := natOf (s.as[i]?.getD default)
-  if ss.all (fun s => val s == 0 || val s ≥ 2 ^ 63) && ss.any (fun s => val s != 0) then .neg i else .par i
+  let under := (ss.map val).filter (· ≥ 2 ^ 64 - 64)
+  if ss.all (fun s => val s == 0 || val s ≥ 2 ^ 63) && ss.any (fun s => val s != 0) then .neg i
+  else if !under.isEmpty && ss.all fun s => widOf (s.as[i]?.getD default) == .x && (val s < 2 ^ 63 || val s ≥ 2 ^ 64 - 64) then .up i (2 ^ 64 - under.foldl min (2 ^ 64))
+  else .par i
 
 def one1 (a : Atom1) (k : Nat := 1) : List (Nat × Atom1) := if k == 0 then [] else [(k, a)]
 
@@ -314,6 +321,13 @@ def guess1 (w : Want) (sizes : List Nat) (atoms srcs cnts muls : List Atom1) (fi
         if d ≥ 0 && d ≤ 64 then out := out ++ [.le ⟨one1 a, d.toNat⟩ ⟨one1 b, 0⟩]
   return out.eraseDups
 
+def apartsOf (w : Want) (ss : Array Samp) (owns : List (Nat × List Fact1)) : List Fact1 :=
+  let solid := owns.filterMap fun (i, o) => (o.findSome? fun f => match f with | .blk _ _ n false => some n | _ => none).bind fun n =>
+    if ss.all fun s => 0 < n.val w s then some (i, o.any fun f => match f with | .is .. => true | _ => false) else none
+  solid.flatMap fun (i, a) => (solid.filter fun (j, b) => i < j && !(a && b) && ss.all fun s => (Fact1.apart i j).holds w s).map fun (j, _) => Fact1.apart i j
+
+def anyFree (l : OLifted) : Bool := l.blocks.any fun b => b.moves.any fun m => match m with | .deal _ _ D _ _ => D.frees.isSome | _ => false
+
 structure Study1 where
   w : Want
   l : OLifted
@@ -385,7 +399,8 @@ def begin (w : Want) (l : OLifted) (seen : Seen1) : Study1 := Id.run do
       let there := (w.args.zipIdx.filter fun ((_, k), j) => (match k with | .buf _ null => null | _ => false) && ss.all fun s => s.c.base[j]? != some 0#64).map fun (_, j) => Fact1.there j
       let held := (owns.filter fun (_, o) => match o with | [] | .is .. :: _ => false | _ => true).map (·.1)
       let twins := held.flatMap fun i => (held.filter fun j => i < j && ss.all fun s => (s.as[i]?).map natOf == (s.as[j]?).map natOf).take 1 |>.map fun j => Fact1.twin i j
-      facts := facts.push (full ++ own ++ twins ++ falls ++ there ++ num)
+      let aparts := if anyFree l then apartsOf w ss owns else []
+      facts := facts.push (full ++ own ++ twins ++ aparts ++ falls ++ there ++ num)
       atoms := atoms.push nums
   return ⟨w, l, seen.heads, atoms, facts, notes, missing⟩
 
@@ -395,10 +410,11 @@ def setAtom1 (w : Want) (s : Samp) (a : Atom1) (v : Nat) : Samp :=
   | .par i => put i (BitVec.ofNat 64 v)
   | .off i g k => match s.reg w g with | some (p, _) => put i (p + BitVec.ofNat 64 v - BitVec.ofNat 64 k) | none => s
   | .neg i => put i (0#64 - BitVec.ofNat 64 v)
+  | .up i k => put i (BitVec.ofNat 64 v - BitVec.ofNat 64 k)
   | _ => s
 
 def Atom1.idx : Atom1 → Option Nat
-  | .par i | .off i _ _ | .neg i => some i
+  | .par i | .off i _ _ | .neg i | .up i _ => some i
   | _ => none
 
 def solve1 (w : Want) (s : Samp) (f : Fact1) (not_ : List Nat) : R Samp := do
@@ -489,7 +505,7 @@ structure Trial1 where
 def trial1 (st : Study1) (facts : Array (List Fact1)) (h : Nat) (fs : List Fact1) (s0 : Option Samp := none) : R (Option Trial1) := do
   let some s ← (match s0 with | some s => pure (some s) | none => gen1 st h fs) | return none
   let q ← scramble st.w.shapes s.c s.L (startMem s.c (← rnd) st.w.lits)
-  let go (q : Mach) := goBlk1 st.w.shapes s.c h true st.l.o.u.sig.ret st.l.blocks.toArray[h]! s.as.toList { q := q, L := s.L, A := s.A, blks := s.blks }
+  let go (q : Mach) := goBlk1 st.w.shapes s.c h true st.l.o.u.sig.ret st.l.blocks.toArray[h]! s.as.toList { q := q, L := s.L, A := s.A, blks := s.blks, skew := true }
   let (x, r) ← go q
   let (x, r) ← if (r.evs.all fun e => e.st || e.sp) || (← below 3) == 0 then pure (x, r) else go (← edged st.w s.c s.L r.evs q)
   if !r.odd.isEmpty then return none

@@ -1,4 +1,4 @@
-import A64Safe.SumTac
+import A64Safe.SumKept
 import A64Run.KnowTable
 
 set_option autoImplicit false
@@ -104,7 +104,7 @@ theorem modn.holds (a0 : BitVec 64) (a1 : BitVec 32) (a2 : BitVec 32) (hb0 : a0.
   · exact hi.elim
 
 theorem modn.safe (img : Mem) (base : BitVec 64) (callee : Nat → BitVec 64) (data : Nat → BitVec 64)
-    (hl : Placed img base modn.fn.u.code callee data) (hd : Holds img modn.fn.u.data data) (s : State) (hp : Pre img base 0 s) (a0 : BitVec 64) (a1 : BitVec 32) (a2 : BitVec 32)
+    (hl : Placed img base modn.fn.u.code callee data) (hd : A64Run.Holds img modn.fn.u.data data) (s : State) (hp : Pre img base 0 s) (a0 : BitVec 64) (a1 : BitVec 32) (a2 : BitVec 32)
     (ha : ArgsAt s [.x a0, .w a1, .w a2] []) (hb0 : a0.toNat + 4 * a1.toNat < 2 ^ 64) (M : Mem) (hM : Lends img 0 s M)
     (hB : A64Safe.Covers ([(a0, 4 * a1.toNat)] : A64Safe.Bufs) M) :
     A64Safe.Safe modn.fn modn.marked s ([.x a0, .w a1, .w a2]) M [] := by
@@ -266,11 +266,85 @@ theorem byte.holds (a0 : BitVec 32) (a1 : BitVec 32) : ∀ h as, (byte.plan a0 a
   · exact hi.elim
 
 theorem byte.safe (img : Mem) (base : BitVec 64) (callee : Nat → BitVec 64) (data : Nat → BitVec 64)
-    (hl : Placed img base byte.fn.u.code callee data) (hd : Holds img byte.fn.u.data data) (s : State) (hp : Pre img base 16 s) (a0 : BitVec 32) (a1 : BitVec 32)
+    (hl : Placed img base byte.fn.u.code callee data) (hd : A64Run.Holds img byte.fn.u.data data) (s : State) (hp : Pre img base 16 s) (a0 : BitVec 32) (a1 : BitVec 32)
     (ha : ArgsAt s [.w a0, .w a1] []) (M : Mem) (hM : Lends img 16 s M)
     (hB : A64Safe.Covers ([] : A64Safe.Bufs) M) :
     A64Safe.Safe byte.fn byte.marked s ([.w a0, .w a1]) M [] := by
   kernel_exact A64Safe.safe_plain (gs := []) (P := byte.plan a0 a1) (F := []) byte.agrees byte.marks (by kernel_rfl) (by kernel_rfl) ⟨data, hl, hd, A64Safe.gmap_none rfl rfl⟩ hp rfl ha hM (byte.holds a0 a1) (show a0 = a0 ∧ a1 = a1 ∧ True from ⟨rfl, ⟨rfl, True.intro⟩⟩) rfl hB (fun _ hp => nomatch hp)
+
+def byte.areas : A64Safe.Asm := ⟨[(4, (8, 16)), (5, (8, 16))], [], []⟩
+
+theorem byte.kept0 {a0 : BitVec 32} {a1 : BitVec 32} {y0 : BitVec 32} {y1 : BitVec 32} (h : y0 = a0 ∧ y1 = a1 ∧ True) :
+  (True) ∧
+  (∀ v2 : BitVec 32, v2 = (y1 &&& 7#32) →
+  (8#64).toNat + 8 ≤ 16 ∧
+  ((8 ≤ (8#64 + v2.setWidth 64).toNat ∧ (8#64 + v2.setWidth 64).toNat < 16) ∧ ((8#64 + v2.setWidth 64).toNat + 1 ≤ 16 ∧
+  ((8 ≤ (8#64 + v2.setWidth 64).toNat ∧ (8#64 + v2.setWidth 64).toNat < 16) ∧ ((8#64 + v2.setWidth 64).toNat + 1 ≤ 18446744073709551616 ∧ (∀ x : Nat, (8#64 + v2.setWidth 64).toNat ≤ x → x < (8#64 + v2.setWidth 64).toNat + 1 → ((((8#64 + v2.setWidth 64).toNat ≤ x ∧ x < (8#64 + v2.setWidth 64).toNat + 1) ∨ (((8#64).toNat ≤ x ∧ x < (8#64).toNat + 8) ∨ False)))) ∧
+  (∀ v3 : BitVec 32, v3.toNat < 256 → True)))))) := by
+  obtain ⟨h0, h1, _⟩ := h
+  sum_vc
+
+theorem byte.kept_all (a0 : BitVec 32) (a1 : BitVec 32) : ∀ h as, (byte.plan a0 a1).I h as →
+    A64Safe.SBlkP (byte.bufs a0 a1) (byte.plan a0 a1) (A64Safe.sblkAt (byte.marked.map (A64Safe.All.fenced byte.areas)) h) h as := by
+  intro h as hi
+  replace hi : byte.inv a0 a1 h as := hi
+  unfold byte.inv at hi
+  split at hi
+  · rename_i y0 y1
+    kernel_exact byte.kept0 (a0 := a0) (a1 := a1) (y0 := y0) (y1 := y1) hi
+  · exact hi.elim
+
+theorem byte.kept (img : Mem) (base : BitVec 64) (callee : Nat → BitVec 64) (data : Nat → BitVec 64)
+    (hl : Placed img base byte.fn.u.code callee data) (hd : A64Run.Holds img byte.fn.u.data data) (s : State) (hp : Pre img base 16 s) (a0 : BitVec 32) (a1 : BitVec 32)
+    (ha : ArgsAt s [.w a0, .w a1] []) (M : Mem) (hM : Lends img 16 s M)
+    (hB : A64Safe.Covers ([] : A64Safe.Bufs) M) :
+    A64Safe.Safe byte.fn byte.marked s ([.w a0, .w a1]) M [] ∧ A64Safe.All.Kept byte.fn byte.marked byte.areas ([.w a0, .w a1]) M [] := by
+  kernel_exact A64Safe.All.kept_plain (a := byte.areas) (gs := []) (P := byte.plan a0 a1) (F := []) byte.agrees byte.marks (by kernel_rfl) (by kernel_rfl) ⟨data, hl, hd, A64Safe.gmap_none rfl rfl⟩ hp rfl ha hM (byte.kept_all a0 a1) (show a0 = a0 ∧ a1 = a1 ∧ True from ⟨rfl, ⟨rfl, True.intro⟩⟩) rfl hB (fun _ hp => nomatch hp)
+
+example {a0 : BitVec 32} {a1 : BitVec 32} {y0 : BitVec 32} {y1 : BitVec 32} (h : y0 = a0 ∧ y1 = a1 ∧ True) (out :
+  (True) ∧
+  (∀ v2 : BitVec 32, v2 = (y1 &&& 7#32) →
+  (8#64).toNat + 8 ≤ 16 ∧
+  ((8 ≤ (8#64 + v2.setWidth 64).toNat ∧ (8#64 + v2.setWidth 64).toNat < 12) ∧ ((8#64 + v2.setWidth 64).toNat + 1 ≤ 16 ∧
+  ((8 ≤ (8#64 + v2.setWidth 64).toNat ∧ (8#64 + v2.setWidth 64).toNat < 12) ∧ ((8#64 + v2.setWidth 64).toNat + 1 ≤ 18446744073709551616 ∧ (∀ x : Nat, (8#64 + v2.setWidth 64).toNat ≤ x → x < (8#64 + v2.setWidth 64).toNat + 1 → ((((8#64 + v2.setWidth 64).toNat ≤ x ∧ x < (8#64 + v2.setWidth 64).toNat + 1) ∨ (((8#64).toNat ≤ x ∧ x < (8#64).toNat + 8) ∨ False)))) ∧
+  (∀ v3 : BitVec 32, v3.toNat < 256 → True))))))) :
+  (True) ∧
+  (∀ v2 : BitVec 32, v2 = (y1 &&& 7#32) →
+  (8#64).toNat + 8 ≤ 16 ∧
+  ((8 ≤ (8#64 + v2.setWidth 64).toNat ∧ (8#64 + v2.setWidth 64).toNat < 12) ∧ ((8#64 + v2.setWidth 64).toNat + 1 ≤ 16 ∧
+  ((8 ≤ (8#64 + v2.setWidth 64).toNat ∧ (8#64 + v2.setWidth 64).toNat < 12) ∧ ((8#64 + v2.setWidth 64).toNat + 1 ≤ 18446744073709551616 ∧ (∀ x : Nat, (8#64 + v2.setWidth 64).toNat ≤ x → x < (8#64 + v2.setWidth 64).toNat + 1 → ((((8#64 + v2.setWidth 64).toNat ≤ x ∧ x < (8#64 + v2.setWidth 64).toNat + 1) ∨ (((8#64).toNat ≤ x ∧ x < (8#64).toNat + 8) ∨ False)))) ∧
+  (∀ v3 : BitVec 32, v3.toNat < 256 → True)))))) := by
+  obtain ⟨h0, h1, _⟩ := h
+  fail_if_success (clear out; sum_vc; done)
+  exact out
+
+theorem byte.leaves : ¬ QP [] ⟨0, fun _ _ => True, fun _ _ => [], fun _ _ => []⟩ [] [] (A64Safe.All.fenceQ ⟨[(4, (8, 12))], [], []⟩ (.storeN 4 false 16 (.bin .add (.lit 8) (.var .w 0)) (.lit 0) (.ret (.lit 0)))) 1 (envOf [.w 4#32]) [] [] :=
+  fun h => absurd h.1.2 (by decide)
+
+theorem byte.stays : QP [] ⟨0, fun _ _ => True, fun _ _ => [], fun _ _ => []⟩ [] [] (A64Safe.All.fenceQ ⟨[(4, (8, 12))], [], []⟩ (.storeN 4 false 16 (.bin .add (.lit 8) (.var .w 0)) (.lit 0) (.ret (.lit 0)))) 1 (envOf [.w 3#32]) [] [] :=
+  ⟨⟨by decide, by decide⟩, by decide, trivial⟩
+
+theorem trap.here (B : Bufs) (P : A64Safe.Plan) (now : List Nat) (C : List Cell) (pc : Nat) (k : Q) (n : Nat) (ρ : Env) (F : Fields) (W : Spans) :
+    QP B P now C (.callP pc .x outBase [(.w, .lit 0), (.x, .lit pc)] k) n ρ F W = False := by kernel_rfl
+
+theorem trap.shut {y0 : BitVec 32} : ∀ v1 : BitVec 32, v1 = (y0 &&& 31#32) → ((31 < v1.toNat → False) ∧ (¬ 31 < v1.toNat → v1.toNat < 32)) := by
+  sum_vc
+
+example {y0 : BitVec 32} (out : ∀ v1 : BitVec 32, v1 = (y0 &&& 63#32) → ((31 < v1.toNat → False) ∧ (¬ 31 < v1.toNat → v1.toNat < 32))) :
+    ∀ v1 : BitVec 32, v1 = (y0 &&& 63#32) → ((31 < v1.toNat → False) ∧ (¬ 31 < v1.toNat → v1.toNat < 32)) := by
+  fail_if_success (clear out; sum_vc; done)
+  exact out
+
+theorem turn.falls {x0 : BitVec 32} : ∀ v1 : BitVec 32, v1 = (A64Run.sdiv x0 10#32) → (¬ v1 = 0#32 →
+    (0 < 0 ∨ (0 = 0 ∧ ((min (v1.toNat) (4294967296 - (v1.toNat))) < (min (x0.toNat) (4294967296 - (x0.toNat))) ∨ False)))) := by
+  sum_vc
+
+example {x0 : BitVec 32} (out : ∀ v1 : BitVec 32, v1 = (A64Run.sdiv x0 10#32) → ∀ v2 : BitVec 32, (9 < x0.toNat → v2 = v1) → (¬ 9 < x0.toNat → v2 = x0) → (¬ v2 = 0#32 →
+    (0 < 0 ∨ (0 = 0 ∧ ((min (v2.toNat) (4294967296 - (v2.toNat))) < (min (x0.toNat) (4294967296 - (x0.toNat))) ∨ False))))) :
+    ∀ v1 : BitVec 32, v1 = (A64Run.sdiv x0 10#32) → ∀ v2 : BitVec 32, (9 < x0.toNat → v2 = v1) → (¬ 9 < x0.toNat → v2 = x0) → (¬ v2 = 0#32 →
+    (0 < 0 ∨ (0 = 0 ∧ ((min (v2.toNat) (4294967296 - (v2.toNat))) < (min (x0.toNat) (4294967296 - (x0.toNat))) ∨ False)))) := by
+  fail_if_success (clear out; sum_vc; done)
+  exact out
 
 def copy.fn : OFn where
   js := [0, 1]
@@ -353,7 +427,7 @@ theorem copy.holds (a0 : BitVec 64) (a1 : BitVec 64) (hb0 : a0.toNat + 8 < 2 ^ 6
   · exact hi.elim
 
 theorem copy.safe (img : Mem) (base : BitVec 64) (callee : Nat → BitVec 64) (data : Nat → BitVec 64)
-    (hl : Placed img base copy.fn.u.code callee data) (hd : Holds img copy.fn.u.data data) (s : State) (hp : Pre img base 16 s) (a0 : BitVec 64) (a1 : BitVec 64)
+    (hl : Placed img base copy.fn.u.code callee data) (hd : A64Run.Holds img copy.fn.u.data data) (s : State) (hp : Pre img base 16 s) (a0 : BitVec 64) (a1 : BitVec 64)
     (ha : ArgsAt s [.x a0, .x a1] []) (hb0 : a0.toNat + 8 < 2 ^ 64) (hb1 : a1.toNat + 8 < 2 ^ 64) (hap0_1 : 0 < 8 → 0 < 8 → 8 ≤ (a1 - a0).toNat ∧ 8 ≤ (a0 - a1).toNat) (M : Mem) (hM : Lends img 16 s M)
     (hB : A64Safe.Covers ([(a0, 8), (a1, 8)] : A64Safe.Bufs) M) (hs : Strange img base callee copy.fn M s) :
     ∃ ans, (dry (copy.marked.map A64Safe.SBlk.strip) = true → ans = []) ∧ Heard copy.fn.u base s ans ∧ A64Safe.Safe copy.fn copy.marked s ([.x a0, .x a1]) M ans := by
@@ -438,7 +512,7 @@ theorem stop.holds (a0 : BitVec 32) : ∀ h as, (stop.plan a0).I h as → A64Saf
   · exact hi.elim
 
 theorem stop.safe (img : Mem) (base : BitVec 64) (callee : Nat → BitVec 64) (data : Nat → BitVec 64)
-    (hl : Placed img base stop.fn.u.code callee data) (hd : Holds img stop.fn.u.data data) (s : State) (hp : Pre img base 16 s) (a0 : BitVec 32)
+    (hl : Placed img base stop.fn.u.code callee data) (hd : A64Run.Holds img stop.fn.u.data data) (s : State) (hp : Pre img base 16 s) (a0 : BitVec 32)
     (ha : ArgsAt s [.w a0] []) (M : Mem) (hM : Lends img 16 s M)
     (hB : A64Safe.Covers ([] : A64Safe.Bufs) M) (hs : Strange img base callee stop.fn M s) :
     ∃ ans, (dry (stop.marked.map A64Safe.SBlk.strip) = true → ans = []) ∧ Heard stop.fn.u base s ans ∧ A64Safe.SafeOr stop.fn stop.marked s ([.w a0]) M ans := by
@@ -507,5 +581,6 @@ end A64Safe.SumTest
 #print axioms A64Safe.SumTest.modn.safe
 #print axioms A64Safe.SumTest.twice.same
 #print axioms A64Safe.SumTest.byte.safe
+#print axioms A64Safe.SumTest.byte.kept
 #print axioms A64Safe.SumTest.copy.safe
 #print axioms A64Safe.SumTest.stop.safe

@@ -83,6 +83,61 @@ theorem clz_bound (w : Width) (x : BitVec w.bits) :
   change A64.clzLoop (zx w x) w.bits < 0 + (w.bits - 0) at hlt
   omega
 
+theorem clzLoop_go_grows (v : BitVec 64) (bits : Nat) : ∀ k i acc, bits - i ≤ k → acc ≤ A64.clzLoop.go v bits i acc
+  | 0, i, acc, h => by
+    unfold A64.clzLoop.go
+    have : i ≥ bits := by omega
+    simp [this]
+  | k + 1, i, acc, h => by
+    unfold A64.clzLoop.go
+    split
+    · omega
+    · split
+      · omega
+      · have ih := clzLoop_go_grows v bits k (i + 1) (acc + 1) (by omega)
+        omega
+
+theorem clzLoop_go_zeros (v : BitVec 64) (bits low : Nat) (hv : ∀ j, low ≤ j → v.getLsbD j = false) : ∀ k i acc, bits - i ≤ k → i + low ≤ bits →
+    acc + (bits - low - i) ≤ A64.clzLoop.go v bits i acc
+  | 0, i, acc, h, hi => by
+    have h1 := clzLoop_go_grows v bits 0 i acc h
+    omega
+  | k + 1, i, acc, h, hi => by
+    rcases Nat.lt_or_ge (i + low) bits with h1 | h1
+    · unfold A64.clzLoop.go
+      have h2 : ¬ i ≥ bits := by omega
+      have h3 : v.getLsbD (bits - 1 - i) = false := hv _ (by omega)
+      simp only [h2, h3, ite_false, Bool.false_eq_true]
+      have ih := clzLoop_go_zeros v bits low hv k (i + 1) (acc + 1) (by omega) (by omega)
+      omega
+    · have h2 := clzLoop_go_grows v bits (k + 1) i acc h
+      omega
+
+theorem clz_low (w : Width) (x : BitVec w.bits) (low : Nat) (h : x.toNat < 2 ^ low) (hl : low ≤ w.bits) : w.bits - low ≤ (evBit .clz w x).toNat := by
+  have hval : (evBit .clz w x).toNat = A64.clzLoop (zx w x) w.bits := by
+    cases w
+    · have hle := clzLoop_le (x.setWidth 64) 32
+      show ((BitVec.ofNat 64 (A64.clzLoop (x.setWidth 64) 32)).setWidth 32).toNat = A64.clzLoop (x.setWidth 64) 32
+      simp only [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+      omega
+    · have hle := clzLoop_le x 64
+      show (BitVec.ofNat 64 (A64.clzLoop x 64)).toNat = A64.clzLoop x 64
+      simp only [BitVec.toNat_ofNat]
+      omega
+  have hz : (zx w x).toNat = x.toNat := by
+    cases w
+    · show (x.setWidth 64).toNat = x.toNat
+      rw [BitVec.toNat_setWidth]
+      exact Nat.mod_eq_of_lt (Nat.lt_trans x.isLt (by decide))
+    · rfl
+  have hv (j : Nat) (hj : low ≤ j) : (zx w x).getLsbD j = false := by
+    rw [BitVec.getLsbD, hz]
+    exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) hj))
+  rw [hval]
+  have h1 := clzLoop_go_zeros (zx w x) w.bits low hv w.bits 0 0 (by omega) (by omega)
+  change 0 + (w.bits - low - 0) ≤ A64.clzLoop (zx w x) w.bits at h1
+  omega
+
 theorem some_bit {n : Nat} {x : BitVec n} (h : 0 < x.toNat) : ∃ j, j < n ∧ x.getLsbD j = true := by
   apply Classical.byContradiction
   intro hall

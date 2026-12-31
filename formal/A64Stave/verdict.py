@@ -28,9 +28,10 @@ BY_ALL = ('all', 'whole', 'model', 'outside', 'unwritten', 'access', 'frame', 'c
 SETTLED = ('proved', 'absent')
 LANES = 'shift of a vector by a register'
 PASSED = '; by its own callees'
-PART = 'need'
+PART, OWN = 'need', 'own'
 TAG = re.compile(r';? ?\[assume ([^\]]*)\]')
 OTHER = re.compile(r'(?:reaches|that) \S+ (?:\+0x[0-9a-f]+ )?(\w+)')
+PASS = ('it takes a pointer, and nothing proves what the call gives it', 'is recursive, and nothing proves that the calls end')
 CUT = 'the machine cuts a shift amount, and the words do not say whether the C text masks it'
 ODD = 'the machine gives a result, and the words do not say whether the C text allows it'
 TEXTS = [(re.compile(r'assumes a CPU without pointer authentication'), 'no_pac'), (re.compile(r'valid pointer slots holding mapped buffers'), 'fields'),
@@ -110,11 +111,12 @@ def place(t):
 
 
 def bordered(t, good):
-    return t[2] == 'beside' and any(g[2] in ('beside', 'crosses', 'border') and g[1].split(',')[0] in ('', t[1].split(',')[0]) for g in good)
+    return t[2] in ('beside', 'crosses') and t[3] != 'input' and any(g[0] == t[0] and g[2] in ('beside', 'crosses', 'border') and g[1].split(',')[0] in ('', t[1].split(',')[0]) for g in good)
 
 
-def without(table, done):
-    return [t for t in table if not (t[0] in done and t[3] == 'unknown' and settles(t))]
+def without(table, done, settled=()):
+    good = [t for t in settled if t[3] == 'proved' and t[4]]
+    return [t for t in table if not (t[0] in done and (t[3] == 'unknown' and settles(t) or bordered(t, good)))]
 
 
 def closed(table):
@@ -276,7 +278,7 @@ def judge(rows, words):
         return dict(covered='yes', verdict='proved', basis='theorem', row=proof[0], used=proof)
     if hits:
         t = (sure or hits)[0]
-        why = CUT if t[4] else 'an input was seen in a run of the model, without a theorem'
+        why = CUT if t[4] or t[2] == 'shift' else 'an input was seen in a run of the model, without a theorem'
         return dict(verdict='input', basis='theorem' if t[4] else 'run', cls=class_of(t), row=t, used=[t], open=open_, cause=why)
     if proof and all(t[3] == safety.ONE_ARRAY for t in left):
         return dict(verdict=safety.ONE_ARRAY, basis='theorem', row=left[0], used=proof + left, open=open_, cause='the border between arrays of the own frame is a guess')
@@ -389,7 +391,7 @@ def rests(found):
 
     def why(n, above):
         if n in above:
-            return f'{n} is recursive, and nothing proves that the calls end'
+            return f'{n} {PASS[1]}'
         if n not in memo:
             j, args, calls = found[n]
             memo[n] = '' if j['verdict'] == 'proved' else 'it is not proved'
@@ -399,7 +401,7 @@ def rests(found):
                 elif c in found:
                     w = why(c, [*above, n])
                     if w or found[c][1] is None or any(isinstance(t, dict) for t in found[c][1]):
-                        memo[n] = f'calls {c}: {w or "it takes a pointer, and nothing proves what the call gives it"}'
+                        memo[n] = f'calls {c}: {w or PASS[0]}'
                 if memo[n]:
                     break
         return memo[n]
@@ -434,6 +436,18 @@ def callers(program, todo):
             if hit and hit != n:
                 out.setdefault(hit, set()).add(n)
     return out
+
+
+def owned(rows, t, why):
+    said = next((x[5] for x in rows if x[2:4] == [OWN, 'hint']), '')
+    return said if said and (why.endswith(PASS) if why else t is not None and settles(t)) else ''
+
+
+def heap(n, under, rows_of):
+    for c in (n, *under(n)):
+        if why := fresh.lost(rows_of.get(c, [])):
+            return ': ' + (why if c == n else f'{c}: {why}')
+    return ''
 
 
 def graph(program, names):
@@ -499,7 +513,7 @@ def table(program, paths, names, rows_of, where, loose):
     fine = {n for n, (j, _, _) in found.items() if j['verdict'] == 'proved' and n not in lost}
     while odd := {n: l for n in sorted(fine) if (l := beyond(used[n], fine))}:
         for n, l in odd.items():
-            found[n][0].update(covered='no', cause='it rests on ' + ', '.join(l))
+            found[n][0].update(covered='no', cause='it rests on ' + ', '.join(l) + (heap(n, under, rows_of) if fresh.OPEN in l else ''))
         fine -= set(odd)
     for n in fine:
         if any(x.startswith(GIVEN) for x in used[n]):
@@ -522,6 +536,8 @@ def table(program, paths, names, rows_of, where, loose):
         t = j.get('row')
         yes = j.get('covered') == 'yes'
         cause = '' if yes else safety.plain(j['cause'], found) if j.get('cause') else (f'{t[2]}: ' if t[2] not in ('model', 'outside') else '') + safety.plain(bare(t[5]), found)
+        if j['verdict'] in ('unknown', 'refused') and (more := owned(rows_of.get(n, []), t, j.get('cause', ''))):
+            cause = f'{cause}; ' * bool(j.get('cause')) + f'{OWN}: ' + safety.plain(bare(more), found)
         out.append([n, os.path.basename(d.path), d.name, j.get('covered', 'no'), j['verdict'], j.get('basis', 'none'), j.get('cls', ''),
                     t[2] if t else '', t[1].split(',')[0] if t else '', t[4] if t else '', ','.join(sorted(used[n])), ','.join(j.get('open', [])),
                     cause, bare(t[5]) if t else j['detail'], where(n), silent(rows_of.get(n, []))])

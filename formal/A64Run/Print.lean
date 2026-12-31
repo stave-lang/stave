@@ -28,6 +28,18 @@ def lookup (ns : Names) (i : Nat) : VarTx :=
 def paren (b : Bool) (s : String) : String :=
   if b then s else "(" ++ s ++ ")"
 
+def bare : Width → E → Bool
+  | _, .bit _ _ => true
+  | w, .not a => bare w a
+  | .w, .low a => bare .w a
+  | w, .bin .sdiv a _ | w, .bin .sar a _ | w, .bin .ror a _ => bare w a
+  | w, .shi .asr a _ | w, .shi .ror a _ => bare w a
+  | _, _ => false
+
+def bareR (w : Width) : Rhs → Bool
+  | .val e => bare w e
+  | .sel .. => false
+
 mutual
 
 partial def pa (ns : Names) (w : Width) (e : E) : String :=
@@ -36,7 +48,7 @@ partial def pa (ns : Names) (w : Width) (e : E) : String :=
 
 partial def pi (ns : Names) (w : Width) (e : E) : String :=
   let (s, a) := pe ns w e
-  paren (a ≥ 1) s
+  if bare w e then s!"(let t : {tyOf w} := {s}; t)" else paren (a ≥ 1) s
 
 partial def pe (ns : Names) (w : Width) (e : E) : String × Nat :=
   match e with
@@ -184,7 +196,7 @@ partial def pp (v : Style) (k : Nat) (n : Nat) (ns : Names) (p : Prog) : String 
       | .sel .. => true
       | _ => false
     if u == 0 then pp v k (n + 1) ns rest
-    else if u == 1 && t.length ≤ inlineMax && !isSel then
+    else if u == 1 && t.length ≤ inlineMax && !isSel && !bareR w r then
       pp v k (n + 1) ((n, ⟨t, w, a⟩) :: ns) rest
     else
       pad k ++ s!"let v{n} : {tyOf w} := {t}\n" ++ pp v k (n + 1) ((n, ⟨s!"v{n}", w, 2⟩) :: ns) rest

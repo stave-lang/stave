@@ -6,6 +6,7 @@ LOCATION, BASE_, UPPER, COUNT = 0x02, 0x40, 0x2f, 0x37
 SIZE, TYPE, ENCODING, FLOAT = 0x0b, 0x49, 0x3e, (0x03, 0x04)
 VARIABLE, PARAM, BLOCK, INLINED, SUBRANGE, ARRAY = 0x34, 0x05, 0x0b, 0x1d, 0x21, 0x01
 SAME = {0x16, 0x26, 0x35, 0x37, 0x47}
+UNIT, LANGUAGE, C = 0x11, 0x13, {0x01, 0x02, 0x0c, 0x1d, 0x2c, 0x3e}
 CFA, SP, FP = 'c', 's', 'f'
 TOLD, READ, GIVEN = 0, 1, 2
 EXACT = re.compile(r'__builtin_(?:add|sub|mul)_overflow|__atomic_[a-z_]+|__sync_[a-z_]+')
@@ -97,6 +98,20 @@ def points(debug, at):
             return d is not None and d['tag'] == 0x0f
         at = d.get(TYPE)
     return False
+
+
+def aimed(debug, at):
+    memo, first = debug.__dict__.setdefault('aimed', {}), at
+    if first not in memo:
+        for _ in range(32):
+            d = debug.dies.get(at)
+            if d is None or d['tag'] not in SAME:
+                break
+            at = d.get(TYPE)
+        else:
+            d = None
+        memo[first] = shape(debug, d.get(TYPE)) if d is not None and d['tag'] == 0x0f else None
+    return memo[first]
 
 
 def base_of(b):
@@ -205,6 +220,7 @@ class Var:
         self.homes, self.stays = {p for b in said if (p := place_of(b, base))}, all(isinstance(b, bytes) and (not b or b[-1] == 0x9f or b[0] != 0x91 and not 0x70 <= b[0] <= 0x8f) for b in said)
         self.home, self.size, self.one, self.firm, self.place = min(self.homes) if len(self.homes) == 1 else None, size_of(debug, at), scalar(debug, at), firm(debug, at), None
         self.own, self.param, self.points, self.lent = True, False, points(debug, at), d['tag'] == PARAM
+        self.aim = aimed(debug, at)
         self.grain, self.fast = grain(debug, at), any(b[:1] in (b'\x03', b'\xa1') for b in said if isinstance(b, bytes))
 
 
@@ -212,6 +228,7 @@ class Frame:
     def __init__(self, debug, d):
         self.vars, self.name, self.flat, self.inside, self.times = [], debug.get(d, 0x03), True, set(), {}
         self.said = [(self.name, debug.get(d, 0x3b))]
+        self.c = next((debug.get(u, LANGUAGE) in C for u in debug.dies.values() if u['u'] is d['u'] and u['tag'] == UNIT), False)
         base, said, inner = base_of(debug.get(d, BASE_)), debug.producer(d), False
 
         def walk(d, own):
@@ -521,6 +538,9 @@ class Walk:
         if w & 0x3b200c00 == 0x38200800:
             vec, how = w >> 26 & 1, w >> 22 & 3
             n = 16 if vec and w >> 30 == 0 and how > 1 else 1 << (w >> 30)
+            back = FAR if rm == 31 else st.regs.get(rm)
+            if v == FAR and back != FAR:
+                v, rn = (back, rm) if back is not None and w >> 12 & 15 == 6 else (None, None)
             self.note(i, st, rn, None, n, bool(how), [w & 31], vec, False)
             if how and not vec:
                 self.put(st, w & 31, self.loaded(st, v, None) if n == 8 else FAR)
@@ -598,7 +618,7 @@ def taken(toks, k, world):
 def strange(toks, world, text):
     for k, t in enumerate(toks):
         if t[0] == 'name' and tokens_at(toks, k - 1) not in ('.', '->', 'goto') and tokens_at(toks, k + 1) != ':' and not (
-                t[1] in source.KEYWORDS or t[1] in world.vars or t[1] in world.known or t[1] in text.types or t[1] in text.tops or t[1] in world.values or t[1] in ('sizeof', '__attribute__', 'noinline') or
+                t[1] in source.KEYWORDS or t[1] in source.ORDERS or t[1] in world.vars or t[1] in world.known or t[1] in text.types or t[1] in text.tops or t[1] in world.values or t[1] in ('sizeof', '__attribute__', 'noinline') or
                 tokens_at(toks, k + 1) == '(' and source.INLINE.match(t[1])):
             return True
     return False
@@ -764,6 +784,7 @@ class Proof:
         self.path = debug.position(section, value)[0]
         self.text = debug.source(self.path) if self.path else None
         self.by, self.how = GIVEN if self.path in debug.given else READ, set()
+        self.text = self.text.of_c() if self.text and f.c else None
         if self.text and (self.text.torn or self.by == GIVEN and not self.text.fits(f.said)):
             self.text = None
         f.plain = f.plain and not (self.text and self.text.tuned)
@@ -887,8 +908,8 @@ class Proof:
             spots = set()
             for r in rows:
                 at = {None} if r is None or r[0] == 'far' else {r[2]} if r[0] == 'sp' else {x for s in sites(r[0]) for x in self.walk.made.get(s, {None})}
-                spots |= {v.name for x in at for v in ([] if x is None else self.world.holding(x, x + 1))}
-            out.setdefault(self.parts[i][0][0], []).append(frozenset(spots))
+                spots |= {v.name for x in at for v in ([] if x is None else self.world.holding(x, x + 1) or self.behind(x, i))}
+            out.setdefault(self.parts[i][0][0], []).append((frozenset(spots), self.named(i, self.stores(i), self.sight) in spots))
         return out
 
     def loosened(self):
@@ -905,7 +926,8 @@ class Proof:
                     said, here = self.hears(n), lands.get(n, [])
                     if said is None or said.wild:
                         return None
-                    out += [names for names in set(said.hits) if sum(bool(names & l) for l in here) < times * said.hits.count(names)]
+                    met, says = [lambda names, rows=rows: sum(bool(names & l) for l in rows) for rows in ([l for l, _ in here], said.every)]
+                    out += [names for names in set(said.hits) if met(names) < times * says(names) or any(l and not told and not l & names for l, told in here)]
                     out += [None] * (said.through and not here)
         return out
 
@@ -1013,15 +1035,19 @@ class Proof:
     def alone(self, vs):
         return not any(self.wide.wide(v) and v not in vs for v in self.f.vars)
 
-    def walked(self, base, i):
+    def behind(self, base, i):
         said = self.read(i)
         if said is None or said.wild or said.through or said.past:
-            return None
-        self.how.add(self.by)
+            return []
         name = min(said.names) if len(said.names) == 1 else self.named(i, self.stores(i))
         vs = [v for v in self.f.vars if v.array and v.name == name]
-        if len(vs) != 1 or name not in said.loose or vs[0].place is None or not vs[0].place <= base <= vs[0].place + vs[0].size:
+        return vs if len(vs) == 1 and name in said.loose and vs[0].place is not None and vs[0].place <= base <= vs[0].place + vs[0].size else []
+
+    def walked(self, base, i):
+        vs = self.behind(base, i)
+        if not vs:
             return None
+        self.how.add(self.by)
         return (vs[0].place, vs[0].size) if self.f.plain or self.alone(vs) or self.steady(vs) else None
 
     def home(self, i, row, saves):

@@ -429,11 +429,11 @@ theorem lens_gives (h : (ofLens name ws rd wr ls).GivenAt ⟨as, ps, zs, gs, M�
   · rfl
   · exact hk x fun b hb => hx b ((lens_hold hrw _ ls ho h.1).2.2 hw b hb)
 
-theorem gets_lens {img : Mem} {o : OFn} {bs : List SBlk} {bs' : List Blk} {t : State} {entry : BitVec 64} {I : Nat → List Val → Prop} {ans : List Answer}
+theorem gets_lens {img : Mem} {o : OFn} {bs : List SBlk} {bs' : List Blk} {t : State} {entry : BitVec 64} {I : Nat → List Val → Prop} {ans : List Answer} {us : List Val}
     (hH : (ofLens name ws rd wr ls).GivenAt ⟨as, ps, zs, gs, M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true) (hp : Pre img entry o.u.sig.depth t)
-    (hM : Lends img o.u.sig.depth t M) (hs : Safe o bs t (as ++ gs.map Val.x) M ans) (hb : bs.map SBlk.strip = bs') (hf : o.free = false) (hr : o.u.sig.fret = false)
+    (hM : Lends img o.u.sig.depth t M) (hs : Safe o bs t us M ans) (hb : bs.map SBlk.strip = bs') (hf : o.free = false) (hr : o.u.sig.fret = false)
     (hk : bs'.all (fun b => b.moves.all noStore) = true ∨ (wr = true ∧ bs'.all (fun b => b.moves.all noAsk) = true ∧
-      (∀ h vs, I h vs → BlkP (bufsOf as gs ls) I (blockAt bs' h) vs) ∧ I 0 (as ++ gs.map Val.x))) :
+      (∀ h vs, I h vs → BlkP (bufsOf as gs ls) I (blockAt bs' h) vs) ∧ I 0 us)) :
     ∃ j u r M', runN j t = some u ∧ ResAt u o.u.sig.ret r ∧ Came img o.u.sig.keep M M' t u ∧ (ofLens name ws rd wr ls).Gives ⟨as, ps, zs, gs, M⟩ (zx o.u.sig.ret r) M' := by
   obtain ⟨_, k, r, M', h1, j, u, h2, h3, h4⟩ := hs
   have h5 := outerS_strip k h1
@@ -470,5 +470,22 @@ theorem args_at {s : State} {as : List Val} {locs : List Nat} (h : (List.range a
   have h1 := List.all_eq_true.1 h i (List.mem_range.2 (List.getElem?_eq_some_iff.1 hv).1)
   rw [beq_iff_eq.1 h1]
   exact ha i v hv
+
+def MixAt (s : State) (gs : List Val) : List Val → List Nat → Prop
+  | [], _ => True
+  | v :: as, l :: ls => (gs[l]? = some v ∨ ArgAt s l v) ∧ MixAt s gs as ls
+  | _ :: _, [] => False
+
+theorem mix_at {s : State} {gs : List Val} : ∀ {as : List Val} {locs : List Nat}, MixAt s gs as locs → ∀ (i : Nat) (v : Val), as[i]? = some v → ∃ l, locs[i]? = some l ∧ (gs[l]? = some v ∨ ArgAt s l v)
+  | [], _, _, i, _, hv => by cases i <;> cases hv
+  | _ :: _, [], h, _, _, _ => h.elim
+  | _ :: _, l :: _, h, 0, _, hv => by cases hv; exact ⟨l, rfl, h.1⟩
+  | _ :: _, _ :: _, h, i + 1, v, hv => mix_at h.2 i v hv
+
+theorem args_mix {s : State} {gs as : List Val} {locs : List Nat} (ha : ArgsAt s gs) (h : MixAt s gs as locs) : ArgsAt s as locs := by
+  intro i v hv
+  obtain ⟨l, h1, h2⟩ := mix_at h i v hv
+  rw [List.getD_eq_getElem?_getD, h1]
+  exact h2.elim (ha l v) id
 
 end A64Safe.Pass

@@ -14,7 +14,7 @@ WHOLE, PART, BLOCK = 500, 250, 60
 NOT_LIFTER = ('float operation', 'the result depends on the bits of a NaN', 'division', 'frame', 'shift', 'name', 'offset', 'recursion')
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
-import border, extra, fresh, known, objects, outside, own, safety, verdict
+import border, extra, fresh, known, leanrun, objects, outside, own, safety, verdict
 printer = __import__('print')
 
 ABOUT = '''From an old AArch64 object file to Stave source, its IR, and one Lean file with the proof that both compute the same.
@@ -210,13 +210,9 @@ def lean_step(a, path, accepted):
         elif l.startswith('end old_'):
             now = None
         where.append(now)
-    env = dict(os.environ, LEAN_NUM_THREADS=str(a.threads), LEAN_PATH=os.path.join(FORMAL, '.lake', 'build', 'lib', 'lean'))
     t = time.time()
-    try:
-        r = subprocess.run([a.lean, '--json', '-Dprofiler=true', '-Dprofiler.threshold=1', path], env=env, capture_output=True, text=True, timeout=a.lean_limit, cwd=FORMAL)
-        out, code = r.stdout + r.stderr, r.returncode
-    except subprocess.TimeoutExpired as e:
-        out, code = (e.stdout or b'').decode(errors='replace'), None
+    r = leanrun.lean(['--json', '-Dprofiler=true', '-Dprofiler.threshold=1', path], a.lean_limit, a.lean_memory, a.threads, a.lean)
+    out, code = r.stdout + r.stderr, r.returncode
     took = time.time() - t
     seconds, errors, axioms, warned = {}, {}, {}, {}
     for l in out.splitlines():
@@ -249,7 +245,7 @@ def lean_step(a, path, accepted):
         elif None in errors:
             why[n] = 'Lean: ' + errors[None]
         elif 'joined' not in ax:
-            why[n] = f'Lean: no answer in {a.lean_limit} s' if code is None else 'Lean: no theorem'
+            why[n] = 'Lean: ' + (leanrun.why(r, a.lean_limit, a.lean_memory) if code is None else 'no theorem')
         elif n in a.typed_ok and 'typed' not in ax:
             why[n] = 'Lean: no theorem for the typed entry'
         elif not all(x <= AXIOMS for x in ax.values()):
@@ -307,12 +303,7 @@ def sound(text):
     return {m[1]} if m and set((m[2] or '').replace(',', ' ').split()) <= AXIOMS else set()
 
 
-def full(out, code):
-    return code < 0 or code != 0 and bool(re.search(r'out of memory|excessive memory|bad_alloc', out))
-
-
 def run_lean(a, path, more='', olean=None):
-    env = dict(os.environ, LEAN_NUM_THREADS=str(a.threads), LEAN_PATH=os.pathsep.join([os.path.join(FORMAL, '.lake', 'build', 'lib', 'lean'), *([more] if more else [])]))
     with open(path) as f:
         src = f.read().splitlines()
     now, where = '', []
@@ -321,14 +312,10 @@ def run_lean(a, path, more='', olean=None):
         if m:
             now = m[1]
         where.append(now)
-    try:
-        r = subprocess.run([a.lean, '--json', *(['-M', str(a.lean_memory)] if a.lean_memory else []), *(['-R', os.path.dirname(path), '-o', olean] if olean else []), path], env=env, capture_output=True, text=True, timeout=a.lean_limit, cwd=FORMAL)
-        out, code = r.stdout + r.stderr, r.returncode
-        if full(out, code):
-            print(f'{path}: Lean stopped with exit {code}, probably over the limit of {a.lean_memory} MB; taken as late', file=sys.stderr)
-            code = None
-    except subprocess.TimeoutExpired as e:
-        out, code = (e.stdout or b'').decode(errors='replace'), None
+    r = leanrun.lean(['--json', *(['-R', os.path.dirname(path), '-o', olean] if olean else []), path], a.lean_limit, a.lean_memory, a.threads, a.lean, more)
+    out, code = r.stdout + r.stderr, r.returncode
+    if r.late == 'memory':
+        print(f'{path}: Lean stopped, probably over the limit of the memory ({a.lean_memory} MB); taken as late', file=sys.stderr)
     good, errors = set(), {}
     for l in out.splitlines():
         if not (l.startswith('{') and l.endswith('}')):
@@ -397,7 +384,7 @@ def safety_step(a, order, refused, where, more, loose={}, second=lambda table: (
     closed = verdict.closed(table)
     settled, late = second([t for t in table if t[0] not in closed])
     done = {t[0] for t in settled if t[2] == 'all' and t[3] == 'proved'}
-    table, slow = third(verdict.without(table, closed | done) + settled)
+    table, slow = third(verdict.without(table, closed | done, settled) + settled)
     rooms(a, table)
     lost = heap(table)
     table += [[n, '', 'weak', 'hint', '', f'{weak_text(l)} [assume {" ".join("weak:" + x for x in l)}]'] for n, l in loose.items()]
@@ -506,6 +493,7 @@ def in_blocks(a, order):
     home = os.path.join(a.out, a.name + '.blocks')
     os.makedirs(home, exist_ok=True)
     same = [library(), safety.scripts(), *(file_digest(os.path.join(BIN, t)) for t in ('a64print', 'a64join')), a.stave, a.std, a.vm, '' if a.vm else file_digest(shutil.which(a.stave)), a.name, a.abi, a.typed, a.no_lean, a.split]
+    limits = [a.limit, a.tool_limit, a.lean_limit, a.lean_memory or 1 << 40]
     blocks, row, broken = pack(order, a.block), {}, []
 
     def one(names):
@@ -516,7 +504,7 @@ def in_blocks(a, order):
         if os.path.exists(end):
             with open(end) as f:
                 old = json.load(f)
-            if old['limits'] >= [a.limit, a.tool_limit, a.lean_limit] or not old['late']:
+            if old['limits'] >= limits or not old['late']:
                 return old['row'], []
         os.makedirs(out, exist_ok=True)
         b = copy.copy(a)
@@ -524,9 +512,9 @@ def in_blocks(a, order):
         clean(b, os.path.join(out, a.name))
         got = attempt(b, part, {})
         if not b.failed:
-            late = any('no answer in' in r['reason'] for r in got.values())
+            late = any('no answer' in r['reason'] for r in got.values())
             with open(end + '.part', 'w') as f:
-                json.dump(dict(limits=[a.limit, a.tool_limit, a.lean_limit], late=late, row=got), f)
+                json.dump(dict(limits=limits, late=late, row=got), f)
             os.replace(end + '.part', end)
         return got, b.failed
     with ThreadPoolExecutor(a.jobs) as pool:
@@ -581,7 +569,7 @@ def main():
     ap.add_argument('--limit', type=int, default=180, help='seconds for each compiler run')
     ap.add_argument('--tool-limit', type=int, default=300, help='seconds for a64print and for each run of a64join')
     ap.add_argument('--lean-limit', type=int, default=580, help='seconds for each Lean file; what is left of a late file is tried again, one function at a time')
-    ap.add_argument('--lean-memory', type=int, default=8000, metavar='MB', help='memory of each Lean of --safety, 0 for no limit; a file that needs more is taken as late')
+    ap.add_argument('--lean-memory', type=int, default=8000, metavar='MB', help='memory of each Lean, 0 for no limit; a file that needs more is taken as late')
     ap.add_argument('--threads', type=int, default=4)
     ap.add_argument('--no-lean', action='store_true', help='stop before step 4: nothing is proved then')
     ap.add_argument('--safety', action='store_true',
@@ -605,6 +593,7 @@ def main():
     if a.ops:
         with open(a.ops) as f:
             a.text = f.read()
+    os.environ[leanrun.LIMIT] = str(a.block_limit)
     pkg = os.path.join(a.out, a.name)
     os.makedirs(a.out, exist_ok=True)
     clean(a, pkg)
