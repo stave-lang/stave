@@ -20,7 +20,12 @@ RO_SECTION = re.compile(r'\.(?:rodata|data\.rel\.ro)(?:\.\S+)?')
 WIT_BASE = 0x100000
 WIT_DATA = 0x200000
 WIT_PTR = 0x300000
+WIT_HEAP = 0x400000
+WIT_HEAP_STRIDE = 0x10000
+WIT_HEAP_MAX = 16
+WIT_MAX_ALLOC = 0x1000
 WIT_SP = 0x7fff0000
+WIT_CALLEE_SAVED = 0x3ff80000
 WIT_FP_REGS = (0, 1, 2, 3, 4, 5, 6, 7)
 WIT_SCALE = {278: 0, 284: 1, 285: 2, 286: 3, 299: 4}
 WIT_PRINTER_FMT = {'printf': 0, 'fprintf': 1, 'dprintf': 1, 'sprintf': 1, 'snprintf': 2}
@@ -513,7 +518,126 @@ def _wit_read_cstr(mem, addr, limit=256):
     return None
 
 
-def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, allow_malloc_zero=False, max_steps=260, entry_fp_mask=0, entry_gp_mask=0):
+def _is_quiet_extern(cname, own, externs):
+    if not externs or cname in own or cname in STANDARD or cname in NEVER:
+        return False
+    said = externs.get(cname, '')
+    if not isinstance(said, str):
+        return False
+    s = said.strip()
+    sl = s.lower()
+    if sl.startswith('reads') or 'touches nothing' in sl:
+        return True
+    if s.startswith('{'):
+        try:
+            d = json.loads(s)
+            c = d.get('contract', '') if isinstance(d, dict) else ''
+            cl = c.strip().lower() if isinstance(c, str) else ''
+            return cl.startswith('reads') or 'touches nothing' in cl
+        except Exception:
+            return False
+    return False
+
+
+def _arg_int_val(val, t):
+    if not isinstance(val, int) or t not in SIZE or t[0] not in 'uib':
+        return None
+    n = 8 * SIZE[t]
+    v = val & ((1 << n) - 1)
+    return v - (1 << n) if t[0] == 'i' and (v >> (n - 1)) else v
+
+
+def _patch_func_with_callees(obj, d, max_callees=4):
+    elf = obj.elf
+    segs, calls, ro_ranges = {}, {}, []
+    data_map = {}
+    placed_fns = {}
+    code_ranges = []
+    defs = {x.name: x for x in obj.defs}
+
+    def place_sym(sym, add):
+        name, _, section, value, _ = elf.syms[sym]
+        if not 0 < section < 0xff00:
+            return None, None, None
+        at = value + add
+        s = elf.sec[section]
+        start = s[3] if elf.kind != 1 else 0
+        lo, hi = elf.slice_bounds(section, at)[:2] if start <= at <= start + s[5] else (at, at)
+        key = (section, lo)
+        if key not in data_map:
+            idx = len(data_map)
+            base = WIT_DATA + 0x10000 * idx
+            sec_name = elf.section(section)
+            wr = bool(s[2] & 1) and not sec_name.startswith('.data.rel.ro')
+            body = bytearray(elf.data(section, lo, hi - lo)) if s[1] != 8 and hi - lo <= 4096 and not (s[2] & 4) else bytearray(max(hi - lo, 1))
+            data_map[key] = (base, body, wr, sec_name)
+            if not wr and RO_SECTION.fullmatch(sec_name):
+                ro_ranges.append((base, base + len(body), sec_name))
+            segs[base] = body
+        base, body, wr, sec_name = data_map[key]
+        return base + (at - lo), wr, sec_name
+
+    def place_fn(fn_def):
+        if fn_def.name in placed_fns:
+            return placed_fns[fn_def.name]
+        if len(placed_fns) > max_callees or fn_def.size > 0x1000:
+            return None
+        base = WIT_BASE + 0x1000 * len(placed_fns)
+        placed_fns[fn_def.name] = base
+        raw = bytearray(elf.data(fn_def.section, fn_def.value, fn_def.size))
+        rel = elf.relocs.get(fn_def.section, {})
+        for off in range(0, fn_def.size - 3, 4):
+            r = rel.get(fn_def.value + off)
+            if r is None:
+                continue
+            kind, sym, add = r
+            w, = struct.unpack_from('<I', raw, off)
+            pc = base + off
+            if kind in (CALL26, JUMP26):
+                name, _, section, value, _ = elf.syms[sym]
+                target_def = None
+                if 0 < section < 0xff00:
+                    target_def = obj.local_at(section, value + add)
+                    name = target_def.name if target_def else ''
+                elif name in defs:
+                    target_def = defs[name]
+                if target_def is not None and (target_def.name == fn_def.name or len(placed_fns) <= max_callees):
+                    tbase = place_fn(target_def)
+                    if tbase is not None:
+                        imm26 = ((tbase - pc) >> 2) & 0x3ffffff
+                        w = (w & 0xfc000000) | imm26
+                        struct.pack_into('<I', raw, off, w)
+                        continue
+                if name:
+                    calls[pc] = (name, w)
+                continue
+            addr, _, _ = place_sym(sym, add)
+            if addr is None:
+                return None
+            if kind in (275, 276):
+                imm = (addr >> 12) - (pc >> 12)
+                w = (w & 0x9f00001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5)
+                struct.pack_into('<I', raw, off, w)
+            elif kind == 277:
+                w = (w & 0xffc003ff) | ((addr & 0xfff) << 10)
+                struct.pack_into('<I', raw, off, w)
+            elif kind in WIT_SCALE:
+                imm12 = (addr & 0xfff) >> WIT_SCALE[kind]
+                w = (w & 0xffc003ff) | (imm12 << 10)
+                struct.pack_into('<I', raw, off, w)
+            else:
+                return None
+        code_ranges.append((base, bytes(raw), fn_def.name))
+        return base
+
+    if place_fn(d) is None:
+        return None
+    main_code = next(body for base, body, _ in code_ranges if base == WIT_BASE)
+    extra_code = [(base, body, name) for base, body, name in code_ranges if base != WIT_BASE]
+    return main_code, calls, segs, ro_ranges, extra_code
+
+
+def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, allow_malloc_zero=False, max_steps=260, entry_fp_mask=0, entry_gp_mask=0, extra_code=None, externs=None, own=None, main_name=''):
     x = [0] * 31
     v = [0] * 32
     for i, val in enumerate(x0_args[:8]):
@@ -524,8 +648,12 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
     pc = WIT_BASE
     nzcv = (False, False, False, False)
     mem = {}
-    for off, b in enumerate(code):
-        mem[WIT_BASE + off] = b
+    code_list = [(WIT_BASE, code, main_name)] + list(extra_code or ())
+    code_starts = {base for base, _, _ in code_list}
+    code_ends = {base + len(body): (base, name) for base, body, name in code_list}
+    for base, body, _ in code_list:
+        for off, b in enumerate(body):
+            mem[base + off] = b
     for base, body in segs.items():
         for off, b in enumerate(body):
             mem[base + off] = b
@@ -533,14 +661,68 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
         for off, b in enumerate(body):
             mem[base + off] = b
     m = entry_gp_mask | (entry_fp_mask << 32)
-    saved_mask = 0x3ff80000
+    dgp = entry_gp_mask
+    dfp = entry_fp_mask
+    dnzcv = False
+    undef_mem = set()
+    strict_def = want in ('freed_twice', 'null', 'freed', 'heap_unwritten', 'align', 'falls') or bool(extra_code)
+    allow_quiet_ext = want in ('freed', 'heap_unwritten', 'falls', 'brk')
+    own_set = set(own or ())
+    saved_mask = WIT_CALLEE_SAVED
     malloc_split = None
+    heap_blocks = {}
+    next_alloc = 0
+    call_events = []
+    had_malloc_null = False
+    had_ext_quiet = False
+
+    def is_gp_def(r, allow_sp=False):
+        return True if r == 31 else bool((dgp >> r) & 1)
+
+    def is_fp_def(r):
+        return bool((dfp >> r) & 1)
+
+    def set_gp_def(r, ok, allow_sp=False):
+        nonlocal dgp
+        if r == 31:
+            return
+        if ok:
+            dgp |= 1 << r
+        else:
+            dgp &= ~(1 << r)
+
+    def set_fp_def(r, ok):
+        nonlocal dfp
+        if ok:
+            dfp |= 1 << r
+        else:
+            dfp &= ~(1 << r)
+
+    def is_mem_def(addr, n):
+        return not any(((addr + k) & 0xffffffffffffffff) in undef_mem for k in range(n))
+
+    def mark_mem_def(addr, n, ok):
+        for k in range(n):
+            a = (addr + k) & 0xffffffffffffffff
+            if ok:
+                undef_mem.discard(a)
+            else:
+                undef_mem.add(a)
+
+    def clobber_call(ret0_def=False):
+        nonlocal dgp, dfp, dnzcv, m
+        dgp &= saved_mask
+        if ret0_def:
+            dgp |= 1
+        dfp = 0
+        dnzcv = False
+        m = (m & saved_mask) | (1 if ret0_def else 0)
 
     def rd_r(r, sf, allow_sp=False):
         val = sp if (r == 31 and allow_sp) else (0 if r == 31 else x[r])
         return _wit_mask(val, sf)
 
-    def wr_r(r, val, sf, allow_sp=False):
+    def wr_r(r, val, sf, allow_sp=False, val_def=True):
         nonlocal sp, m
         val = _wit_mask(val, sf)
         if r == 31:
@@ -549,11 +731,13 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
         else:
             x[r] = val
             m |= 1 << r
+            set_gp_def(r, val_def)
 
-    def wr_f(r, val):
+    def wr_f(r, val, val_def=True):
         nonlocal m
         v[r] = val & 0xffffffffffffffff
         m |= 1 << (32 + r)
+        set_fp_def(r, val_def)
 
     def rd_mem(addr, n):
         out = 0
@@ -564,9 +748,23 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             out |= b << (8 * k)
         return out
 
-    def wr_mem(addr, val, n):
+    def wr_mem(addr, val, n, val_def=True):
         for k in range(n):
             mem[(addr + k) & 0xffffffffffffffff] = (val >> (8 * k)) & 0xff
+        mark_mem_def(addr, n, val_def)
+
+    def mark_heap_write(addr, n):
+        if not heap_blocks or n <= 0:
+            return
+        for base, blk in heap_blocks.items():
+            bsize, bfreed, wrmask = blk
+            if bfreed:
+                continue
+            for k in range(n):
+                a = (addr + k) & 0xffffffffffffffff
+                if base <= a < base + bsize:
+                    wrmask |= 1 << (a - base)
+            blk[2] = wrmask
 
     def in_ro(addr, n):
         for lo, hi, sec in ro_ranges:
@@ -574,13 +772,51 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
                 return (lo, hi, sec)
         return None
 
+    def find_code(addr):
+        for base, body, name in code_list:
+            if base <= addr and addr + 4 <= base + len(body) and (addr - base) % 4 == 0:
+                return base, body, name
+        return None
+
+    def check_mem(is_store, addr, elem_sz, total_len, rn, step, cur_pc, base_def, extra_def=True):
+        if strict_def and not (base_def and extra_def):
+            return 'BAIL'
+        if is_store and want == 'const_write':
+            if ro := in_ro(addr, total_len):
+                return ('const_write', step, cur_pc, ro[0], ro[1], ro[2])
+        if want == 'null' and rn != 31 and had_malloc_null and addr == 0:
+            return ('null', step, cur_pc, elem_sz, addr, list(call_events))
+        if want == 'align' and rn != 31 and elem_sz in (2, 4, 8) and (addr % elem_sz) != 0:
+            return ('align', step, cur_pc, elem_sz, addr)
+        if want == 'freed' and rn != 31:
+            for base, (bsize, bfreed, _) in heap_blocks.items():
+                if bfreed and addr < base + bsize and base < addr + total_len:
+                    return ('freed', step, cur_pc, elem_sz, addr, base, bsize, list(call_events))
+        if want == 'heap_unwritten' and not is_store and rn != 31:
+            for base, (bsize, bfreed, wrmask) in heap_blocks.items():
+                if not bfreed:
+                    for k in range(total_len):
+                        a = (addr + k) & 0xffffffffffffffff
+                        if base <= a < base + bsize and not ((wrmask >> (a - base)) & 1):
+                            return ('heap_unwritten', step, cur_pc, total_len, addr, base, bsize, wrmask, list(call_events))
+        if is_store:
+            mark_heap_write(addr, total_len)
+        return None
+
     for step in range(max_steps):
-        if pc < WIT_BASE or pc + 4 > WIT_BASE + len(code) or (pc - WIT_BASE) % 4:
+        if want == 'falls' and pc in code_ends:
+            ebase, ename = code_ends[pc]
+            return ('falls', step, pc, ename, ebase, list(call_events))
+        loc = find_code(pc)
+        if loc is None:
             return None
-        w, = struct.unpack_from('<I', code, pc - WIT_BASE)
+        cbase, cbody, cname_fn = loc
+        w, = struct.unpack_from('<I', cbody, pc - cbase)
         if (w & 0xffe0001f) == 0xd4200000:
             imm = (w >> 5) & 0xffff
             if want == 'brk':
+                if extra_code or had_ext_quiet:
+                    return ('brk', step, pc, imm, w, malloc_split, cname_fn, cbase, list(call_events))
                 return ('brk', step, pc, imm, w, malloc_split)
             return None
         if pc in calls:
@@ -600,18 +836,121 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
                                     return ('format', step, pc, fx, fmt_addr, bit, cname, ro[2])
                 return None
             if want == 'brk' and allow_malloc_zero and cname == 'malloc' and malloc_split is None:
+                call_events.append(('malloc_null', step, pc, cw, pc + 4))
                 malloc_split = (step, pc, cw, pc + 4)
                 x[0] = 0
-                m = (m & saved_mask) | 0x100000001
+                clobber_call(ret0_def=True)
+                if not (extra_code or had_ext_quiet):
+                    m |= 0x100000001
+                pc += 4
+                continue
+            if want == 'null' and cname == 'malloc':
+                if not is_gp_def(0):
+                    return None
+                size = x[0]
+                if not (size <= WIT_MAX_ALLOC and (size > 0 or allow_malloc_zero)):
+                    return None
+                call_events.append(('malloc_null', step, pc, cw, pc + 4))
+                had_malloc_null = True
+                x[0] = 0
+                clobber_call(ret0_def=True)
+                pc += 4
+                continue
+            if want in ('freed_twice', 'freed', 'heap_unwritten') and cname == 'malloc':
+                if not is_gp_def(0):
+                    return None
+                size = x[0]
+                if not (0 < size <= WIT_MAX_ALLOC) or next_alloc >= WIT_HEAP_MAX:
+                    return None
+                base = WIT_HEAP + WIT_HEAP_STRIDE * next_alloc
+                next_alloc += 1
+                heap_blocks[base] = [size, False, 0]
+                for k in range(size):
+                    mem[base + k] = 0
+                    undef_mem.add(base + k)
+                call_events.append(('malloc_ok', step, pc, cw, pc + 4, base, size))
+                x[0] = base
+                clobber_call(ret0_def=True)
+                pc += 4
+                continue
+            if want == 'heap_unwritten' and cname == 'calloc':
+                if not (is_gp_def(0) and is_gp_def(1)):
+                    return None
+                total = x[0] * x[1]
+                if not (0 < total <= WIT_MAX_ALLOC) or next_alloc >= WIT_HEAP_MAX:
+                    return None
+                base = WIT_HEAP + WIT_HEAP_STRIDE * next_alloc
+                next_alloc += 1
+                heap_blocks[base] = [total, False, (1 << total) - 1]
+                for k in range(total):
+                    mem[base + k] = 0
+                    undef_mem.discard(base + k)
+                call_events.append(('calloc_ok', step, pc, cw, pc + 4, base, total))
+                x[0] = base
+                clobber_call(ret0_def=True)
+                pc += 4
+                continue
+            if want == 'heap_unwritten' and cname == 'memset':
+                if not (is_gp_def(0) and is_gp_def(1) and is_gp_def(2)):
+                    return None
+                dst, val, n = x[0], x[1] & 0xff, x[2]
+                if n > WIT_MAX_ALLOC:
+                    return None
+                inside = any(not blk[1] and base <= dst and dst + n <= base + blk[0] for base, blk in heap_blocks.items())
+                if not inside:
+                    return None
+                for k in range(n):
+                    mem[dst + k] = val
+                    undef_mem.discard(dst + k)
+                mark_heap_write(dst, n)
+                call_events.append(('memset', step, pc, cw, pc + 4, dst, val, n))
+                x[0] = dst
+                clobber_call(ret0_def=True)
+                pc += 4
+                continue
+            if want in ('freed_twice', 'freed', 'heap_unwritten') and cname == 'free':
+                if not is_gp_def(0):
+                    return None
+                base = x[0]
+                if base == 0:
+                    call_events.append(('free', step, pc, cw, pc + 4, 0))
+                    clobber_call(ret0_def=False)
+                    pc += 4
+                    continue
+                if base not in heap_blocks:
+                    return None
+                blk = heap_blocks[base]
+                if blk[1]:
+                    if want == 'freed_twice':
+                        return ('freed_twice', step, pc, cw, base, list(call_events))
+                    return None
+                blk[1] = True
+                call_events.append(('free', step, pc, cw, pc + 4, base))
+                clobber_call(ret0_def=False)
+                pc += 4
+                continue
+            if allow_quiet_ext and _is_quiet_extern(cname, own_set, externs):
+                had_ext_quiet = True
+                call_events.append(('ext_quiet', step, pc, cw, pc + 4, cname))
+                clobber_call(ret0_def=False)
                 pc += 4
                 continue
             return None
         if w == 0xd65f03c0:
             return None
+        if (w >> 26) == 0b100101:
+            target = (pc + 4 * _wit_sext(w & 0x3ffffff, 26)) & 0xffffffffffffffff
+            if target in code_starts:
+                wr_r(30, (pc + 4) & 0xffffffffffffffff, 1, val_def=True)
+                pc = target
+                continue
+            return None
         if (w >> 26) == 0b000101:
             pc = (pc + 4 * _wit_sext(w & 0x3ffffff, 26)) & 0xffffffffffffffff
             continue
         if (w & 0xff000010) == 0x54000000:
+            if strict_def and not dnzcv:
+                return None
             if _wit_cond(w & 0xf, nzcv):
                 pc = (pc + 4 * _wit_sext((w >> 5) & 0x7ffff, 19)) & 0xffffffffffffffff
             else:
@@ -619,6 +958,8 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             continue
         if (w & 0x7e000000) == 0x34000000:
             sf, op, rt = (w >> 31) & 1, (w >> 24) & 1, w & 31
+            if strict_def and not is_gp_def(rt):
+                return None
             zero = rd_r(rt, sf) == 0
             if (zero if op == 0 else not zero):
                 pc = (pc + 4 * _wit_sext((w >> 5) & 0x7ffff, 19)) & 0xffffffffffffffff
@@ -629,6 +970,8 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             op = (w >> 24) & 1
             bit = (((w >> 31) & 1) << 5) | ((w >> 19) & 0x1f)
             rt = w & 31
+            if strict_def and not is_gp_def(rt):
+                return None
             bval = (rd_r(rt, 1) >> bit) & 1
             if bval == op:
                 pc = (pc + 4 * _wit_sext((w >> 5) & 0x3fff, 14)) & 0xffffffffffffffff
@@ -639,26 +982,29 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             op, rd = (w >> 31) & 1, w & 31
             imm = _wit_sext((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3), 21)
             val = ((pc & ~0xfff) + (imm << 12)) if op else (pc + imm)
-            wr_r(rd, val, 1)
+            wr_r(rd, val, 1, val_def=True)
             pc += 4
             continue
         if (w & 0x1f800000) == 0x11000000:
             sf, op, sflag, sh = (w >> 31) & 1, (w >> 30) & 1, (w >> 29) & 1, (w >> 22) & 1
             imm = ((w >> 10) & 0xfff) << (12 if sh else 0)
             rn, rd = (w >> 5) & 31, w & 31
+            ok = is_gp_def(rn, allow_sp=True)
             a = rd_r(rn, sf, allow_sp=True)
             b = (~imm if op else imm)
             r, f = _wit_nzcv_add(a, b, op, sf)
             if sflag:
                 nzcv = f
-                wr_r(rd, r, sf, allow_sp=False)
+                dnzcv = ok
+                wr_r(rd, r, sf, allow_sp=False, val_def=ok)
             else:
-                wr_r(rd, r, sf, allow_sp=True)
+                wr_r(rd, r, sf, allow_sp=True, val_def=ok)
             pc += 4
             continue
         if (w & 0x1f200000) == 0x0b000000:
             sf, op, sflag = (w >> 31) & 1, (w >> 30) & 1, (w >> 29) & 1
             shift, rm, imm6, rn, rd = (w >> 22) & 3, (w >> 16) & 31, (w >> 10) & 0x3f, (w >> 5) & 31, w & 31
+            ok = is_gp_def(rn) and is_gp_def(rm)
             a, b = rd_r(rn, sf), rd_r(rm, sf)
             if shift == 0:
                 b = _wit_mask(b << imm6, sf)
@@ -671,12 +1017,14 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             r, f = _wit_nzcv_add(a, (~b if op else b), op, sf)
             if sflag:
                 nzcv = f
-            wr_r(rd, r, sf)
+                dnzcv = ok
+            wr_r(rd, r, sf, val_def=ok)
             pc += 4
             continue
         if (w & 0x1fe00000) == 0x0b200000:
             sf, op, sflag = (w >> 31) & 1, (w >> 30) & 1, (w >> 29) & 1
             rm, opt, imm3, rn, rd = (w >> 16) & 31, (w >> 13) & 7, (w >> 10) & 7, (w >> 5) & 31, w & 31
+            ok = is_gp_def(rn, allow_sp=True) and is_gp_def(rm)
             a = rd_r(rn, sf, allow_sp=True)
             b = rd_r(rm, 1 if opt in (3, 7) else 0)
             if opt == 0:
@@ -695,9 +1043,10 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             r, f = _wit_nzcv_add(a, (~b if op else b), op, sf)
             if sflag:
                 nzcv = f
-                wr_r(rd, r, sf, allow_sp=False)
+                dnzcv = ok
+                wr_r(rd, r, sf, allow_sp=False, val_def=ok)
             else:
-                wr_r(rd, r, sf, allow_sp=True)
+                wr_r(rd, r, sf, allow_sp=True, val_def=ok)
             pc += 4
             continue
         if (w & 0x1f800000) == 0x12000000:
@@ -706,6 +1055,7 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             imm = _wit_bitmask(sf, N, immr, imms)
             if imm is None:
                 return None
+            ok = is_gp_def(rn)
             a = rd_r(rn, sf)
             if opc == 0:
                 r = a & imm
@@ -717,7 +1067,8 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
                 r = a & imm
                 bits = 64 if sf else 32
                 nzcv = (bool(r & (1 << (bits - 1))), r == 0, False, False)
-            wr_r(rd, r, sf, allow_sp=(opc != 3))
+                dnzcv = ok
+            wr_r(rd, r, sf, allow_sp=(opc != 3), val_def=ok)
             pc += 4
             continue
         if (w & 0x1f800000) == 0x12800000:
@@ -725,26 +1076,30 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             sh = hw * 16
             if opc == 0:
                 r = _wit_mask(~(imm16 << sh), sf)
+                ok = True
             elif opc == 2:
                 r = _wit_mask(imm16 << sh, sf)
+                ok = True
             elif opc == 3:
                 r = _wit_mask((rd_r(rd, sf) & ~(0xffff << sh)) | (imm16 << sh), sf)
+                ok = is_gp_def(rd)
             else:
                 return None
-            wr_r(rd, r, sf)
+            wr_r(rd, r, sf, val_def=ok)
             pc += 4
             continue
         if (w & 0x1f800000) == 0x13000000:
             sf, opc, N = (w >> 31) & 1, (w >> 29) & 3, (w >> 22) & 1
             immr, imms, rn, rd = (w >> 16) & 0x3f, (w >> 10) & 0x3f, (w >> 5) & 31, w & 31
             bits = 64 if sf else 32
+            ok = is_gp_def(rn)
             src = rd_r(rn, sf)
             if opc == 2:
                 if imms >= immr:
                     r = (src >> immr) & ((1 << (imms - immr + 1)) - 1)
                 else:
                     r = (src & ((1 << (imms + 1)) - 1)) << (bits - immr)
-                wr_r(rd, r, sf)
+                wr_r(rd, r, sf, val_def=ok)
                 pc += 4
                 continue
             if opc == 0:
@@ -752,13 +1107,14 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
                     r = _wit_sext((src >> immr) & ((1 << (imms - immr + 1)) - 1), imms - immr + 1)
                 else:
                     r = _wit_sext(src & ((1 << (imms + 1)) - 1), imms + 1) << (bits - immr)
-                wr_r(rd, r, sf)
+                wr_r(rd, r, sf, val_def=ok)
                 pc += 4
                 continue
             return None
         if (w & 0x1f000000) == 0x0a000000:
             sf, opc, shift, N = (w >> 31) & 1, (w >> 29) & 3, (w >> 22) & 3, (w >> 21) & 1
             rm, imm6, rn, rd = (w >> 16) & 31, (w >> 10) & 0x3f, (w >> 5) & 31, w & 31
+            ok = is_gp_def(rn) and is_gp_def(rm)
             a, b = rd_r(rn, sf), rd_r(rm, sf)
             if shift == 0:
                 b = _wit_mask(b << imm6, sf)
@@ -780,7 +1136,8 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
                 r = a & b
                 bits = 64 if sf else 32
                 nzcv = (bool(r & (1 << (bits - 1))), r == 0, False, False)
-            wr_r(rd, r, sf)
+                dnzcv = ok
+            wr_r(rd, r, sf, val_def=ok)
             pc += 4
             continue
         if (w & 0x1fe00000) == 0x1a800000:
@@ -788,20 +1145,23 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             rm, cc, rn, rd = (w >> 16) & 31, (w >> 12) & 0xf, (w >> 5) & 31, w & 31
             if _wit_cond(cc, nzcv):
                 r = rd_r(rn, sf)
+                ok = dnzcv and is_gp_def(rn)
             else:
                 r = rd_r(rm, sf)
+                ok = dnzcv and is_gp_def(rm)
                 if op == 0 and op2 == 1:
                     r = _wit_mask(r + 1, sf)
                 elif op == 1 and op2 == 0:
                     r = _wit_mask(~r, sf)
                 elif op == 1 and op2 == 1:
                     r = _wit_mask(-r, sf)
-            wr_r(rd, r, sf)
+            wr_r(rd, r, sf, val_def=ok)
             pc += 4
             continue
         if (w & 0x5fe00000) == 0x1ac00000:
             sf, rm, opc, rn, rd = (w >> 31) & 1, (w >> 16) & 31, (w >> 10) & 0x3f, (w >> 5) & 31, w & 31
             bits = 64 if sf else 32
+            ok = is_gp_def(rn) and is_gp_def(rm)
             a, b = rd_r(rn, sf), rd_r(rm, sf)
             if opc == 8:
                 r = _wit_mask(a << (b & (bits - 1)), sf)
@@ -820,21 +1180,23 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
                     r = _wit_mask(-q if (sa < 0) ^ (sb < 0) else q, sf)
             else:
                 return None
-            wr_r(rd, r, sf)
+            wr_r(rd, r, sf, val_def=ok)
             pc += 4
             continue
         if (w & 0x7f800000) == 0x1b000000:
             sf, op31, o0 = (w >> 31) & 1, (w >> 21) & 7, (w >> 15) & 1
             rm, ra, rn, rd = (w >> 16) & 31, (w >> 10) & 31, (w >> 5) & 31, w & 31
             if op31 == 0:
+                ok = is_gp_def(rn) and is_gp_def(rm) and is_gp_def(ra)
                 p = rd_r(rn, sf) * rd_r(rm, sf)
                 r = rd_r(ra, sf) - p if o0 else rd_r(ra, sf) + p
-                wr_r(rd, r, sf)
+                wr_r(rd, r, sf, val_def=ok)
                 pc += 4
                 continue
             if sf and op31 == 2 and o0 == 0:
+                ok = is_gp_def(rn) and is_gp_def(rm)
                 p = _wit_sext(rd_r(rn, 1), 64) * _wit_sext(rd_r(rm, 1), 64)
-                wr_r(rd, (p >> 64) & 0xffffffffffffffff, 1)
+                wr_r(rd, (p >> 64) & 0xffffffffffffffff, 1, val_def=ok)
                 pc += 4
                 continue
             return None
@@ -845,22 +1207,26 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             sz = 8 if opc == 2 else 4
             imm = _wit_sext((w >> 15) & 0x7f, 7) * sz
             rt2, rn, rt = (w >> 10) & 31, (w >> 5) & 31, w & 31
+            bdef = is_gp_def(rn, allow_sp=True)
             base = rd_r(rn, 1, allow_sp=True)
             addr = (base + imm) & 0xffffffffffffffff if mode in (2, 3) else base
+            hit = check_mem(not L, addr, sz, 2 * sz, rn, step, pc, bdef)
+            if hit == 'BAIL':
+                return None
+            if hit is not None:
+                return hit
             if L:
                 a = rd_mem(addr, sz)
                 b = rd_mem(addr + sz, sz)
                 if a is None or b is None:
                     return None
-                wr_r(rt, a, opc == 2)
-                wr_r(rt2, b, opc == 2)
+                wr_r(rt, a, opc == 2, val_def=is_mem_def(addr, sz))
+                wr_r(rt2, b, opc == 2, val_def=is_mem_def(addr + sz, sz))
             else:
-                if want == 'const_write' and (ro := in_ro(addr, 2 * sz)):
-                    return ('const_write', step, pc, ro[0], ro[1], ro[2])
-                wr_mem(addr, rd_r(rt, opc == 2), sz)
-                wr_mem(addr + sz, rd_r(rt2, opc == 2), sz)
+                wr_mem(addr, rd_r(rt, opc == 2), sz, val_def=is_gp_def(rt))
+                wr_mem(addr + sz, rd_r(rt2, opc == 2), sz, val_def=is_gp_def(rt2))
             if mode in (1, 3):
-                wr_r(rn, (base + imm) & 0xffffffffffffffff, 1, allow_sp=True)
+                wr_r(rn, (base + imm) & 0xffffffffffffffff, 1, allow_sp=True, val_def=bdef)
             pc += 4
             continue
         if (w & 0x3b000000) == 0x39000000:
@@ -868,21 +1234,25 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             sz = 1 << size
             imm = ((w >> 10) & 0xfff) << size
             rn, rt = (w >> 5) & 31, w & 31
+            bdef = is_gp_def(rn, allow_sp=True)
             addr = (rd_r(rn, 1, allow_sp=True) + imm) & 0xffffffffffffffff
+            hit = check_mem(opc == 0, addr, sz, sz, rn, step, pc, bdef)
+            if hit == 'BAIL':
+                return None
+            if hit is not None:
+                return hit
             if opc == 0:
-                if want == 'const_write' and (ro := in_ro(addr, sz)):
-                    return ('const_write', step, pc, ro[0], ro[1], ro[2])
-                wr_mem(addr, rd_r(rt, size == 3), sz)
+                wr_mem(addr, rd_r(rt, size == 3), sz, val_def=is_gp_def(rt))
             elif opc == 1:
                 val = rd_mem(addr, sz)
                 if val is None:
                     return None
-                wr_r(rt, val, size == 3)
+                wr_r(rt, val, size == 3, val_def=is_mem_def(addr, sz))
             elif opc in (2, 3):
                 val = rd_mem(addr, sz)
                 if val is None:
                     return None
-                wr_r(rt, _wit_sext(val, 8 * sz), opc == 2)
+                wr_r(rt, _wit_sext(val, 8 * sz), opc == 2, val_def=is_mem_def(addr, sz))
             pc += 4
             continue
         if (w & 0x3b200000) == 0x38000000:
@@ -892,30 +1262,36 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             sz = 1 << size
             imm = _wit_sext((w >> 12) & 0x1ff, 9)
             rn, rt = (w >> 5) & 31, w & 31
+            bdef = is_gp_def(rn, allow_sp=True)
             base = rd_r(rn, 1, allow_sp=True)
             addr = (base + imm) & 0xffffffffffffffff if mode in (0, 3) else base
+            hit = check_mem(opc == 0, addr, sz, sz, rn, step, pc, bdef)
+            if hit == 'BAIL':
+                return None
+            if hit is not None:
+                return hit
             if opc == 0:
-                if want == 'const_write' and (ro := in_ro(addr, sz)):
-                    return ('const_write', step, pc, ro[0], ro[1], ro[2])
-                wr_mem(addr, rd_r(rt, size == 3), sz)
+                wr_mem(addr, rd_r(rt, size == 3), sz, val_def=is_gp_def(rt))
             elif opc == 1:
                 val = rd_mem(addr, sz)
                 if val is None:
                     return None
-                wr_r(rt, val, size == 3)
+                wr_r(rt, val, size == 3, val_def=is_mem_def(addr, sz))
             elif opc in (2, 3):
                 val = rd_mem(addr, sz)
                 if val is None:
                     return None
-                wr_r(rt, _wit_sext(val, 8 * sz), opc == 2)
+                wr_r(rt, _wit_sext(val, 8 * sz), opc == 2, val_def=is_mem_def(addr, sz))
             if mode in (1, 3):
-                wr_r(rn, (base + imm) & 0xffffffffffffffff, 1, allow_sp=True)
+                wr_r(rn, (base + imm) & 0xffffffffffffffff, 1, allow_sp=True, val_def=bdef)
             pc += 4
             continue
         if (w & 0x3b200c00) == 0x38200800:
             size, opc = (w >> 30) & 3, (w >> 22) & 3
             rm, opt, S, rn, rt = (w >> 16) & 31, (w >> 13) & 7, (w >> 12) & 1, (w >> 5) & 31, w & 31
             sz = 1 << size
+            bdef = is_gp_def(rn, allow_sp=True)
+            edef = is_gp_def(rm)
             off = rd_r(rm, 1 if opt == 3 else 0)
             if opt == 2:
                 off &= 0xffffffff
@@ -926,41 +1302,65 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             if S:
                 off <<= size
             addr = (rd_r(rn, 1, allow_sp=True) + off) & 0xffffffffffffffff
+            hit = check_mem(opc == 0, addr, sz, sz, rn, step, pc, bdef, edef)
+            if hit == 'BAIL':
+                return None
+            if hit is not None:
+                return hit
             if opc == 0:
-                if want == 'const_write' and (ro := in_ro(addr, sz)):
-                    return ('const_write', step, pc, ro[0], ro[1], ro[2])
-                wr_mem(addr, rd_r(rt, size == 3), sz)
+                wr_mem(addr, rd_r(rt, size == 3), sz, val_def=is_gp_def(rt))
             elif opc == 1:
                 val = rd_mem(addr, sz)
                 if val is None:
                     return None
-                wr_r(rt, val, size == 3)
+                wr_r(rt, val, size == 3, val_def=is_mem_def(addr, sz))
             elif opc in (2, 3):
                 val = rd_mem(addr, sz)
                 if val is None:
                     return None
-                wr_r(rt, _wit_sext(val, 8 * sz), opc == 2)
+                wr_r(rt, _wit_sext(val, 8 * sz), opc == 2, val_def=is_mem_def(addr, sz))
+            pc += 4
+            continue
+        if (w & 0xffc00000) == 0xfd000000:
+            imm = ((w >> 10) & 0xfff) * 8
+            rn, rt = (w >> 5) & 31, w & 31
+            bdef = is_gp_def(rn, allow_sp=True)
+            addr = (rd_r(rn, 1, allow_sp=True) + imm) & 0xffffffffffffffff
+            hit = check_mem(True, addr, 8, 8, rn, step, pc, bdef)
+            if hit == 'BAIL':
+                return None
+            if hit is not None:
+                return hit
+            wr_mem(addr, v[rt], 8, val_def=is_fp_def(rt))
             pc += 4
             continue
         if (w & 0xffc00000) == 0xfd400000:
             imm = ((w >> 10) & 0xfff) * 8
             rn, rt = (w >> 5) & 31, w & 31
-            val = rd_mem((rd_r(rn, 1, allow_sp=True) + imm) & 0xffffffffffffffff, 8)
+            bdef = is_gp_def(rn, allow_sp=True)
+            addr = (rd_r(rn, 1, allow_sp=True) + imm) & 0xffffffffffffffff
+            hit = check_mem(False, addr, 8, 8, rn, step, pc, bdef)
+            if hit == 'BAIL':
+                return None
+            if hit is not None:
+                return hit
+            val = rd_mem(addr, 8)
             if val is None:
                 return None
-            wr_f(rt, val)
+            wr_f(rt, val, val_def=is_mem_def(addr, 8))
             pc += 4
             continue
         if w == 0x2f00e402 or (w & 0xfff8fc1f) == 0x2f00e400:
-            wr_f(w & 31, 0)
+            wr_f(w & 31, 0, val_def=True)
             pc += 4
             continue
         if (w & 0xfffffc00) == 0x9e670000:
-            wr_f(w & 31, rd_r((w >> 5) & 31, 1))
+            rn = (w >> 5) & 31
+            wr_f(w & 31, rd_r(rn, 1), val_def=is_gp_def(rn))
             pc += 4
             continue
         if (w & 0xffe01fe0) == 0x1e601000:
-            wr_f(w & 31, _wit_fimm(64, (w >> 13) & 0xff))
+            wr_f(w & 31, _wit_fimm(64, (w >> 13) & 0xff), val_def=True)
             pc += 4
             continue
         if (w & 0xff200c00) == 0x1e200800 and ((w >> 22) & 3) in (0, 1):
@@ -977,13 +1377,14 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
                 fr = fa * fb
             else:
                 return None
-            wr_f(rd, _wit_f64_to_u(fr) if is_d else _wit_f32_to_u(fr))
+            wr_f(rd, _wit_f64_to_u(fr) if is_d else _wit_f32_to_u(fr), val_def=(is_fp_def(rn) and is_fp_def(rm)))
             pc += 4
             continue
         if (w & 0xff20fc07) == 0x1e202000 and ((w >> 22) & 3) in (0, 1):
             is_d = ((w >> 22) & 3) == 1
             rm, rn, z = (w >> 16) & 31, (w >> 5) & 31, (w >> 3) & 1
             nzcv = _wit_fcmp(v[rn], 0 if z else v[rm], is_d)
+            dnzcv = is_fp_def(rn) and (True if z else is_fp_def(rm))
             pc += 4
             continue
         if (w & 0xff200c10) == 0x1e200400 and ((w >> 22) & 3) in (0, 1):
@@ -991,13 +1392,15 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             rm, cc, rn, nz = (w >> 16) & 31, (w >> 12) & 0xf, (w >> 5) & 31, w & 0xf
             if _wit_cond(cc, nzcv):
                 nzcv = _wit_fcmp(v[rn], v[rm], is_d)
+                dnzcv = dnzcv and is_fp_def(rn) and is_fp_def(rm)
             else:
                 nzcv = (bool(nz & 8), bool(nz & 4), bool(nz & 2), bool(nz & 1))
             pc += 4
             continue
         if (w & 0xff200c00) == 0x1e200c00 and ((w >> 22) & 3) in (0, 1):
             rm, cc, rn, rd = (w >> 16) & 31, (w >> 12) & 0xf, (w >> 5) & 31, w & 31
-            wr_f(rd, v[rn] if _wit_cond(cc, nzcv) else v[rm])
+            pick = rn if _wit_cond(cc, nzcv) else rm
+            wr_f(rd, v[pick], val_def=(dnzcv and is_fp_def(pick)))
             pc += 4
             continue
         if (w & 0x7f3f0000) in (0x1e380000, 0x1e390000, 0x1e780000, 0x1e790000):
@@ -1010,7 +1413,7 @@ def _wit_sim(code, calls, segs, ro_ranges, x0_args, d0_args, ptr_bufs, want, all
             if bad and want == 'float_int':
                 return ('float_int', step, pc, rd)
             val = 0 if fv != fv else max(lo, min(hi, int(fv)))
-            wr_r(rd, val, sf)
+            wr_r(rd, val, sf, val_def=is_fp_def(rn))
             pc += 4
             continue
         return None
@@ -1084,10 +1487,34 @@ def _wit_layout(sig, tup):
                 return None
             base = WIT_PTR + 0x10000 * i
             size = SIZE.get(t['ptr'], 8) if isinstance(t['ptr'], str) else 8
-            if 'count' in t and isinstance(t['count'], int):
+            if 'len' in t and isinstance(t['len'], int):
+                li = t['len']
+                if li >= len(args) or not isinstance(tup[li], int):
+                    return None
+                lv = _arg_int_val(tup[li], args[li])
+                if lv is None or lv > 64:
+                    return None
+                count = max(0, lv)
+            elif 'size' in t and isinstance(t['size'], dict):
+                sz_spec = t['size']
+                s_args = sz_spec.get('args', ())
+                vals = []
+                for li in s_args:
+                    if not isinstance(li, int) or li >= len(args) or not isinstance(tup[li], int):
+                        return None
+                    lv = _arg_int_val(tup[li], args[li])
+                    if lv is None:
+                        return None
+                    vals.append(lv)
+                want = sz_spec.get('mul', 1)
+                for lv in vals:
+                    want *= lv
+                want += sz_spec.get('add', 0)
+                if want > 64:
+                    return None
+                count = max(0, want)
+            elif 'count' in t and isinstance(t['count'], int):
                 count = t['count']
-            elif 'len' in t and isinstance(t['len'], int) and isinstance(tup[t['len']], int):
-                count = max(0, min(64, tup[t['len']]))
             else:
                 count = 1
             nbytes = count * size
@@ -1106,10 +1533,164 @@ def _wit_layout(sig, tup):
     return x0, d0, ptr_bufs, ', '.join(details), (1 << gp) - 1, (1 << fp) - 1
 
 
-def _wit_lean_src(thm_name, code, segs, ptr_bufs, x0, d0, kind, hit):
+def _wit_call_lean_helpers(with_masks=False):
+    s = (
+        'private inductive CallEv where\n'
+        '  | mallocOk (steps : Nat) (pc : BitVec 64) (cw : BitVec 32) (rpc : BitVec 64) (base : BitVec 64) (size : Nat)\n'
+        '  | mallocNull (steps : Nat) (pc : BitVec 64) (cw : BitVec 32) (rpc : BitVec 64)\n'
+        '  | callocOk (steps : Nat) (pc : BitVec 64) (cw : BitVec 32) (rpc : BitVec 64) (base : BitVec 64) (size : Nat)\n'
+        '  | freeCall (steps : Nat) (pc : BitVec 64) (cw : BitVec 32) (rpc : BitVec 64) (base : BitVec 64)\n'
+        '  | extQuiet (steps : Nat) (pc : BitVec 64) (cw : BitVec 32) (rpc : BitVec 64)\n'
+        '  | memsetCall (steps : Nat) (pc : BitVec 64) (cw : BitVec 32) (rpc : BitVec 64) (dst : BitVec 64) (val : Nat) (n : Nat)\n\n'
+        'private def afterCall (s : State) (rpc : BitVec 64) (ret0 : Option (BitVec 64)) : State :=\n'
+        '  { s with\n'
+        '    gprs := fun i =>\n'
+        '      if i.val == 0 then ret0.getD 0#64\n'
+        '      else if 19 ≤ i.val && i.val < 30 then s.gprs i\n'
+        '      else 0#64\n'
+        '    vregs := fun _ => 0#128\n'
+        '    nzcv := Nzcv.zero\n'
+        '    pc := rpc }\n\n'
+        'private def fillMem (m : BitVec 64 → Option (BitVec 8)) (dst v n : Nat) : BitVec 64 → Option (BitVec 8) :=\n'
+        '  fun a => if dst ≤ a.toNat ∧ a.toNat < dst + n then some (BitVec.ofNat 8 v) else m a\n\n'
+        'private def runCalls : List CallEv → State → Option State\n'
+        '  | [], s => some s\n'
+        '  | .mallocOk k cpc cw rpc base _ :: rest, s =>\n'
+        '    match runN k s with\n'
+        '    | some t => if t.pc == cpc && t.readU32 t.pc == some cw then runCalls rest (afterCall t rpc (some base)) else none\n'
+        '    | none => none\n'
+        '  | .mallocNull k cpc cw rpc :: rest, s =>\n'
+        '    match runN k s with\n'
+        '    | some t => if t.pc == cpc && t.readU32 t.pc == some cw then runCalls rest (afterCall t rpc (some 0#64)) else none\n'
+        '    | none => none\n'
+        '  | .callocOk k cpc cw rpc base _ :: rest, s =>\n'
+        '    match runN k s with\n'
+        '    | some t => if t.pc == cpc && t.readU32 t.pc == some cw then runCalls rest (afterCall t rpc (some base)) else none\n'
+        '    | none => none\n'
+        '  | .freeCall k cpc cw rpc base :: rest, s =>\n'
+        '    match runN k s with\n'
+        '    | some t => if t.pc == cpc && t.readU32 t.pc == some cw && gpr t 0 == base then runCalls rest (afterCall t rpc none) else none\n'
+        '    | none => none\n'
+        '  | .extQuiet k cpc cw rpc :: rest, s =>\n'
+        '    match runN k s with\n'
+        '    | some t => if t.pc == cpc && t.readU32 t.pc == some cw then runCalls rest (afterCall t rpc none) else none\n'
+        '    | none => none\n'
+        '  | .memsetCall k cpc cw rpc dst val n :: rest, s =>\n'
+        '    match runN k s with\n'
+        '    | some t =>\n'
+        '      if t.pc == cpc && t.readU32 t.pc == some cw && gpr t 0 == dst && gpr t 1 == BitVec.ofNat 64 val && gpr t 2 == BitVec.ofNat 64 n then\n'
+        '        runCalls rest (afterCall { t with mem := fillMem t.mem dst.toNat val n } rpc (some dst))\n'
+        '      else none\n'
+        '    | none => none\n\n'
+    )
+    if with_masks:
+        s += (
+            'private def markBits (m base size a len : Nat) : Nat :=\n'
+            '  if base ≤ a ∧ a < base + size then\n'
+            '    let lo := a - base\n'
+            '    let hi := min size (a + len - base)\n'
+            '    m ||| (((1 <<< (hi - lo)) - 1) <<< lo)\n'
+            '  else if a < base ∧ base < a + len then\n'
+            '    let hi := min size (a + len - base)\n'
+            '    m ||| ((1 <<< hi) - 1)\n'
+            '  else m\n\n'
+            'private def updMasks (bs : List (Nat × Nat × Nat)) (t : State) : List (Nat × Nat × Nat) :=\n'
+            '  (touches t).foldl (fun acc x =>\n'
+            '    if x.st then acc.map (fun b => (b.1, b.2.1, markBits b.2.2 b.1 b.2.1 x.a.toNat x.len))\n'
+            '    else acc) bs\n\n'
+            'private def runMasks : Nat → State → List (Nat × Nat × Nat) → Option (State × List (Nat × Nat × Nat))\n'
+            '  | 0, s, bs => some (s, bs)\n'
+            '  | n + 1, s, bs => (next1 s).bind (fun u => runMasks n u (updMasks bs s))\n\n'
+            'private def runCallsM : List CallEv → State → List (Nat × Nat × Nat) → Option (State × List (Nat × Nat × Nat))\n'
+            '  | [], s, bs => some (s, bs)\n'
+            '  | .mallocOk k cpc cw rpc base size :: rest, s, bs =>\n'
+            '    match runMasks k s bs with\n'
+            '    | some (t, bs\') =>\n'
+            '      if t.pc == cpc && t.readU32 t.pc == some cw then\n'
+            '        runCallsM rest (afterCall t rpc (some base)) (bs\' ++ [(base.toNat, size, 0)])\n'
+            '      else none\n'
+            '    | none => none\n'
+            '  | .callocOk k cpc cw rpc base size :: rest, s, bs =>\n'
+            '    match runMasks k s bs with\n'
+            '    | some (t, bs\') =>\n'
+            '      if t.pc == cpc && t.readU32 t.pc == some cw then\n'
+            '        runCallsM rest (afterCall t rpc (some base)) (bs\' ++ [(base.toNat, size, (1 <<< size) - 1)])\n'
+            '      else none\n'
+            '    | none => none\n'
+            '  | .freeCall k cpc cw rpc base :: rest, s, bs =>\n'
+            '    match runMasks k s bs with\n'
+            '    | some (t, bs\') =>\n'
+            '      if t.pc == cpc && t.readU32 t.pc == some cw && gpr t 0 == base then\n'
+            '        runCallsM rest (afterCall t rpc none) (bs\'.filter (fun b => b.1 != base.toNat))\n'
+            '      else none\n'
+            '    | none => none\n'
+            '  | .extQuiet k cpc cw rpc :: rest, s, bs =>\n'
+            '    match runMasks k s bs with\n'
+            '    | some (t, bs\') =>\n'
+            '      if t.pc == cpc && t.readU32 t.pc == some cw then runCallsM rest (afterCall t rpc none) bs\' else none\n'
+            '    | none => none\n'
+            '  | .memsetCall k cpc cw rpc dst val n :: rest, s, bs =>\n'
+            '    match runMasks k s bs with\n'
+            '    | some (t, bs\') =>\n'
+            '      if t.pc == cpc && t.readU32 t.pc == some cw && gpr t 0 == dst && gpr t 1 == BitVec.ofNat 64 val && gpr t 2 == BitVec.ofNat 64 n then\n'
+            '        let bs\'\' := bs\'.map (fun b => (b.1, b.2.1, markBits b.2.2 b.1 b.2.1 dst.toNat n))\n'
+            '        runCallsM rest (afterCall { t with mem := fillMem t.mem dst.toNat val n } rpc (some dst)) bs\'\'\n'
+            '      else none\n'
+            '    | none => none\n'
+            '  | .mallocNull k cpc cw rpc :: rest, s, bs =>\n'
+            '    match runMasks k s bs with\n'
+            '    | some (t, bs\') =>\n'
+            '      if t.pc == cpc && t.readU32 t.pc == some cw then runCallsM rest (afterCall t rpc (some 0#64)) bs\' else none\n'
+            '    | none => none\n\n'
+            'private def hasUnwritten (bs : List (Nat × Nat × Nat)) (t : State) : Bool :=\n'
+            '  (touches t).any (fun x =>\n'
+            '    !x.st && bs.any (fun b =>\n'
+            '      (List.range x.len).any (fun k =>\n'
+            '        let a := x.a.toNat + k\n'
+            '        decide (b.1 ≤ a ∧ a < b.1 + b.2.1) && !b.2.2.testBit (a - b.1))))\n\n'
+        )
+    return s
+
+
+def _fmt_call_evs(call_events, final_step):
+    items = []
+    prev = -1
+    for ev in call_events:
+        tag = ev[0]
+        k = ev[1] - prev - 1
+        prev = ev[1]
+        cpc, cw, rpc = ev[2], ev[3], ev[4]
+        if tag == 'malloc_ok':
+            items.append(f'.mallocOk {k} 0x{cpc:x}#64 0x{cw:x}#32 0x{rpc:x}#64 0x{ev[5]:x}#64 {ev[6]}')
+        elif tag == 'malloc_null':
+            items.append(f'.mallocNull {k} 0x{cpc:x}#64 0x{cw:x}#32 0x{rpc:x}#64')
+        elif tag == 'calloc_ok':
+            items.append(f'.callocOk {k} 0x{cpc:x}#64 0x{cw:x}#32 0x{rpc:x}#64 0x{ev[5]:x}#64 {ev[6]}')
+        elif tag == 'free':
+            items.append(f'.freeCall {k} 0x{cpc:x}#64 0x{cw:x}#32 0x{rpc:x}#64 0x{ev[5]:x}#64')
+        elif tag == 'ext_quiet':
+            items.append(f'.extQuiet {k} 0x{cpc:x}#64 0x{cw:x}#32 0x{rpc:x}#64')
+        elif tag == 'memset':
+            items.append(f'.memsetCall {k} 0x{cpc:x}#64 0x{cw:x}#32 0x{rpc:x}#64 0x{ev[5]:x}#64 {ev[6]} {ev[7]}')
+    tail_k = final_step - prev - 1
+    return '[' + ', '.join(items) + ']', tail_k
+
+
+def _heap_ranges_of(call_events):
+    out = []
+    for ev in call_events:
+        if ev[0] in ('malloc_ok', 'calloc_ok'):
+            out.append((ev[5], ev[6]))
+    return out
+
+
+def _wit_lean_src(thm_name, code, segs, ptr_bufs, x0, d0, kind, hit, extra_code=None, heap_ranges=None):
     def fmt_bytes(addr, bs):
         return ', '.join(f'(0x{addr + i:x}, 0x{b:02x})' for i, b in enumerate(bs))
     parts = [fmt_bytes(WIT_BASE, code)]
+    for base, body, _ in (extra_code or ()):
+        if body:
+            parts.append(fmt_bytes(base, body))
     for base, body in sorted(segs.items()):
         if body:
             parts.append(fmt_bytes(base, body))
@@ -1119,6 +1700,22 @@ def _wit_lean_src(thm_name, code, segs, ptr_bufs, x0, d0, kind, hit):
     all_bytes = ', '.join(p for p in parts if p)
     glist = ', '.join(f'({i}, 0x{v:x})' for i, v in enumerate(x0) if v)
     vlist = ', '.join(f'({i}, 0x{v:x})' for i, v in enumerate(d0) if v)
+    hlist = ', '.join(f'(0x{b:x}, {sz})' for b, sz in (heap_ranges or ()))
+    if heap_ranges:
+        mem_def = (
+            'private def witMem (bs : List (Nat × Nat)) (hs : List (Nat × Nat)) (a : BitVec 64) : Option (BitVec 8) :=\n'
+            f'  if 0x{WIT_SP - 0x4000:x} ≤ a.toNat ∧ a.toNat < 0x{WIT_SP:x} then some 0#8\n'
+            '  else if hs.any (fun h => decide (h.1 ≤ a.toNat ∧ a.toNat < h.1 + h.2)) then some 0#8\n'
+            '  else (bs.find? (fun p => p.1 == a.toNat)).map (fun p => BitVec.ofNat 8 p.2)\n\n'
+        )
+        mem_init = f'witMem [{all_bytes}] [{hlist}]'
+    else:
+        mem_def = (
+            'private def witMem (bs : List (Nat × Nat)) (a : BitVec 64) : Option (BitVec 8) :=\n'
+            f'  if 0x{WIT_SP - 0x4000:x} ≤ a.toNat ∧ a.toNat < 0x{WIT_SP:x} then some 0#8\n'
+            '  else (bs.find? (fun p => p.1 == a.toNat)).map (fun p => BitVec.ofNat 8 p.2)\n\n'
+        )
+        mem_init = f'witMem [{all_bytes}]'
     head = (
         'import A64Safe.UbDrop\n\n'
         'set_option autoImplicit false\n'
@@ -1126,10 +1723,8 @@ def _wit_lean_src(thm_name, code, segs, ptr_bufs, x0, d0, kind, hit):
         'set_option maxRecDepth 100000\n'
         'set_option maxHeartbeats 8000000\n\n'
         'open A64 A64Run A64Safe.Ub\n\n'
-        'private def witMem (bs : List (Nat × Nat)) (a : BitVec 64) : Option (BitVec 8) :=\n'
-        f'  if 0x{WIT_SP - 0x4000:x} ≤ a.toNat ∧ a.toNat < 0x{WIT_SP:x} then some 0#8\n'
-        '  else (bs.find? (fun p => p.1 == a.toNat)).map (fun p => BitVec.ofNat 8 p.2)\n\n'
-        'private def witGprs (rs : List (Nat × Nat)) (i : Fin 31) : BitVec 64 :=\n'
+        + mem_def
+        + 'private def witGprs (rs : List (Nat × Nat)) (i : Fin 31) : BitVec 64 :=\n'
         '  match rs.find? (fun p => p.1 == i.val) with\n'
         '  | some p => BitVec.ofNat 64 p.2\n'
         '  | none => 0#64\n\n'
@@ -1142,34 +1737,49 @@ def _wit_lean_src(thm_name, code, segs, ptr_bufs, x0, d0, kind, hit):
         f'    sp := 0x{WIT_SP:x}#64\n'
         f'    pc := 0x{WIT_BASE:x}#64\n'
         f'    nzcv := Nzcv.zero\n'
-        f'    mem := witMem [{all_bytes}]\n'
+        f'    mem := {mem_init}\n'
         f'    sysregs := fun _ => 0#64\n'
         f'    vregs := witVregs [{vlist}] }}\n\n'
     )
     if kind == 'brk':
-        _, step, pc, imm, bw, split = hit
-        if split is None:
+        if len(hit) == 9:
+            _, step, pc, imm, bw, _, _, _, call_events = hit
+            evs, tail_k = _fmt_call_evs(call_events, step)
             body = (
-                'private def witChk (k : Nat) (s0 : State) (pc : BitVec 64) (w : BitVec 32) : Bool :=\n'
-                '  match runN k s0 with\n'
-                '  | some t => t.pc == pc && t.readU32 t.pc == some w\n'
-                '  | none => false\n\n'
-                f'theorem {thm_name} : witChk {step} witS0 0x{pc:x}#64 0x{bw:x}#32 = true := by kernel_rfl\n'
-            )
-        else:
-            s1, cpc, cw, rpc = split
-            s2 = step - s1 - 1
-            body = (
-                'private def witChk (k1 k2 : Nat) (s0 : State) (cpc : BitVec 64) (cw : BitVec 32) (rpc pc : BitVec 64) (w : BitVec 32) : Bool :=\n'
-                '  match runN k1 s0 with\n'
-                '  | some t1 =>\n'
-                '    t1.pc == cpc && t1.readU32 t1.pc == some cw &&\n'
-                '    match runN k2 { t1 with gprs := fun i => if i.val == 0 then 0#64 else t1.gprs i, pc := rpc } with\n'
-                '    | some t2 => t2.pc == pc && t2.readU32 t2.pc == some w\n'
+                _wit_call_lean_helpers(with_masks=False)
+                + 'private def witChk (evs : List CallEv) (k : Nat) (s0 : State) (pc : BitVec 64) (w : BitVec 32) : Bool :=\n'
+                '  match runCalls evs s0 with\n'
+                '  | some s1 =>\n'
+                '    match runN k s1 with\n'
+                '    | some t => t.pc == pc && t.readU32 t.pc == some w\n'
                 '    | none => false\n'
                 '  | none => false\n\n'
-                f'theorem {thm_name} : witChk {s1} {s2} witS0 0x{cpc:x}#64 0x{cw:x}#32 0x{rpc:x}#64 0x{pc:x}#64 0x{bw:x}#32 = true := by kernel_rfl\n'
+                f'theorem {thm_name} : witChk {evs} {tail_k} witS0 0x{pc:x}#64 0x{bw:x}#32 = true := by kernel_rfl\n'
             )
+        else:
+            _, step, pc, imm, bw, split = hit
+            if split is None:
+                body = (
+                    'private def witChk (k : Nat) (s0 : State) (pc : BitVec 64) (w : BitVec 32) : Bool :=\n'
+                    '  match runN k s0 with\n'
+                    '  | some t => t.pc == pc && t.readU32 t.pc == some w\n'
+                    '  | none => false\n\n'
+                    f'theorem {thm_name} : witChk {step} witS0 0x{pc:x}#64 0x{bw:x}#32 = true := by kernel_rfl\n'
+                )
+            else:
+                s1, cpc, cw, rpc = split
+                s2 = step - s1 - 1
+                body = (
+                    'private def witChk (k1 k2 : Nat) (s0 : State) (cpc : BitVec 64) (cw : BitVec 32) (rpc pc : BitVec 64) (w : BitVec 32) : Bool :=\n'
+                    '  match runN k1 s0 with\n'
+                    '  | some t1 =>\n'
+                    '    t1.pc == cpc && t1.readU32 t1.pc == some cw &&\n'
+                    '    match runN k2 { t1 with gprs := fun i => if i.val == 0 then 0#64 else t1.gprs i, pc := rpc } with\n'
+                    '    | some t2 => t2.pc == pc && t2.readU32 t2.pc == some w\n'
+                    '    | none => false\n'
+                    '  | none => false\n\n'
+                    f'theorem {thm_name} : witChk {s1} {s2} witS0 0x{cpc:x}#64 0x{cw:x}#32 0x{rpc:x}#64 0x{pc:x}#64 0x{bw:x}#32 = true := by kernel_rfl\n'
+                )
     elif kind == 'const_write':
         _, step, pc, lo, hi, _ = hit
         body = (
@@ -1178,6 +1788,85 @@ def _wit_lean_src(thm_name, code, segs, ptr_bufs, x0, d0, kind, hit):
             '  | some t => t.pc == pc && (touches t).any (fun x => x.st && decide (lo ≤ x.a.toNat && x.a.toNat < hi))\n'
             '  | none => false\n\n'
             f'theorem {thm_name} : witChk {step} witS0 0x{pc:x}#64 0x{lo:x} 0x{hi:x} = true := by kernel_rfl\n'
+        )
+    elif kind == 'align':
+        _, step, pc, sz, addr = hit
+        body = (
+            'private def witChk (k : Nat) (s0 : State) (pc : BitVec 64) : Bool :=\n'
+            '  match runN k s0 with\n'
+            '  | some t => t.pc == pc && (touches t).any (fun x => decide (1 < x.n ∧ x.n ≤ 8 ∧ x.a.toNat % x.n ≠ 0))\n'
+            '  | none => false\n\n'
+            f'theorem {thm_name} : witChk {step} witS0 0x{pc:x}#64 = true := by kernel_rfl\n'
+        )
+    elif kind == 'freed_twice':
+        _, step, pc, cw, base, call_events = hit
+        evs, tail_k = _fmt_call_evs(call_events, step)
+        body = (
+            _wit_call_lean_helpers(with_masks=False)
+            + 'private def witChk (evs : List CallEv) (k : Nat) (s0 : State) (pc : BitVec 64) (cw : BitVec 32) (base : BitVec 64) : Bool :=\n'
+            '  match runCalls evs s0 with\n'
+            '  | some s1 =>\n'
+            '    match runN k s1 with\n'
+            '    | some t => t.pc == pc && t.readU32 t.pc == some cw && gpr t 0 == base\n'
+            '    | none => false\n'
+            '  | none => false\n\n'
+            f'theorem {thm_name} : witChk {evs} {tail_k} witS0 0x{pc:x}#64 0x{cw:x}#32 0x{base:x}#64 = true := by kernel_rfl\n'
+        )
+    elif kind == 'null':
+        _, step, pc, sz, addr, call_events = hit
+        evs, tail_k = _fmt_call_evs(call_events, step)
+        body = (
+            _wit_call_lean_helpers(with_masks=False)
+            + 'private def witChk (evs : List CallEv) (k : Nat) (s0 : State) (pc : BitVec 64) : Bool :=\n'
+            '  match runCalls evs s0 with\n'
+            '  | some s1 =>\n'
+            '    match runN k s1 with\n'
+            '    | some t => t.pc == pc && (touches t).any (fun x => x.a == 0#64)\n'
+            '    | none => false\n'
+            '  | none => false\n\n'
+            f'theorem {thm_name} : witChk {evs} {tail_k} witS0 0x{pc:x}#64 = true := by kernel_rfl\n'
+        )
+    elif kind == 'freed':
+        _, step, pc, sz, addr, base, bsize, call_events = hit
+        evs, tail_k = _fmt_call_evs(call_events, step)
+        body = (
+            _wit_call_lean_helpers(with_masks=False)
+            + 'private def witChk (evs : List CallEv) (k : Nat) (s0 : State) (pc : BitVec 64) (base bsize : Nat) : Bool :=\n'
+            '  match runCalls evs s0 with\n'
+            '  | some s1 =>\n'
+            '    match runN k s1 with\n'
+            '    | some t => t.pc == pc && (touches t).any (fun x => decide (x.a.toNat < base + bsize ∧ base < x.a.toNat + x.len))\n'
+            '    | none => false\n'
+            '  | none => false\n\n'
+            f'theorem {thm_name} : witChk {evs} {tail_k} witS0 0x{pc:x}#64 0x{base:x} {bsize} = true := by kernel_rfl\n'
+        )
+    elif kind == 'heap_unwritten':
+        _, step, pc, length, addr, base, bsize, wrmask, call_events = hit
+        evs, tail_k = _fmt_call_evs(call_events, step)
+        body = (
+            _wit_call_lean_helpers(with_masks=True)
+            + 'private def witChk (evs : List CallEv) (k : Nat) (s0 : State) (pc : BitVec 64) : Bool :=\n'
+            '  match runCallsM evs s0 [] with\n'
+            '  | some (s1, bs1) =>\n'
+            '    match runMasks k s1 bs1 with\n'
+            '    | some (t, bs) => t.pc == pc && hasUnwritten bs t\n'
+            '    | none => false\n'
+            '  | none => false\n\n'
+            f'theorem {thm_name} : witChk {evs} {tail_k} witS0 0x{pc:x}#64 = true := by kernel_rfl\n'
+        )
+    elif kind == 'falls':
+        _, step, pc, _, _, call_events = hit
+        evs, tail_k = _fmt_call_evs(call_events, step)
+        body = (
+            _wit_call_lean_helpers(with_masks=False)
+            + 'private def witChk (evs : List CallEv) (k : Nat) (s0 : State) (pc : BitVec 64) : Bool :=\n'
+            '  match runCalls evs s0 with\n'
+            '  | some s1 =>\n'
+            '    match runN k s1 with\n'
+            '    | some t => t.pc == pc\n'
+            '    | none => false\n'
+            '  | none => false\n\n'
+            f'theorem {thm_name} : witChk {evs} {tail_k} witS0 0x{pc:x}#64 = true := by kernel_rfl\n'
         )
     elif kind == 'float_int':
         _, step, pc, rd = hit
@@ -1217,35 +1906,550 @@ def _wit_lean_src(thm_name, code, segs, ptr_bufs, x0, d0, kind, hit):
     return head + body + f'\n#print axioms {thm_name}\n'
 
 
-def find_witness(obj, d, sig, want, allow_malloc_zero=False):
-    patched = _patch_func(obj, d)
+def _stack_lean_src(thm_name, code, frame, parity_reg, ops, lo, n_iters):
+    words = [struct.unpack_from('<I', code, i)[0] for i in range(0, len(code) - 3, 4)]
+    k = len(ops)
+    wlist = ', '.join(f'0x{w:x}#32' for w in words)
+    head = (
+        'import A64Safe.UbDrop\n\n'
+        'set_option autoImplicit false\n'
+        'set_option linter.unusedVariables false\n'
+        'set_option maxRecDepth 100000\n'
+        'set_option maxHeartbeats 8000000\n\n'
+        'open A64 A64Run A64Safe.Ub\n\n'
+        f'private def stackWords : List (BitVec 32) := [{wlist}]\n\n'
+        'private def imgOk (m : BitVec 64 → Option (BitVec 8)) : Prop :=\n'
+        f'  ∀ j w, stackWords[j]? = some w → wordAt m (pcOf 0x{WIT_BASE:x}#64 j) = some w\n\n'
+        'private def stkOk (lo hi : Nat) (m : BitVec 64 → Option (BitVec 8)) : Prop :=\n'
+        '  ∀ a : BitVec 64, lo ≤ a.toNat → a.toNat < hi → (m a).isSome = true\n\n'
+        f'private theorem writeByte_imgOk {{lo : Nat}} (hlo : 0x{WIT_BASE:x} + 4 * stackWords.length ≤ lo)\n'
+        '    {s : State} (hi : imgOk s.mem) {addr : BitVec 64} (ha : lo ≤ addr.toNat) (b : BitVec 8) :\n'
+        '    imgOk (s.writeByte addr b).mem := by\n'
+        '  intro j w hj\n'
+        '  have hlt : j < stackWords.length := (List.getElem?_eq_some_iff.mp hj).1\n'
+        '  have hw := hi j w hj\n'
+        f'  have hbyte (q : Nat) (hq : q < 4) : (pcOf 0x{WIT_BASE:x}#64 j + BitVec.ofNat 64 q) ≠ addr := by\n'
+        '    have := addr.isLt\n'
+        '    intro heq\n'
+        '    have := congrArg BitVec.toNat heq\n'
+        '    unfold pcOf at this\n'
+        '    simp only [BitVec.toNat_add, BitVec.toNat_ofNat] at this\n'
+        '    omega\n'
+        '  unfold wordAt State.readU32 at hw ⊢\n'
+        '  simp only [State.writeByte, bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hw ⊢\n'
+        '  obtain ⟨b0, e0, b1, e1, b2, e2, b3, e3, rfl⟩ := hw\n'
+        '  refine ⟨b0, ?_, b1, ?_, b2, ?_, b3, ?_, rfl⟩\n'
+        f'  · have h0 : pcOf 0x{WIT_BASE:x}#64 j ≠ addr := by simpa [BitVec.add_zero] using hbyte 0 (by omega)\n'
+        '    simpa [h0] using e0\n'
+        '  · simpa [hbyte 1 (by omega)] using e1\n'
+        '  · simpa [hbyte 2 (by omega)] using e2\n'
+        '  · simpa [hbyte 3 (by omega)] using e3\n\n'
+        'private theorem writeByte_stkOk {lo hi : Nat} {s : State} (hs : stkOk lo hi s.mem)\n'
+        '    (addr : BitVec 64) (b : BitVec 8) : stkOk lo hi (s.writeByte addr b).mem := by\n'
+        '  intro a h1 h2\n'
+        '  show (if a = addr then some b else s.mem a).isSome = true\n'
+        '  split\n'
+        '  · rfl\n'
+        '  · exact hs a h1 h2\n\n'
+        f'private theorem writeU32_imgOk {{lo : Nat}} (hlo : 0x{WIT_BASE:x} + 4 * stackWords.length ≤ lo)\n'
+        '    {s : State} (hi : imgOk s.mem) {addr : BitVec 64} (h1 : lo ≤ addr.toNat) (h2 : addr.toNat + 4 ≤ 2 ^ 64) (v : BitVec 32) :\n'
+        '    imgOk (s.writeU32 addr v).mem := by\n'
+        '  have ag (q : Nat) (hq : q < 4) : lo ≤ (addr + BitVec.ofNat 64 q).toNat := by\n'
+        '    rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega\n'
+        '  unfold State.writeU32\n'
+        '  exact writeByte_imgOk hlo (writeByte_imgOk hlo (writeByte_imgOk hlo (writeByte_imgOk hlo hi h1 _) (ag 1 (by omega)) _) (ag 2 (by omega)) _) (ag 3 (by omega)) _\n\n'
+        'private theorem writeU32_stkOk {lo hi : Nat} {s : State} (hs : stkOk lo hi s.mem) (addr : BitVec 64) (v : BitVec 32) :\n'
+        '    stkOk lo hi (s.writeU32 addr v).mem := by\n'
+        '  unfold State.writeU32\n'
+        '  exact writeByte_stkOk (writeByte_stkOk (writeByte_stkOk (writeByte_stkOk hs _ _) _ _) _ _) _ _\n\n'
+        f'private theorem writeU64_imgOk {{lo : Nat}} (hlo : 0x{WIT_BASE:x} + 4 * stackWords.length ≤ lo)\n'
+        '    {s : State} (hi : imgOk s.mem) {addr : BitVec 64} (h1 : lo ≤ addr.toNat) (h2 : addr.toNat + 8 ≤ 2 ^ 64) (v : BitVec 64) :\n'
+        '    imgOk (s.writeU64 addr v).mem := by\n'
+        '  have hm : lo ≤ (addr + 4#64).toNat ∧ (addr + 4#64).toNat + 4 ≤ 2 ^ 64 := by\n'
+        '    rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega\n'
+        '  unfold State.writeU64\n'
+        '  exact writeU32_imgOk hlo (writeU32_imgOk hlo hi h1 (by omega) _) hm.1 hm.2 _\n\n'
+        'private theorem writeU64_stkOk {lo hi : Nat} {s : State} (hs : stkOk lo hi s.mem) (addr : BitVec 64) (v : BitVec 64) :\n'
+        '    stkOk lo hi (s.writeU64 addr v).mem := by\n'
+        '  unfold State.writeU64\n'
+        '  exact writeU32_stkOk (writeU32_stkOk hs _ _) _ _\n\n'
+        'private theorem checkMapped_stkOk {lo hi : Nat} {s : State} (hs : stkOk lo hi s.mem)\n'
+        '    (addr : BitVec 64) (n : Nat) (h1 : lo ≤ addr.toNat) (h2 : addr.toNat + n ≤ hi) (h3 : hi ≤ 2 ^ 64) :\n'
+        '    checkMapped s addr n = true := by\n'
+        '  induction n generalizing addr with\n'
+        '  | zero => rfl\n'
+        '  | succ n ih =>\n'
+        '    unfold checkMapped\n'
+        '    rw [Bool.and_eq_true]\n'
+        '    refine ⟨hs addr h1 (by omega), ih (addr + 1#64) ?_ ?_⟩\n'
+        '    · rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega\n'
+        '    · rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega\n\n'
+        'private theorem add_odd (wd : Width) (a b : BitVec 64) (ha : a.toNat % 2 = 1) (hb : b.toNat % 2 = 0) :\n'
+        '    (evalAddSub .add wd a b).1.toNat % 2 = 1 := by\n'
+        '  have := a.isLt; have := b.isLt\n'
+        '  cases wd <;> simp only [evalAddSub, addWithCarry, BitVec.toNat_setWidth, BitVec.toNat_ofNat] <;> omega\n\n'
+        'private theorem sub_odd (wd : Width) (a b : BitVec 64) (ha : a.toNat % 2 = 1) (hb : b.toNat % 2 = 0) :\n'
+        '    (evalAddSub .sub wd a b).1.toNat % 2 = 1 := by\n'
+        '  have := a.isLt; have := b.isLt\n'
+        '  cases wd <;> simp only [evalAddSub, addWithCarry, BitVec.toNat_setWidth, BitVec.toNat_ofNat, BitVec.toNat_not] <;> omega\n\n'
+        'private theorem readGpr_odd {s : State} {r : Reg} (wd : Width) (hr : r.toNat < 31) (h : (gpr s r.toNat).toNat % 2 = 1) :\n'
+        '    (s.readGpr r wd).toNat % 2 = 1 := by\n'
+        '  unfold gpr at h; rw [dif_pos hr] at h\n'
+        '  unfold State.readGpr; rw [dif_pos hr]\n'
+        '  cases wd <;> simp only [State.maskWidth, BitVec.toNat_setWidth] <;> omega\n\n'
+        'private theorem readGpr_ne_zero {s : State} {r : Reg} (wd : Width) (hr : r.toNat < 31) (h : (gpr s r.toNat).toNat % 2 = 1) :\n'
+        '    (s.readGpr r wd == 0#64) = false := by\n'
+        '  have h1 := readGpr_odd wd hr h\n'
+        '  rw [beq_eq_false_iff_ne]\n'
+        '  intro heq; rw [heq] at h1; simp at h1\n\n'
+        'private theorem writeGpr_self {s : State} {r : Reg} (wd : Width) (hr : r.toNat < 31) (v : BitVec 64) :\n'
+        '    gpr (s.writeGpr r wd v) r.toNat = State.maskWidth wd v := by\n'
+        '  unfold gpr State.writeGpr\n'
+        '  rw [if_pos hr, dif_pos hr]\n'
+        '  simp only [ite_true]\n\n'
+        'private theorem writeGpr_other {s : State} {rd : Reg} {r : Nat} (wd : Width) (h : r ≠ rd.toNat) (v : BitVec 64) :\n'
+        '    gpr (s.writeGpr rd wd v) r = gpr s r := by\n'
+        '  unfold gpr State.writeGpr\n'
+        '  split\n'
+        '  · by_cases hr : r < 31 <;> simp [hr, h]\n'
+        '  · rfl\n\n'
+        'private theorem evalPairAddr_pre_sp (s : State) (imm7 : BitVec 7) (h : isAligned s.sp 16 = true) :\n'
+        '    evalPairAddr s .x (.preIdx Reg.sp imm7) = .ok (s.sp + (imm7.signExtend 64 <<< 3), some (Reg.sp, s.sp + (imm7.signExtend 64 <<< 3))) := by\n'
+        '  simp [evalPairAddr, State.readGprSp, Reg.sp, State.maskWidth, h]\n\n'
+        'private theorem evalPairAddr_off_sp (s : State) (imm7 : BitVec 7) (h : isAligned s.sp 16 = true) :\n'
+        '    evalPairAddr s .x (.off Reg.sp imm7) = .ok (s.sp + (imm7.signExtend 64 <<< 3), none) := by\n'
+        '  simp [evalPairAddr, State.readGprSp, Reg.sp, State.maskWidth, h]\n\n'
+        'private theorem mov_reg_exec (s : State) (w : BitVec 32) (wd : Width) (rd rm : Reg) :\n'
+        '    execInstr s w (.logicReg .orr wd rd Reg.zr rm .lsl 0#6) = .next (advance (s.writeGpr rd wd (s.readGpr rm wd))) := by\n'
+        '  cases wd <;> simp [execInstr, evalLogic, LogicOp.setsFlags, applyShift, State.readGpr, Reg.zr, State.maskWidth, BitVec.setWidth_setWidth_of_le]\n\n'
+        f'private theorem hlo_ok : 0x{WIT_BASE:x} + 4 * stackWords.length ≤ 0x{lo:x} := by decide\n\n'
+    )
+    # Build per-step invariant assertions for `step_iter`
+    lines = [
+        f'private theorem step_iter (s0 : State)',
+        f'    (hpc0 : s0.pc = pcOf 0x{WIT_BASE:x}#64 0)',
+        f'    (himg0 : imgOk s0.mem)',
+        f'    (hstk0 : stkOk 0x{lo:x} 0x{WIT_SP:x} s0.mem)',
+        f'    (hodd0 : (gpr s0 {parity_reg}).toNat % 2 = 1)',
+        f'    (hsp16 : s0.sp.toNat % 16 = 0)',
+        f'    (hlo0 : 0x{lo:x} + {frame} ≤ s0.sp.toNat)',
+        f'    (hhi0 : s0.sp.toNat ≤ 0x{WIT_SP:x}) :',
+        f'    ∃ s\', runN {k} s0 = some s\' ∧',
+        f'      s\'.pc = pcOf 0x{WIT_BASE:x}#64 0 ∧',
+        f'      s\'.sp = s0.sp - 0x{frame:x}#64 ∧',
+        f'      imgOk s\'.mem ∧',
+        f'      stkOk 0x{lo:x} 0x{WIT_SP:x} s\'.mem ∧',
+        f'      (gpr s\' {parity_reg}).toNat % 2 = 1 := by',
+    ]
+    odd_var = {parity_reg: 'hodd0'}
+    sp_off = 0
+    for idx, op in enumerate(ops):
+        kind_op = op[0]
+        w = op[1]
+        sv = f's{idx}'
+        nv = f's{idx + 1}'
+        sp_eq = f'hsp{idx}'
+        if idx == 0:
+            lines.append(f'  have hsp0 : s0.sp = s0.sp - 0x0#64 := by simp')
+        lines.append(f'  have hrw{idx} : {sv}.readU32 {sv}.pc = some 0x{w:x}#32 := by rw [hpc{idx}]; exact himg{idx} {idx} 0x{w:x}#32 (by rfl)')
+        lines.append(f'  have ha{idx} : {sv}.pc.toNat % 4 = 0 := by rw [hpc{idx}]; exact pc_aligned (by decide) {idx}')
+        if kind_op == 'stp_pre':
+            _, _, r1, r2, imm7, d = op
+            new_off = sp_off + d
+            lines.append(f'  have hdec{idx} : decode 0x{w:x}#32 = some (.stp .x {r1}#5 {r2}#5 (.preIdx Reg.sp {imm7}#7)) := by kernel_rfl')
+            lines.append(f'  have hspn{idx} : {sv}.sp.toNat = s0.sp.toNat - 0x{sp_off:x} := by rw [hsp{idx}, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega')
+            lines.append(f'  have heff{idx} : {sv}.sp + ({imm7}#7).signExtend 64 <<< 3 = s0.sp - 0x{new_off:x}#64 := by')
+            lines.append(f'    have himm : ({imm7}#7).signExtend 64 <<< 3 = BitVec.ofNat 64 (2 ^ 64 - 0x{d:x}) := by rfl')
+            lines.append(f'    rw [himm, hsp{idx}]; apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega')
+            lines.append(f'  have hal{idx} : isAligned {sv}.sp 16 = true := by unfold isAligned; rw [beq_iff_eq]; omega')
+            lines.append(f'  have heva{idx} : evalPairAddr {sv} .x (.preIdx Reg.sp {imm7}#7) = .ok (s0.sp - 0x{new_off:x}#64, some (Reg.sp, s0.sp - 0x{new_off:x}#64)) := by')
+            lines.append(f'    rw [evalPairAddr_pre_sp {sv} {imm7}#7 hal{idx}, heff{idx}]')
+            lines.append(f'  have hefn{idx} : (s0.sp - 0x{new_off:x}#64).toNat = s0.sp.toNat - 0x{new_off:x} := by rw [BitVec.toNat_sub, BitVec.toNat_ofNat]; omega')
+            lines.append(f'  have hm1_{idx} : checkMapped {sv} (s0.sp - 0x{new_off:x}#64) 8 = true := checkMapped_stkOk hstk{idx} _ 8 (by omega) (by omega) (by decide)')
+            lines.append(f'  have hm2_{idx} : checkMapped {sv} ((s0.sp - 0x{new_off:x}#64) + 8#64) 8 = true := checkMapped_stkOk hstk{idx} _ 8 (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by decide)')
+            lines.append(f'  let {nv} : State := advance (writeMem (writeMem (applyWb {sv} (some (Reg.sp, s0.sp - 0x{new_off:x}#64))) .x (s0.sp - 0x{new_off:x}#64) ({sv}.readGpr {r1}#5 .x)) .x ((s0.sp - 0x{new_off:x}#64) + 8#64) ({sv}.readGpr {r2}#5 .x))')
+            lines.append(f'  have hrun{idx} : runN 1 {sv} = some {nv} := one ((next1_word ha{idx} hrw{idx} hdec{idx}).trans (stp_exec heva{idx} rfl rfl hm1_{idx} hm2_{idx} _))')
+            lines.append(f'  have hpc{idx + 1} : {nv}.pc = pcOf 0x{WIT_BASE:x}#64 {idx + 1} := by show {sv}.pc + 4#64 = _; rw [hpc{idx}, pc_next]')
+            lines.append(f'  have hsp{idx + 1} : {nv}.sp = s0.sp - 0x{new_off:x}#64 := rfl')
+            lines.append(f'  have himg{idx + 1} : imgOk {nv}.mem := writeU64_imgOk hlo_ok (writeU64_imgOk hlo_ok himg{idx} (by omega) (by omega) _) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) _')
+            lines.append(f'  have hstk{idx + 1} : stkOk 0x{lo:x} 0x{WIT_SP:x} {nv}.mem := writeU64_stkOk (writeU64_stkOk hstk{idx} _ _) _ _')
+            for reg_k, hv in list(odd_var.items()):
+                lines.append(f'  have hodd_{idx + 1}_{reg_k} : (gpr {nv} {reg_k}).toNat % 2 = 1 := {hv}')
+                odd_var[reg_k] = f'hodd_{idx + 1}_{reg_k}'
+            sp_off = new_off
+        elif kind_op == 'stp_off':
+            _, _, r1, r2, imm7, off = op
+            lines.append(f'  have hdec{idx} : decode 0x{w:x}#32 = some (.stp .x {r1}#5 {r2}#5 (.off Reg.sp {imm7}#7)) := by kernel_rfl')
+            lines.append(f'  have hspn{idx} : {sv}.sp.toNat = s0.sp.toNat - 0x{sp_off:x} := by rw [hsp{idx}, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega')
+            lines.append(f'  have heff{idx} : {sv}.sp + ({imm7}#7).signExtend 64 <<< 3 = s0.sp - 0x{sp_off - off:x}#64 := by')
+            lines.append(f'    have himm : ({imm7}#7).signExtend 64 <<< 3 = 0x{off:x}#64 := by rfl')
+            lines.append(f'    rw [himm, hsp{idx}]; apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega')
+            lines.append(f'  have hal{idx} : isAligned {sv}.sp 16 = true := by unfold isAligned; rw [beq_iff_eq]; omega')
+            lines.append(f'  have heva{idx} : evalPairAddr {sv} .x (.off Reg.sp {imm7}#7) = .ok (s0.sp - 0x{sp_off - off:x}#64, none) := by')
+            lines.append(f'    rw [evalPairAddr_off_sp {sv} {imm7}#7 hal{idx}, heff{idx}]')
+            lines.append(f'  have hefn{idx} : (s0.sp - 0x{sp_off - off:x}#64).toNat = s0.sp.toNat - 0x{sp_off - off:x} := by rw [BitVec.toNat_sub, BitVec.toNat_ofNat]; omega')
+            lines.append(f'  have hm1_{idx} : checkMapped {sv} (s0.sp - 0x{sp_off - off:x}#64) 8 = true := checkMapped_stkOk hstk{idx} _ 8 (by omega) (by omega) (by decide)')
+            lines.append(f'  have hm2_{idx} : checkMapped {sv} ((s0.sp - 0x{sp_off - off:x}#64) + 8#64) 8 = true := checkMapped_stkOk hstk{idx} _ 8 (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by decide)')
+            lines.append(f'  let {nv} : State := advance (writeMem (writeMem {sv} .x (s0.sp - 0x{sp_off - off:x}#64) ({sv}.readGpr {r1}#5 .x)) .x ((s0.sp - 0x{sp_off - off:x}#64) + 8#64) ({sv}.readGpr {r2}#5 .x))')
+            lines.append(f'  have hrun{idx} : runN 1 {sv} = some {nv} := one ((next1_word ha{idx} hrw{idx} hdec{idx}).trans (stp_exec heva{idx} rfl rfl hm1_{idx} hm2_{idx} _))')
+            lines.append(f'  have hpc{idx + 1} : {nv}.pc = pcOf 0x{WIT_BASE:x}#64 {idx + 1} := by show {sv}.pc + 4#64 = _; rw [hpc{idx}, pc_next]')
+            lines.append(f'  have hsp{idx + 1} : {nv}.sp = s0.sp - 0x{sp_off:x}#64 := hsp{idx}')
+            lines.append(f'  have himg{idx + 1} : imgOk {nv}.mem := writeU64_imgOk hlo_ok (writeU64_imgOk hlo_ok himg{idx} (by omega) (by omega) _) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) _')
+            lines.append(f'  have hstk{idx + 1} : stkOk 0x{lo:x} 0x{WIT_SP:x} {nv}.mem := writeU64_stkOk (writeU64_stkOk hstk{idx} _ _) _ _')
+            for reg_k, hv in list(odd_var.items()):
+                lines.append(f'  have hodd_{idx + 1}_{reg_k} : (gpr {nv} {reg_k}).toNat % 2 = 1 := {hv}')
+                odd_var[reg_k] = f'hodd_{idx + 1}_{reg_k}'
+        elif kind_op == 'sub_sp':
+            _, _, imm12 = op
+            new_off = sp_off + imm12
+            lines.append(f'  have hdec{idx} : decode 0x{w:x}#32 = some (.addSubImm .sub .x Reg.sp Reg.sp 0x{imm12:x}#12 false) := by kernel_rfl')
+            lines.append(f'  let {nv} : State := advance ({sv}.writeGprSp Reg.sp .x (evalAddSub .sub .x ({sv}.readGprSp Reg.sp .x) (0x{imm12:x}#12 : BitVec 12).setWidth 64).1)')
+            lines.append(f'  have hrun{idx} : runN 1 {sv} = some {nv} := one ((next1_word ha{idx} hrw{idx} hdec{idx}).trans (by rfl))')
+            lines.append(f'  have hpc{idx + 1} : {nv}.pc = pcOf 0x{WIT_BASE:x}#64 {idx + 1} := by show {sv}.pc + 4#64 = _; rw [hpc{idx}, pc_next]')
+            lines.append(f'  have hsp{idx + 1} : {nv}.sp = s0.sp - 0x{new_off:x}#64 := by')
+            lines.append(f'    show (evalAddSub .sub .x {sv}.sp 0x{imm12:x}#64).1 = s0.sp - 0x{new_off:x}#64')
+            lines.append(f'    rw [hsp{idx}]; apply BitVec.eq_of_toNat_eq; simp only [evalAddSub, addWithCarry, BitVec.toNat_ofNat, BitVec.toNat_sub, BitVec.toNat_not]; omega')
+            lines.append(f'  have himg{idx + 1} : imgOk {nv}.mem := himg{idx}')
+            lines.append(f'  have hstk{idx + 1} : stkOk 0x{lo:x} 0x{WIT_SP:x} {nv}.mem := hstk{idx}')
+            for reg_k, hv in list(odd_var.items()):
+                lines.append(f'  have hodd_{idx + 1}_{reg_k} : (gpr {nv} {reg_k}).toNat % 2 = 1 := {hv}')
+                odd_var[reg_k] = f'hodd_{idx + 1}_{reg_k}'
+            sp_off = new_off
+        elif kind_op == 'addsub_imm':
+            _, _, is_sub, is_x, rd, rn, imm12 = op
+            op_s = '.sub' if is_sub else '.add'
+            wd_s = '.x' if is_x else '.w'
+            lem = 'sub_odd' if is_sub else 'add_odd'
+            lines.append(f'  have hdec{idx} : decode 0x{w:x}#32 = some (.addSubImm {op_s} {wd_s} {rd}#5 {rn}#5 0x{imm12:x}#12 false) := by kernel_rfl')
+            lines.append(f'  let {nv} : State := advance ({sv}.writeGprSp {rd}#5 {wd_s} (evalAddSub {op_s} {wd_s} ({sv}.readGprSp {rn}#5 {wd_s}) (0x{imm12:x}#12 : BitVec 12).setWidth 64).1)')
+            lines.append(f'  have hrun{idx} : runN 1 {sv} = some {nv} := one ((next1_word ha{idx} hrw{idx} hdec{idx}).trans (by rfl))')
+            lines.append(f'  have hpc{idx + 1} : {nv}.pc = pcOf 0x{WIT_BASE:x}#64 {idx + 1} := by show {sv}.pc + 4#64 = _; rw [hpc{idx}, pc_next]')
+            lines.append(f'  have hsp{idx + 1} : {nv}.sp = s0.sp - 0x{sp_off:x}#64 := by')
+            lines.append(f'    show (if ({rd}#5 : Reg).toNat < 31 then _ else _).sp = _; rw [if_pos (by decide)]; exact hsp{idx}')
+            lines.append(f'  have himg{idx + 1} : imgOk {nv}.mem := by show imgOk (if ({rd}#5 : Reg).toNat < 31 then _ else _).mem; rw [if_pos (by decide)]; exact himg{idx}')
+            lines.append(f'  have hstk{idx + 1} : stkOk 0x{lo:x} 0x{WIT_SP:x} {nv}.mem := by show stkOk _ _ (if ({rd}#5 : Reg).toNat < 31 then _ else _).mem; rw [if_pos (by decide)]; exact hstk{idx}')
+            new_odd = {}
+            for reg_k, hv in list(odd_var.items()):
+                if reg_k != rd:
+                    lines.append(f'  have hodd_{idx + 1}_{reg_k} : (gpr {nv} {reg_k}).toNat % 2 = 1 := by')
+                    lines.append(f'    have hge : gpr {nv} {reg_k} = gpr {sv} {reg_k} := by')
+                    lines.append(f'      show gpr ({sv}.writeGprSp {rd}#5 {wd_s} _) {reg_k} = _')
+                    lines.append(f'      rw [show {sv}.writeGprSp {rd}#5 {wd_s} _ = {sv}.writeGpr {rd}#5 {wd_s} _ by unfold State.writeGprSp State.writeGpr; rw [if_pos (by decide), if_pos (by decide)]]')
+                    lines.append(f'      exact writeGpr_other {wd_s} (by decide) _')
+                    lines.append(f'    rw [hge]; exact {hv}')
+                    new_odd[reg_k] = f'hodd_{idx + 1}_{reg_k}'
+            if rn in odd_var and imm12 % 2 == 0 and rd != 31:
+                lines.append(f'  have hodd_{idx + 1}_{rd} : (gpr {nv} {rd}).toNat % 2 = 1 := by')
+                lines.append(f'    have hge : gpr {nv} {rd} = State.maskWidth {wd_s} (evalAddSub {op_s} {wd_s} ({sv}.readGpr {rn}#5 {wd_s}) 0x{imm12:x}#64).1 := by')
+                lines.append(f'      show gpr ({sv}.writeGprSp {rd}#5 {wd_s} _) {rd} = _')
+                lines.append(f'      rw [show {sv}.writeGprSp {rd}#5 {wd_s} _ = {sv}.writeGpr {rd}#5 {wd_s} _ by unfold State.writeGprSp State.writeGpr; rw [if_pos (by decide), if_pos (by decide)]]')
+                lines.append(f'      rw [writeGpr_self {wd_s} (by decide) _]; rfl')
+                lines.append(f'    rw [hge]')
+                lines.append(f'    have hbase := {lem} {wd_s} ({sv}.readGpr {rn}#5 {wd_s}) 0x{imm12:x}#64 (readGpr_odd {wd_s} (by decide) {odd_var[rn]}) (by decide)')
+                lines.append(f'    simp only [State.maskWidth, BitVec.toNat_setWidth]; omega')
+                new_odd[rd] = f'hodd_{idx + 1}_{rd}'
+            odd_var = new_odd
+        elif kind_op == 'addsub_reg':
+            _, _, is_sub, is_x, rd, rn, rm, sh_name, imm6 = op
+            op_s = '.sub' if is_sub else '.add'
+            wd_s = '.x' if is_x else '.w'
+            lines.append(f'  have hdec{idx} : decode 0x{w:x}#32 = some (.addSubReg {op_s} {wd_s} {rd}#5 {rn}#5 {rm}#5 .{sh_name} {imm6}#6) := by kernel_rfl')
+            lines.append(f'  let {nv} : State := advance ({sv}.writeGpr {rd}#5 {wd_s} (evalAddSub {op_s} {wd_s} ({sv}.readGpr {rn}#5 {wd_s}) (applyShift {wd_s} .{sh_name} ({sv}.readGpr {rm}#5 {wd_s}) {imm6})).1)')
+            lines.append(f'  have hrun{idx} : runN 1 {sv} = some {nv} := one ((next1_word ha{idx} hrw{idx} hdec{idx}).trans (by rfl))')
+            lines.append(f'  have hpc{idx + 1} : {nv}.pc = pcOf 0x{WIT_BASE:x}#64 {idx + 1} := by show ({sv}.writeGpr {rd}#5 {wd_s} _).pc + 4#64 = _; rw [(by unfold State.writeGpr; rw [if_pos (by decide)] : ({sv}.writeGpr {rd}#5 {wd_s} _).pc = {sv}.pc), hpc{idx}, pc_next]')
+            lines.append(f'  have hsp{idx + 1} : {nv}.sp = s0.sp - 0x{sp_off:x}#64 := by show ({sv}.writeGpr {rd}#5 {wd_s} _).sp = _; unfold State.writeGpr; rw [if_pos (by decide)]; exact hsp{idx}')
+            lines.append(f'  have himg{idx + 1} : imgOk {nv}.mem := by show imgOk ({sv}.writeGpr {rd}#5 {wd_s} _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact himg{idx}')
+            lines.append(f'  have hstk{idx + 1} : stkOk 0x{lo:x} 0x{WIT_SP:x} {nv}.mem := by show stkOk _ _ ({sv}.writeGpr {rd}#5 {wd_s} _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact hstk{idx}')
+            new_odd = {}
+            for reg_k, hv in list(odd_var.items()):
+                if reg_k != rd:
+                    lines.append(f'  have hodd_{idx + 1}_{reg_k} : (gpr {nv} {reg_k}).toNat % 2 = 1 := by rw [show gpr {nv} {reg_k} = gpr {sv} {reg_k} from writeGpr_other {wd_s} (by decide) _]; exact {hv}')
+                    new_odd[reg_k] = f'hodd_{idx + 1}_{reg_k}'
+            odd_var = new_odd
+        elif kind_op == 'mov_reg':
+            _, _, is_x, rd, rm = op
+            wd_s = '.x' if is_x else '.w'
+            lines.append(f'  have hdec{idx} : decode 0x{w:x}#32 = some (.logicReg .orr {wd_s} {rd}#5 Reg.zr {rm}#5 .lsl 0#6) := by kernel_rfl')
+            lines.append(f'  let {nv} : State := advance ({sv}.writeGpr {rd}#5 {wd_s} ({sv}.readGpr {rm}#5 {wd_s}))')
+            lines.append(f'  have hrun{idx} : runN 1 {sv} = some {nv} := one ((next1_word ha{idx} hrw{idx} hdec{idx}).trans (mov_reg_exec {sv} _ {wd_s} {rd}#5 {rm}#5))')
+            lines.append(f'  have hpc{idx + 1} : {nv}.pc = pcOf 0x{WIT_BASE:x}#64 {idx + 1} := by show ({sv}.writeGpr {rd}#5 {wd_s} _).pc + 4#64 = _; rw [(by unfold State.writeGpr; rw [if_pos (by decide)] : ({sv}.writeGpr {rd}#5 {wd_s} _).pc = {sv}.pc), hpc{idx}, pc_next]')
+            lines.append(f'  have hsp{idx + 1} : {nv}.sp = s0.sp - 0x{sp_off:x}#64 := by show ({sv}.writeGpr {rd}#5 {wd_s} _).sp = _; unfold State.writeGpr; rw [if_pos (by decide)]; exact hsp{idx}')
+            lines.append(f'  have himg{idx + 1} : imgOk {nv}.mem := by show imgOk ({sv}.writeGpr {rd}#5 {wd_s} _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact himg{idx}')
+            lines.append(f'  have hstk{idx + 1} : stkOk 0x{lo:x} 0x{WIT_SP:x} {nv}.mem := by show stkOk _ _ ({sv}.writeGpr {rd}#5 {wd_s} _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact hstk{idx}')
+            new_odd = {}
+            for reg_k, hv in list(odd_var.items()):
+                if reg_k != rd:
+                    lines.append(f'  have hodd_{idx + 1}_{reg_k} : (gpr {nv} {reg_k}).toNat % 2 = 1 := by rw [show gpr {nv} {reg_k} = gpr {sv} {reg_k} from writeGpr_other {wd_s} (by decide) _]; exact {hv}')
+                    new_odd[reg_k] = f'hodd_{idx + 1}_{reg_k}'
+            if rm in odd_var and rd != 31:
+                lines.append(f'  have hodd_{idx + 1}_{rd} : (gpr {nv} {rd}).toNat % 2 = 1 := by')
+                lines.append(f'    have hge : gpr {nv} {rd} = State.maskWidth {wd_s} ({sv}.readGpr {rm}#5 {wd_s}) := writeGpr_self {wd_s} (by decide) _')
+                lines.append(f'    rw [hge]; have := readGpr_odd {wd_s} (by decide) {odd_var[rm]}')
+                lines.append(f'    simp only [State.maskWidth, BitVec.toNat_setWidth]; omega')
+                new_odd[rd] = f'hodd_{idx + 1}_{rd}'
+            odd_var = new_odd
+        elif kind_op == 'cbz_odd':
+            _, _, is_x, rt, imm19 = op
+            wd_s = '.x' if is_x else '.w'
+            lines.append(f'  have hdec{idx} : decode 0x{w:x}#32 = some (.cbz {wd_s} {rt}#5 0x{imm19:x}#19) := by kernel_rfl')
+            lines.append(f'  let {nv} : State := advance {sv}')
+            lines.append(f'  have hnz{idx} : ({sv}.readGpr {rt}#5 {wd_s} == 0#64) = false := readGpr_ne_zero {wd_s} (by decide) {odd_var[rt]}')
+            lines.append(f'  have hrun{idx} : runN 1 {sv} = some {nv} := one ((next1_word ha{idx} hrw{idx} hdec{idx}).trans (by simp only [execInstr, hnz{idx}, Bool.false_eq_true, ite_false]))')
+            lines.append(f'  have hpc{idx + 1} : {nv}.pc = pcOf 0x{WIT_BASE:x}#64 {idx + 1} := by show {sv}.pc + 4#64 = _; rw [hpc{idx}, pc_next]')
+            lines.append(f'  have hsp{idx + 1} : {nv}.sp = s0.sp - 0x{sp_off:x}#64 := hsp{idx}')
+            lines.append(f'  have himg{idx + 1} : imgOk {nv}.mem := himg{idx}')
+            lines.append(f'  have hstk{idx + 1} : stkOk 0x{lo:x} 0x{WIT_SP:x} {nv}.mem := hstk{idx}')
+            for reg_k, hv in list(odd_var.items()):
+                lines.append(f'  have hodd_{idx + 1}_{reg_k} : (gpr {nv} {reg_k}).toNat % 2 = 1 := {hv}')
+                odd_var[reg_k] = f'hodd_{idx + 1}_{reg_k}'
+        elif kind_op == 'bl_self':
+            _, _, imm26 = op
+            lines.append(f'  have hdec{idx} : decode 0x{w:x}#32 = some (.bl 0x{imm26:x}#26) := by kernel_rfl')
+            lines.append(f'  let {nv} : State := ({sv}.writeGpr Reg.lr .x ({sv}.pc + 4#64)).setPc ({sv}.pc + ((0x{imm26:x}#26 : BitVec 26).signExtend 64 <<< 2))')
+            lines.append(f'  have hrun{idx} : runN 1 {sv} = some {nv} := one ((next1_word ha{idx} hrw{idx} hdec{idx}).trans rfl)')
+            lines.append(f'  have hpc{idx + 1} : {nv}.pc = pcOf 0x{WIT_BASE:x}#64 0 := by show {sv}.pc + _ = _; rw [hpc{idx}]; rfl')
+            lines.append(f'  have hsp{idx + 1} : {nv}.sp = s0.sp - 0x{frame:x}#64 := by show ({sv}.writeGpr Reg.lr .x _).sp = _; unfold State.writeGpr; rw [if_pos (by decide)]; exact hsp{idx}')
+            lines.append(f'  have himg{idx + 1} : imgOk {nv}.mem := by show imgOk ({sv}.writeGpr Reg.lr .x _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact himg{idx}')
+            lines.append(f'  have hstk{idx + 1} : stkOk 0x{lo:x} 0x{WIT_SP:x} {nv}.mem := by show stkOk _ _ ({sv}.writeGpr Reg.lr .x _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact hstk{idx}')
+            lines.append(f'  have hodd_{idx + 1}_{parity_reg} : (gpr {nv} {parity_reg}).toNat % 2 = 1 := by rw [show gpr {nv} {parity_reg} = gpr {sv} {parity_reg} from writeGpr_other .x (by decide) _]; exact {odd_var[parity_reg]}')
+    lines.append(f'  refine ⟨s{k}, ?_, hpc{k}, hsp{k}, himg{k}, hstk{k}, hodd_{k}_{parity_reg}⟩')
+    chain = ''
+    for idx in range(k):
+        chain += f'  have hrun_to_{idx + 1} : runN {idx + 1} s0 = some s{idx + 1} := '
+        if idx == 0:
+            chain += f'hrun0\n'
+        else:
+            chain += f'by rw [show {idx + 1} = {idx} + 1 by omega, runN_add, hrun_to_{idx}]; exact hrun{idx}\n'
+    lines[-1] = chain + lines[-1]
+    lines.append(f'  exact hrun_to_{k}\n')
+    tail = (
+        '\nprivate theorem rec_iter (n : Nat) :\n'
+        '    ∀ (s : State),\n'
+        f'      s.pc = pcOf 0x{WIT_BASE:x}#64 0 →\n'
+        '      imgOk s.mem →\n'
+        f'      stkOk 0x{lo:x} 0x{WIT_SP:x} s.mem →\n'
+        f'      (gpr s {parity_reg}).toNat % 2 = 1 →\n'
+        '      s.sp.toNat % 16 = 0 →\n'
+        f'      0x{lo:x} + n * {frame} ≤ s.sp.toNat →\n'
+        f'      s.sp.toNat ≤ 0x{WIT_SP:x} →\n'
+        f'      ∃ s\', runN (n * {k}) s = some s\' ∧\n'
+        f'        s\'.pc = pcOf 0x{WIT_BASE:x}#64 0 ∧\n'
+        f'        s\'.sp = s.sp - BitVec.ofNat 64 (n * {frame}) := by\n'
+        '  induction n with\n'
+        '  | zero =>\n'
+        '    intro s hpc _ _ _ _ _ _\n'
+        '    exact ⟨s, rfl, hpc, by simp⟩\n'
+        '  | succ n ih =>\n'
+        '    intro s hpc himg hstk hodd hsp16 hlo hhi\n'
+        f'    obtain ⟨s1, hr1, hpc1, hsp1, himg1, hstk1, hodd1⟩ := step_iter s hpc himg hstk hodd hsp16 (by omega) hhi\n'
+        f'    have hsp1n : s1.sp.toNat = s.sp.toNat - {frame} := by have := s.sp.isLt; rw [hsp1, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega\n'
+        '    obtain ⟨s2, hr2, hpc2, hsp2⟩ := ih s1 hpc1 himg1 hstk1 hodd1 (by omega) (by omega) (by omega)\n'
+        '    refine ⟨s2, ?_, hpc2, ?_⟩\n'
+        f'    · rw [show (n + 1) * {k} = {k} + n * {k} by omega, runN_add, hr1]; exact hr2\n'
+        '    · rw [hsp2, hsp1]; have := s.sp.isLt; apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_sub, BitVec.toNat_ofNat]; omega\n\n'
+        f'theorem {thm_name} : ∀ (s0 : State),\n'
+        f'    s0.pc = 0x{WIT_BASE:x}#64 →\n'
+        f'    s0.sp = 0x{WIT_SP:x}#64 →\n'
+        '    imgOk s0.mem →\n'
+        f'    stkOk 0x{lo:x} 0x{WIT_SP:x} s0.mem →\n'
+        f'    (gpr s0 {parity_reg}).toNat % 2 = 1 →\n'
+        f'    ∃ s\', runN ({n_iters} * {k}) s0 = some s\' ∧\n'
+        f'      s\'.sp = 0x{WIT_SP - n_iters * frame:x}#64 ∧\n'
+        f'      s\'.pc = 0x{WIT_BASE:x}#64 := by\n'
+        '  intro s0 hpc hsp himg hstk hodd\n'
+        f'  obtain ⟨s\', hr, hpc\', hsp\'⟩ := rec_iter {n_iters} s0 (by rw [hpc]; rfl) himg hstk hodd (by rw [hsp]; decide) (by rw [hsp]; decide) (by rw [hsp]; decide)\n'
+        f'  exact ⟨s\', hr, by rw [hsp\', hsp]; rfl, hpc\'⟩\n\n'
+        f'#print axioms {thm_name}\n'
+    )
+    return head + '\n'.join(lines) + tail
+
+
+def find_stack_witness(obj, d, sig):
+    args = sig[0]
+    int_args = [i for i, t in enumerate(args) if isinstance(t, str) and t in ('u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64')]
+    if not int_args:
+        return None
+    patched = _patch_func_with_callees(obj, d, max_callees=0)
     if patched is None:
         return None
-    code, calls, segs, ro_ranges = patched
-    if want == 'brk' and not any(struct.unpack_from('<I', code, i)[0] & 0xffe0001f == 0xd4200000 for i in range(0, len(code) - 3, 4)):
+    code, calls, _, _, _ = patched
+    sh_names = ('lsl', 'lsr', 'asr', 'ror')
+    for parity_arg in int_args:
+        # Map argument index to AAPCS64 GP register index
+        gp_idx = 0
+        parity_reg = None
+        for i, t in enumerate(args):
+            if isinstance(t, str) and t in ('f32', 'f64'):
+                continue
+            if i == parity_arg:
+                parity_reg = gp_idx
+                break
+            gp_idx += 1
+        if parity_reg is None or parity_reg >= 8:
+            continue
+        odds = {parity_reg}
+        sp_off = 0
+        ops = []
+        ok = False
+        for idx in range(min(40, len(code) // 4)):
+            pc = WIT_BASE + 4 * idx
+            w, = struct.unpack_from('<I', code, 4 * idx)
+            if pc in calls:
+                break
+            if (w >> 26) == 0b100101:
+                imm26 = w & 0x3ffffff
+                target = (pc + 4 * _wit_sext(imm26, 26)) & 0xffffffffffffffff
+                if target == WIT_BASE and sp_off > 0 and sp_off % 16 == 0 and parity_reg in odds and parity_reg != 30:
+                    ops.append(('bl_self', w, imm26))
+                    ok = True
+                break
+            if (w & 0x3e000000) == 0x28000000:
+                opc, L, mode = (w >> 30) & 3, (w >> 22) & 1, (w >> 23) & 3
+                imm7 = (w >> 15) & 0x7f
+                rt2, rn, rt = (w >> 10) & 31, (w >> 5) & 31, w & 31
+                if opc != 2 or L != 0 or rn != 31:
+                    break
+                off = _wit_sext(imm7, 7) * 8
+                if mode == 3 and off < 0 and (-off) >= 16 and (-off) % 16 == 0:
+                    ops.append(('stp_pre', w, rt, rt2, imm7, -off))
+                    sp_off += -off
+                    continue
+                if mode == 2 and off >= 0 and off + 16 <= sp_off:
+                    ops.append(('stp_off', w, rt, rt2, imm7, off))
+                    continue
+                break
+            if (w & 0x1f800000) == 0x11000000:
+                sf, op, sflag, sh = (w >> 31) & 1, (w >> 30) & 1, (w >> 29) & 1, (w >> 22) & 1
+                imm12 = (w >> 10) & 0xfff
+                rn, rd = (w >> 5) & 31, w & 31
+                if sflag or sh:
+                    break
+                if rd == 31 and rn == 31 and op == 1 and sf == 1 and imm12 > 0 and imm12 % 16 == 0:
+                    ops.append(('sub_sp', w, imm12))
+                    sp_off += imm12
+                    continue
+                if rd != 31:
+                    ops.append(('addsub_imm', w, bool(op), bool(sf), rd, rn, imm12))
+                    if rn != 31 and rn in odds and imm12 % 2 == 0:
+                        odds.add(rd)
+                    else:
+                        odds.discard(rd)
+                    continue
+                break
+            if (w & 0x1f200000) == 0x0b000000:
+                sf, op, sflag = (w >> 31) & 1, (w >> 30) & 1, (w >> 29) & 1
+                shift, rm, imm6, rn, rd = (w >> 22) & 3, (w >> 16) & 31, (w >> 10) & 0x3f, (w >> 5) & 31, w & 31
+                if sflag or rd == 31:
+                    break
+                ops.append(('addsub_reg', w, bool(op), bool(sf), rd, rn, rm, sh_names[shift], imm6))
+                odds.discard(rd)
+                continue
+            if (w & 0x7fe0ffe0) == 0x2a0003e0:
+                sf = (w >> 31) & 1
+                rm, rd = (w >> 16) & 31, w & 31
+                if rd == 31:
+                    break
+                ops.append(('mov_reg', w, bool(sf), rd, rm))
+                if rm != 31 and rm in odds:
+                    odds.add(rd)
+                else:
+                    odds.discard(rd)
+                continue
+            if (w & 0x7f000000) == 0x34000000:
+                sf = (w >> 31) & 1
+                imm19 = (w >> 5) & 0x7ffff
+                rt = w & 31
+                if rt == 31 or rt not in odds:
+                    break
+                ops.append(('cbz_odd', w, bool(sf), rt, imm19))
+                continue
+            break
+        if not ok:
+            continue
+        tup = tuple(1 if i == parity_arg else (0 if isinstance(t, str) else ('ptr', 0)) for i, t in enumerate(args))
+        lay = _wit_layout(sig, tup)
+        if lay is None:
+            continue
+        _, _, _, details, _, _ = lay
+        n_iters = ((8 << 20) // sp_off) + 1
+        lo = WIT_SP - n_iters * sp_off
+        if lo < WIT_BASE + 4 * len(code) // 4 + 0x10000:
+            continue
+        return code, sp_off, parity_reg, ops, lo, n_iters, details
+    return None
+
+
+def find_witness(obj, d, sig, want, allow_malloc_zero=False, externs=None, own=None, with_callees=False):
+    if want == 'align':
+        for t in sig[0]:
+            if isinstance(t, dict) and 'ptr' in t and t.get('align', 1) > 0x10000:
+                return None
+    if with_callees:
+        patched = _patch_func_with_callees(obj, d)
+        if patched is None:
+            return None
+        code, calls, segs, ro_ranges, extra_code = patched
+    else:
+        patched = _patch_func(obj, d)
+        if patched is None:
+            return None
+        code, calls, segs, ro_ranges = patched
+        extra_code = None
+    if want == 'brk' and not any(struct.unpack_from('<I', b, i)[0] & 0xffe0001f == 0xd4200000 for _, b, _ in [(WIT_BASE, code, d.name)] + list(extra_code or ()) for i in range(0, len(b) - 3, 4)):
         return None
     for tup in _wit_candidates(sig, code):
         lay = _wit_layout(sig, tup)
         if lay is None:
             continue
         x0, d0, ptr_bufs, details, gm, fm = lay
-        hit = _wit_sim(code, calls, segs, ro_ranges, x0, d0, ptr_bufs, want, allow_malloc_zero=allow_malloc_zero, entry_gp_mask=gm, entry_fp_mask=fm)
+        hit = _wit_sim(code, calls, segs, ro_ranges, x0, d0, ptr_bufs, want, allow_malloc_zero=allow_malloc_zero, entry_gp_mask=gm, entry_fp_mask=fm, extra_code=extra_code, externs=externs, own=own, main_name=d.name)
         if hit is not None:
             if want == 'format':
                 hit = (*hit, gm | (fm << 32))
+            if with_callees:
+                return code, segs, ptr_bufs, x0, d0, details, hit, extra_code
             return code, segs, ptr_bufs, x0, d0, details, hit
     return None
 
 
-def _silent_witnesses(obj, sigs, rows, work, limit, memory):
+def _call_assumes(call_events, extra=()):
+    out = []
+    seen = set()
+    for a in extra:
+        if a not in seen:
+            seen.add(a)
+            out.append(a)
+    for ev in call_events:
+        tag = ev[0]
+        if tag in ('malloc_ok', 'malloc_null'):
+            a = 'contract:malloc'
+        elif tag == 'calloc_ok':
+            a = 'contract:calloc'
+        elif tag == 'free':
+            a = 'contract:free'
+        elif tag == 'memset':
+            a = 'contract:memset'
+        elif tag == 'ext_quiet':
+            a = f'given:{ev[5]}'
+        else:
+            continue
+        if a not in seen:
+            seen.add(a)
+            out.append(a)
+    return out
+
+
+def _silent_witnesses(obj, sigs, rows, work, limit, memory, externs=None):
     by_fn = collections.defaultdict(list)
     for r in rows:
         by_fn[r[0]].append(r)
     defs = {d.name: d for d in obj.defs}
+    own = set(defs)
     out = []
+    row_kinds = ('const_write', 'float_int', 'format', 'align', 'stack', 'heap_unwritten', 'falls')
     for r in rows:
         fn, addr, kind, verdict = r[0], r[1], r[2], r[3]
-        if verdict != 'unknown' or kind not in ('const_write', 'float_int', 'format') or fn not in defs or fn not in sigs:
+        if verdict != 'unknown' or kind not in row_kinds or fn not in defs or fn not in sigs:
             out.append(r)
             continue
         if any(x[2] == kind and x[3] == 'proved' for x in by_fn[fn]):
@@ -1253,14 +2457,67 @@ def _silent_witnesses(obj, sigs, rows, work, limit, memory):
             continue
         if any(x[2] == kind and x[3] == 'input' for x in out if x[0] == fn):
             continue
-        found = find_witness(obj, defs[fn], sigs[fn], kind)
+        tag = re.sub(r'\W', '_', fn)
+        thm = f'W_{tag}.{kind}_witness'
+        if kind == 'stack':
+            sfound = find_stack_witness(obj, defs[fn], sigs[fn])
+            if sfound is None:
+                out.append(r)
+                continue
+            code, frame, parity_reg, ops, lo, n_iters, details = sfound
+            src = _stack_lean_src(thm, code, frame, parity_reg, ops, lo, n_iters)
+            wpath = os.path.join(work, f'{tag}.stack.wit.lean')
+            with open(wpath, 'w') as f:
+                f.write(src)
+            good, _ = check(wpath, limit, memory)
+            if thm not in good:
+                out.append(r)
+                continue
+            detail = f'unbounded self-recursion lowers sp by {frame} bytes per call; {details}; [assume stack:8M]'
+            out.append([fn, '+0x0', 'stack', 'input', thm, detail])
+            continue
+        if kind == 'falls':
+            found = find_witness(obj, defs[fn], sigs[fn], 'falls', externs=externs, own=own, with_callees=True)
+            is_brk = False
+            if found is None:
+                found = find_witness(obj, defs[fn], sigs[fn], 'brk', externs=externs, own=own, with_callees=True)
+                if found is None or found[6][3] != 0x5501:
+                    out.append(r)
+                    continue
+                is_brk = True
+            code, segs, ptr_bufs, x0, d0, details, hit, extra_code = found
+            lkind = 'brk' if is_brk else 'falls'
+            call_events = hit[8] if is_brk and len(hit) == 9 else (hit[5] if not is_brk else [])
+            if is_brk and len(hit) == 9:
+                hit_fn, hit_base = hit[6], hit[7]
+            elif not is_brk:
+                hit_fn, hit_base = hit[3], hit[4]
+            else:
+                hit_fn, hit_base = fn, WIT_BASE
+            src = _wit_lean_src(thm, code, segs, ptr_bufs, x0, d0, lkind, hit, extra_code=extra_code)
+            if src is None:
+                out.append(r)
+                continue
+            wpath = os.path.join(work, f'{tag}.falls.wit.lean')
+            with open(wpath, 'w') as f:
+                f.write(src)
+            good, _ = check(wpath, limit, memory)
+            if thm not in good:
+                out.append(r)
+                continue
+            assumes = _call_assumes(call_events)
+            msg = 'execution reaches unreachable trap brk #0x5501' if is_brk else 'execution falls off the end of the function'
+            waddr = f'{hit_fn}+0x{hit[2] - hit_base:x}' if hit_fn and hit_fn != fn else f'+0x{hit[2] - hit_base:x}'
+            tail_assume = f'; [assume {" ".join(assumes)}]' if assumes else ''
+            out.append([fn, waddr, 'falls', 'input', thm, f'{msg}; {details}{tail_assume}'])
+            continue
+        found = find_witness(obj, defs[fn], sigs[fn], kind, externs=externs, own=own)
         if found is None:
             out.append(r)
             continue
         code, segs, ptr_bufs, x0, d0, details, hit = found
-        tag = re.sub(r'\W', '_', fn)
-        thm = f'W_{tag}.{kind}_witness'
-        src = _wit_lean_src(thm, code, segs, ptr_bufs, x0, d0, kind, hit)
+        hranges = _heap_ranges_of(hit[8]) if kind == 'heap_unwritten' else None
+        src = _wit_lean_src(thm, code, segs, ptr_bufs, x0, d0, kind, hit, heap_ranges=hranges)
         if src is None:
             out.append(r)
             continue
@@ -1271,19 +2528,62 @@ def _silent_witnesses(obj, sigs, rows, work, limit, memory):
         if thm not in good:
             out.append(r)
             continue
-        assumes = []
         if kind == 'const_write':
-            assumes.append(f'table:fixed:{hit[5]}')
+            assumes = [f'table:fixed:{hit[5]}']
             msg = f'a write reaches constant section {hit[5]}'
         elif kind == 'float_int':
-            assumes.append('fpcr0')
+            assumes = ['fpcr0']
             msg = 'a floating point conversion does not fit the integer and changes the result'
+        elif kind == 'align':
+            assumes = ['buffers']
+            msg = f'a {hit[3]}-byte access is not aligned to {hit[3]}'
+        elif kind == 'heap_unwritten':
+            assumes = _call_assumes(hit[8])
+            msg = 'a load reads unwritten heap memory'
         else:
-            assumes += [f'contract:{hit[6]}', f'table:fixed:{hit[7]}']
+            assumes = [f'contract:{hit[6]}', f'table:fixed:{hit[7]}']
             msg = f'{hit[6]} reads an unset floating point argument'
         waddr = f'+0x{hit[2] - WIT_BASE:x}'
         detail = f'{msg}; {details}; [assume {" ".join(assumes)}]'
         out.append([fn, waddr, kind, 'input', thm, detail])
+    # Extra witness kinds outside KINDS
+    for fn in sorted(own & set(sigs)):
+        for kind in ('freed_twice', 'null', 'freed'):
+            if any(x[2] == kind and x[3] in ('proved', 'input') for x in by_fn[fn]):
+                continue
+            if any(x[2] == kind and x[3] == 'input' for x in out if x[0] == fn):
+                continue
+            allow_zero = (kind == 'null')
+            ext_arg = externs if kind == 'freed' else None
+            found = find_witness(obj, defs[fn], sigs[fn], kind, allow_malloc_zero=allow_zero, externs=ext_arg, own=own)
+            if found is None:
+                continue
+            code, segs, ptr_bufs, x0, d0, details, hit = found
+            tag = re.sub(r'\W', '_', fn)
+            thm = f'W_{tag}.{kind}_witness'
+            call_events = hit[5] if kind in ('freed_twice', 'null') else hit[7]
+            hranges = _heap_ranges_of(call_events) if kind in ('freed_twice', 'freed') else None
+            src = _wit_lean_src(thm, code, segs, ptr_bufs, x0, d0, kind, hit, heap_ranges=hranges)
+            if src is None:
+                continue
+            wpath = os.path.join(work, f'{tag}.{kind}.wit.lean')
+            with open(wpath, 'w') as f:
+                f.write(src)
+            good, _ = check(wpath, limit, memory)
+            if thm not in good:
+                continue
+            if kind == 'freed_twice':
+                assumes = _call_assumes(call_events, ('contract:malloc', 'contract:free'))
+                msg = 'double free of heap block'
+            elif kind == 'null':
+                assumes = _call_assumes(call_events, ('contract:malloc',))
+                msg = 'null pointer dereference after malloc returns null'
+            else:
+                assumes = _call_assumes(call_events, ('contract:malloc', 'contract:free'))
+                msg = 'access to freed heap block'
+            waddr = f'+0x{hit[2] - WIT_BASE:x}'
+            detail = f'{msg}; {details}; [assume {" ".join(assumes)}]'
+            out.append([fn, waddr, kind, 'input', thm, detail])
     return out
 
 
@@ -1354,9 +2654,9 @@ def main():
         rows = [x.split('\t') for x in r.stdout.splitlines() if x.count('\t') == 5]
         rows = noted(lent(rest_on(rows if a.no_lean else settle(work, rows, 1, a.limit, a.lean_memory), own), own, stated), notes)
         rows = _fix_callees(rows, own)
-        if not a.no_lean and any(r[3] == 'unknown' and r[2] in ('const_write', 'float_int', 'format') for r in rows):
+        if not a.no_lean and said:
             obj, osigs = signed(found[n], said)
-            rows = _silent_witnesses(obj, osigs, rows, work, a.limit, a.lean_memory)
+            rows = _silent_witnesses(obj, osigs, rows, work, a.limit, a.lean_memory, externs=externs)
         return lost + [[n[:-2], *r] for r in rows]
     with ThreadPoolExecutor(a.jobs) as pool:
         rows = [r for l in pool.map(one, found) for r in l]
