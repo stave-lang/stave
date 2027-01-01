@@ -13,6 +13,14 @@ def layout (parts : List (BitVec 64 × List (BitVec 8))) : Mem := fun a =>
     | some b => some b
     | none => layout t a
 
+def zeroMem (base : BitVec 64) (len : Nat) : Mem := fun a =>
+  if (a - base).toNat < len then some 0#8 else none
+
+def layoutZero (parts : List (BitVec 64 × List (BitVec 8))) (base : BitVec 64) (len : Nat) : Mem := fun a =>
+  match layout parts a with
+  | some b => some b
+  | none => zeroMem base len a
+
 def bytesOfWords (l : List (BitVec 32)) : List (BitVec 8) :=
   l.flatMap fun w => [w.extractLsb' 0 8, w.extractLsb' 8 8, w.extractLsb' 16 8, w.extractLsb' 24 8]
 

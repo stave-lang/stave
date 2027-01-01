@@ -122,6 +122,14 @@ search_leaves_ok "shift"
 -- Nullable function pointer token &n:0 parsing.
 #guard (reqOf "fn ls_nfn_tok w 2 x w 0 d63f0000 d65f03c0 &n:0").any fun r => r.nullFnArgs == [0]
 
+-- Boolean argument token &b:0 parsing.
+#guard (reqOf "fn ls_bool_tok w 2 w w 0 d65f03c0 &b:0").any fun r => r.boolArgs == [0]
+
+-- Trap instructions (brk #0) report kind "brk" rather than "outside".
+#guard match searchHit? "fn ls_brk w 0 0 d4200000" with
+  | some h => h.kind == "brk"
+  | none => false
+
 -- Nullable function pointer witnesses: plain (blr at +0x10), checked (ldur at +0x0), clean twins.
 search_leaves_check "null" 0x10 "a0 = null"
   "fn ls_nfcall1_bad_plain w 2 x w 0 a9bf7bfd 910003fd aa0003e8 d503201f d63f0100 a8c17bfd d65f03c0 &n:0"

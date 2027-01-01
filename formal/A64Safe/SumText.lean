@@ -392,26 +392,32 @@ def sumRow (r0 : Req) (firm : Bool := false) : String × List String := Id.run d
       let lent := if ptrs.isEmpty then "" else s!"; assumes of {", ".intercalate ptrs}: mapped for the whole length, not past the end of the address space, apart from the function's frame and code" ++ sizeText r
       let fnote := if r.strangers.isEmpty && !(fieldSpecsOf r.args).isEmpty then "; assumes valid pointer slots holding mapped buffers apart from writes" else ""
       match t.broke with
-      | ((y, pc), c, seed) :: _ =>
+      | ((y, pc), c, seed, initBufs) :: _ =>
         let (kind, _) := reasonOf y
         if kind == "callee" then return idle s!"a run of the model reaches a trap or an unknown callee at {hx (4 * pc)}"
         if kind == "frame" && l.blocks.any fun b => tested b.body then return idle "a run of the model reaches an orr on an address of the own frame whose value is too large for it"
         let vague := if ← dim r l c seed then dimmed else unsettled r l kind
+        let argc := r.args.length
+        let extraBufs := initBufs.filterMap fun (i, p, bs) =>
+          if i < argc || i ≥ argc + r.globs.length then some (p, bs) else none
         let wit : Option (String × Nat × List String) :=
           if vague != "" then none
           else match y with
-          | .div0 => (linkArith r l c seed .div0 pc).map fun (t, ts) => (t, 4 * pc, ts)
-          | .minus => (linkArith r l c seed .minus pc).map fun (t, ts) => (t, 4 * pc, ts)
-          | .shift => (linkArith r l c seed .shift pc).map fun (t, ts) => (t, 4 * pc, ts)
-          | .wild => (linkWitness r l c seed).map fun (t, addr, ts) => (t, (addr - 0x10000#64).toNat, ts)
+          | .div0 => (linkArith r l c seed .div0 pc (some extraBufs)).map fun (t, ts) => (t, 4 * pc, ts)
+          | .minus => (linkArith r l c seed .minus pc (some extraBufs)).map fun (t, ts) => (t, 4 * pc, ts)
+          | .shift => (linkArith r l c seed .shift pc (some extraBufs)).map fun (t, ts) => (t, 4 * pc, ts)
+          | .wild => (linkWitness r l c seed [] false (some extraBufs)).map fun (t, addr, ts) => (t, (addr - 0x10000#64).toNat, ts)
           | _ => none
-        let witNames := match wit with | some (_, _, ts) => (named ++ ts).eraseDups | none => named
-        let witPac := cpuNote l ++ if witNames.isEmpty then "" else s!"; [assume {" ".intercalate witNames}]"
+        if wit.isNone && seen.deep.isNone then
+          if let some h := searchLink r [] false (some l.o.u.sig.depth) then
+            return (s!"{head}{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}\n", [paperOf h.lean])
+        let witPac := match wit with | some (_, _, ts) => searchTags r ts | none => pac
+        let witMark := if wit.isSome then "" else mark
         let witRowPc := match wit with | some (_, off, _) => hx off | none => hx (4 * pc)
         let witThm := if wit.isSome then r.name ++ ".leaves" else ""
         let witTexts := match wit with | some (tx, _, _) => [paperOf tx] | none => []
         let whyTxt := if wit.isSome then "witness proved by Lean" else if vague == "" then "seen in a run of the model, no theorem" else "a run of the model comes here"
-        return (s!"{head}{witRowPc}\t{if kind == "frame" then "outside" else kind}\t{if vague == "" then "input" else "unknown"}\t{witThm}\t{whyTxt}; arguments {countText args r.args.length c}{vague}{mark}{witPac}\n", witTexts)
+        return (s!"{head}{witRowPc}\t{if kind == "frame" then "outside" else kind}\t{if vague == "" then "input" else "unknown"}\t{witThm}\t{whyTxt}; arguments {countText args r.args.length c}{vague}{witMark}{witPac}\n", witTexts)
       | [] =>
       if !noTls l.o.u.code then return idle "a variable of a thread; the rows outside and whole speak about it"
       let first ← study2 l (bs.map (All.fenced areas)) args t firm
@@ -421,7 +427,11 @@ def sumRow (r0 : Req) (firm : Bool := false) : String × List String := Id.run d
       let areas := without_ areas far
       let last ← if far.isEmpty then pure first else study2 l (bs.map (All.fenced areas)) args t firm
       match last with
-      | .no l => return (whyText l r.name, [])
+      | .no why =>
+        if seen.deep.isNone then
+          if let some h := searchLink r [] false (some l.o.u.sig.depth) then
+            return (s!"{head}{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}\n", [paperOf h.lean])
+        return (whyText why r.name, [])
       | .ok plans =>
         let file (k : Sketch) : String := "import A64Safe.SumKept\nimport A64Run.KnowTable\n\nset_option autoImplicit false\nset_option linter.unusedVariables false\nset_option maxRecDepth 100000\nset_option maxHeartbeats 6000000\n\nopen A64 A64Run\n\n" ++ sumText r.name { k with bs := bs } r.globs r.gmap r.strangers areas
         let own := if l.blocks.all fun b => plain b.body then "" else ", every access to the own frame area is inside and reads only bytes that were written"

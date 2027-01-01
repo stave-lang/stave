@@ -24,6 +24,7 @@ structure Spec where
   isOwn : Bool := true
   arithKinds : List BadArith := []
   nullFnArgs : List Nat := []
+  boolArgs : List Nat := []
 
 structure Hit where
   pc : BitVec 64
@@ -63,7 +64,7 @@ private def canaryOf (m : Nat) : BitVec 64 :=
 
 private def maxBufBytes : Nat := 4096
 private def maxTotalBytes : Nat := 20480
-private def maxTrials : Nat := 64
+private def maxTrials : Nat := 192
 
 def fastLayout (parts : List (BitVec 64 × List (BitVec 8))) : Mem :=
   let arr := parts.toArray.map fun (p, bs) => (p, bs.toArray)
@@ -164,12 +165,21 @@ private def caseArgOf (spec : Spec) : Option (Nat × List (Nat × Nat × Nat)) :
 
 private def lenChoices : List Nat := [0, 1, 2, 3, 4, 8, 16, 32, 64]
 
+private def maxLenElem (spec : Spec) : Nat :=
+  let ptrElems := spec.args.filterMap fun a => if a.size > 0 then some a.size else none
+  let fieldElems := spec.args.flatMap fun a => a.fields.map (·.size)
+  ((ptrElems ++ fieldElems).filter (· > 0)).foldl max 1
+
+private def hintLenChoices (spec : Spec) : List Nat :=
+  let elem := maxLenElem spec
+  (spec.hints.flatMap (fun h => [h - 1, h, h + 1]) |>.filter fun h => h * elem ≤ maxBufBytes).eraseDups
+
 private def scalarChoices (hints : List Nat) : List Nat :=
   let base := [0, 1, 2, 3, 4, 5, 8, 10, 12, 16, 32, 33, 64, 128, 255, 256]
-  let nearHints := hints.flatMap (fun h => [h - 1, h, h + 1]) |>.filter (· < 2 ^ 64)
   let bounds := [0x7fffffff, 0x80000000, 0xffffffff, 0xfffffffffffffffe, 0xffffffffffffffff,
     0x7fffffffffffffff, 0x8000000000000000]
-  (base ++ nearHints ++ bounds).eraseDups
+  let nearHints := hints.flatMap (fun h => [h - 1, h, h + 1]) |>.filter (· < 2 ^ 64)
+  (base ++ bounds ++ nearHints).eraseDups
 
 private def floatChoices : List (BitVec 64) :=
   [0#64, 0x3ff0000000000000#64, 0x4000000000000000#64, 0xbff0000000000000#64]
@@ -187,7 +197,10 @@ private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat �
   let mut vals : Array Nat := Array.replicate argc 0
   for (a, j) in spec.args.zipIdx do
     if a.size == 0 && !a.fl then
-      let v := if spec.nullFnArgs.contains j then 0 else maskVal a.wd (scalars j)
+      let v :=
+        if spec.nullFnArgs.contains j then 0
+        else if spec.boolArgs.contains j then scalars j % 2
+        else maskVal a.wd (scalars j)
       vals := vals.set! j v
   -- Resolve pointer counts, addresses, and buffers.
   let mut ptrAddr : Array (BitVec 64) := Array.replicate argc 0#64
@@ -364,11 +377,17 @@ private def genTrials (spec : Spec) : List Trial := Id.run do
     | none => false
   let caseInfo := caseArgOf spec
   let scs := scalarChoices spec.hints
+  let hintLens := ((hintLenChoices spec).filter (fun n => !lenChoices.contains n)).take 18
+  let allLenChoices := (lenChoices ++ hintLens).eraseDups
+  let prngReserve := 24
+  let pass6Cap := maxTrials - prngReserve
+  let pass3Cap := 72
   let mut out : List Trial := []
-  let pushIf (t : Option Trial) (acc : List Trial) : List Trial :=
+  let pushIfCap (cap : Nat) (t : Option Trial) (acc : List Trial) : List Trial :=
     match t with
-    | some tr => if acc.length < maxTrials then acc ++ [tr] else acc
+    | some tr => if acc.length < cap then acc ++ [tr] else acc
     | none => acc
+  let pushIf (t : Option Trial) (acc : List Trial) : List Trial := pushIfCap maxTrials t acc
   -- Pass 1: uniform small lengths (0, 1, 2, 4, 8, 16) with clean zero/non-zero patterns.
   for n in [0, 1, 2, 4, 8, 16] do
     if out.length ≥ maxTrials then break
@@ -435,14 +454,14 @@ private def genTrials (spec : Spec) : List Trial := Id.run do
   -- Pass 3: cases arguments (every branch representative in order).
   if let some (idxArg, ranges) := caseInfo then
     for (lo, hi, _) in ranges do
-      if out.length ≥ maxTrials then break
+      if out.length ≥ pass3Cap then break
       let t1 := buildTrial spec
         (fun j => if j == idxArg then lo else if isLenArg spec j then 1 else 0)
         (fun _ => false)
         (fun _ => 4)
         1
         0#64
-      out := pushIf t1 out
+      out := pushIfCap pass3Cap t1 out
       if lo < hi then
         let hiPick := if hi - lo > 64 then lo + 1 else hi
         let t2 := buildTrial spec
@@ -451,7 +470,7 @@ private def genTrials (spec : Spec) : List Trial := Id.run do
           (fun _ => 8)
           2
           0#64
-        out := pushIf t2 out
+        out := pushIfCap pass3Cap t2 out
   -- Pass 4: mismatched lengths for multi-buffer / multi-length functions.
   let pairs := [(0, 1), (1, 0), (0, 4), (4, 0), (1, 4), (4, 1), (1, 8), (8, 1),
     (2, 16), (16, 2), (4, 16), (16, 4), (1, 32), (32, 1)]
@@ -467,19 +486,31 @@ private def genTrials (spec : Spec) : List Trial := Id.run do
       out := pushIf t out
   -- Pass 5: varied buffer contents (high-bit varint, digits, 0xff, ramp, minus-digits).
   for pat in [2, 3, 4, 5, 6, 7] do
-    for n in [1, 4, 16, 32] do
-      if out.length ≥ maxTrials then break
+    for n in [1, 4, 16] do
+      if out.length ≥ pass6Cap then break
       let t := buildTrial spec
         (fun j => if isLenArg spec j then n else 1)
         (fun _ => false)
         (fun _ => n)
         pat
         0#64
-      out := pushIf t out
-  -- Pass 6: structured scalar sweeps (0, 1, counts, hint boundaries, signed/unsigned extremes).
+      out := pushIfCap pass6Cap t out
+  -- Hint-derived length boundaries that fit within maxBufBytes.
+  if (!lenArgs.isEmpty || !textArgs.isEmpty) && !hintLens.isEmpty then
+    for n in hintLens do
+      if out.length ≥ pass6Cap then break
+      let t := buildTrial spec
+        (fun j => if isLenArg spec j then n else 0)
+        (fun _ => false)
+        (fun _ => max 1 n)
+        1
+        0#64
+      out := pushIfCap pass6Cap t out
+  -- Pass 6: structured scalar sweeps (bounds, hint boundaries, pairs, individual).
   if !freeScalars.isEmpty then
+    let uniformCap := if freeScalars.length ≥ 2 then min (pass6Cap - 16) (out.length + 48) else pass6Cap
     for (v, idx) in scs.zipIdx do
-      if out.length ≥ maxTrials then break
+      if out.length ≥ uniformCap then break
       let n := if idx % 3 == 0 then 0 else if idx % 3 == 1 then 1 else 4
       let t := buildTrial spec
         (fun j => if isLenArg spec j then n else v)
@@ -487,17 +518,31 @@ private def genTrials (spec : Spec) : List Trial := Id.run do
         (fun _ => max 1 n)
         (idx % 8)
         (floatChoices.getD (idx % floatChoices.length) 0#64)
-      out := pushIf t out
+      out := pushIfCap uniformCap t out
     if freeScalars.length ≥ 2 then
       for (sa, sb) in [(0, 1), (1, 0), (0xffffffff, 1), (0x80000000, 0xffffffff), (0x8000000000000000, 0xffffffffffffffff), (1, 32), (1, 64)] do
-        if out.length ≥ maxTrials then break
+        if out.length ≥ pass6Cap then break
         let t := buildTrial spec
           (fun j => if isLenArg spec j then 4 else if freeScalars.idxOf j % 2 == 0 then sa else sb)
           (fun _ => false)
           (fun _ => 4)
           1
           0#64
-        out := pushIf t out
+        out := pushIfCap pass6Cap t out
+      let indVals := ([1, 0, 2, 0x7fffffff, 0x80000000, 0xffffffff,
+        0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff] ++
+        (spec.hints.flatMap (fun h => [h - 1, h, h + 1]) |>.filter (· < 2 ^ 64))).eraseDups.take 16
+      for (k, ki) in freeScalars.zipIdx do
+        for (v, vi) in indVals.zipIdx do
+          if out.length ≥ pass6Cap then break
+          let other := if vi % 2 == 0 then 0 else 1
+          let t := buildTrial spec
+            (fun j => if j == k then v else if isLenArg spec j then 4 else other)
+            (fun _ => false)
+            (fun _ => 4)
+            ((ki + vi) % 8)
+            0#64
+          out := pushIfCap pass6Cap t out
   -- Pass 7: deterministic PRNG trials with small clamped lengths to fill remaining budget.
   let mut rng : UInt64 := 0x9e3779b97f4a7c15
   let mut tries := 0
@@ -516,7 +561,7 @@ private def genTrials (spec : Spec) : List Trial := Id.run do
         match casePick with
         | some (idxArg, v) =>
           if j == idxArg then v
-          else if isLenArg spec j then lenChoices.getD ((r >>> 11).toNat % lenChoices.length) 4
+          else if isLenArg spec j then allLenChoices.getD ((r >>> 11).toNat % allLenChoices.length) 4
           else
             match (r >>> 3).toNat % 4 with
             | 0 => scs.getD ((r >>> 11).toNat % scs.length) 0
@@ -524,7 +569,7 @@ private def genTrials (spec : Spec) : List Trial := Id.run do
             | 2 => (r >>> 11).toNat % 1024
             | _ => r.toNat
         | none =>
-          if isLenArg spec j then lenChoices.getD ((r >>> 11).toNat % lenChoices.length) 4
+          if isLenArg spec j then allLenChoices.getD ((r >>> 11).toNat % allLenChoices.length) 4
           else
             match (r >>> 3).toNat % 4 with
             | 0 => scs.getD ((r >>> 11).toNat % scs.length) 0
@@ -536,7 +581,7 @@ private def genTrials (spec : Spec) : List Trial := Id.run do
         (r >>> 17).toNat % 3 == 0)
       (fun j =>
         let r := nextRng (seed ^^^ UInt64.ofNat (j * 2246822519))
-        lenChoices.getD ((r >>> 11).toNat % lenChoices.length) 4)
+        allLenChoices.getD ((r >>> 11).toNat % allLenChoices.length) 4)
       pat
       (if spec.hasFl then floatChoices.getD ((rng >>> 19).toNat % floatChoices.length) 0#64 else 0#64)
     out := pushIf t out
@@ -546,14 +591,16 @@ def search (spec : Spec) (linker : Linker) (isFault : FaultCheck) : Option Hit :
   if !checkSpec spec then return none
   let trials := genTrials spec
   let fuel := if spec.isOwn then 4000 else 2500
+  let stepBudget := if spec.isOwn then 120000 else 80000
   let mut firstArith : Option (Nat × Trial × LinkOut × BadArith × BitVec 64) := none
   let mut checkedArith := false
   let mut cands : List (BitVec 64 × BadArith) := []
   let mut seenOk := false
   let mut failCount := 0
-  let mut fuelOuts := 0
+  let mut stepsUsed := 0
   for tr in trials do
-    if fuelOuts ≥ 6 && firstArith.isNone then break
+    if stepsUsed ≥ stepBudget then break
+    let runFuel := min fuel (stepBudget - stepsUsed)
     match linker tr.bufs tr.regs tr.floats canaryOf 0 with
     | none =>
       failCount := failCount + 1
@@ -564,15 +611,19 @@ def search (spec : Spec) (linker : Linker) (isFault : FaultCheck) : Option Hit :
       if !checkedArith then
         cands := arithCandidates lk.fnCode
         checkedArith := true
-      let (out, arithOpt) := runSearch cands fuel lk.fastState
+      let (out, arithOpt) := runSearch cands runFuel lk.fastState
       match out with
       | .stopped steps u prev =>
+        stepsUsed := stepsUsed + steps + 1
         if isFault lk.fnCode u then
           let exactFuel := min fuel (steps + 1)
           if (stopState exactFuel lk.state).isSome then
+            let kind := match A64Run.step u with
+              | .trap (.brk _) _ | .fault (.udf _) _ => "brk"
+              | _ => "outside"
             let thm := s!"theorem {spec.name}.leaves (u : Unsaid) : ∃ i t, i < {exactFuel} ∧ runN i ({spec.name}.start u) = some t ∧ t.pc = {hexBv u.pc.toNat 64} ∧ next1 t = none :=\n  A64Safe.stops_run {exactFuel} _ _ (by kernel_rfl)"
             let detail := s!"stop in linked run with {tr.detail}"
-            return some ⟨u.pc, "outside", detail, lk.render thm, lk.tags⟩
+            return some ⟨u.pc, kind, detail, lk.render thm, lk.tags⟩
         else if let some callPc := nullCallPc? lk.fnCode prev u then
           let exactFuel := min fuel (steps + 1)
           if stopsAt exactFuel lk.state == some 0#64 then
@@ -580,7 +631,7 @@ def search (spec : Spec) (linker : Linker) (isFault : FaultCheck) : Option Hit :
             let detail := s!"null function pointer call in linked run with {tr.detail}"
             return some ⟨callPc, "null", detail, lk.render thm, lk.tags⟩
       | .fuelOut _ =>
-        fuelOuts := fuelOuts + 1
+        stepsUsed := stepsUsed + runFuel
       if firstArith.isNone then
         if let some (steps, b, pc) := arithOpt then
           firstArith := some (steps, tr, lk, b, pc)

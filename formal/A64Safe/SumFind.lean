@@ -128,7 +128,7 @@ structure Tour where
   seen : Seen
   banks : Array (Array (Cx × Array Val × Array Bool))
   hops : Array (Array Hop)
-  broke : List ((Why × Nat) × Cx × UInt64) := []
+  broke : List ((Why × Nat) × Cx × UInt64 × List (Nat × BitVec 64 × List (BitVec 8))) := []
 
 def roomFor {α : Type} (l : Array α) (x : α) (most : Nat) (met : Nat) : R (Array α) := do
   if l.size < most then return l.push x
@@ -204,14 +204,15 @@ def tour (l : OLifted) (bs : Array SBlk) (args : List Arg) (lvls : List Nat) (tr
   let mut s : Seen := { heads := Array.replicate nb #[], met := Array.replicate nb 0 }
   let mut banks : Array (Array (Cx × Array Val × Array Bool)) := Array.replicate nb #[]
   let mut hops : Array (Array Hop) := Array.replicate (nb * nb) #[]
-  let mut broke : List ((Why × Nat) × Cx × UInt64) := []
+  let mut broke : List ((Why × Nat) × Cx × UInt64 × List (Nat × BitVec 64 × List (BitVec 8))) := []
   let size := l.o.u.size
   let lits := (bs.toList.flatMap litsB).eraseDups.take 40
   for lvl in lvls do
     for _ in [0:tries] do
       let c ← shuffled args lits lvl (← entry args lvl)
       let seed ← rnd
-      let mut q : Mach := writeFields (← fillText args lits c (startMach c seed)) c.fields
+      let q0 : Mach := writeFields (← fillText args lits c (startMach c seed)) c.fields
+      let mut q : Mach := q0
       let mut h := 0
       let mut as := c.as
       let mut ps := c.provs
@@ -231,7 +232,12 @@ def tour (l : OLifted) (bs : Array SBlk) (args : List Arg) (lvls : List Nat) (tr
           if isDeep c e then
             if s.deep.isNone then s := { s with deep := some (e.pc, e.st, e.n) }
           else if s.bad.isNone && !inside1 c e then s := { s with bad := some (lvl, c, e, seed) }
-        for b in r.broke do if !broke.any (·.1 == b) then broke := broke ++ [(b, c, seed)]
+        for b in r.broke do
+          if !broke.any (·.1 == b) then
+            let initBufs := c.bufs.toList.filterMap fun (i, p, n) =>
+              if n == 0 then none else
+              some (i, p, (List.range n).map fun k => BitVec.ofNat 8 (byteAt q0 (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat)
+            broke := broke ++ [(b, c, seed, initBufs)]
         q := r.q
         bank := r.bank
         match r.x with

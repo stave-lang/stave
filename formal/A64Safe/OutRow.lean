@@ -116,6 +116,9 @@ def isGlobTok (s : String) : Bool := s.startsWith "?" || s.startsWith "=" || s.s
 def nullFnOf? (s : String) : Option Nat :=
   if s.startsWith "&n:" then (s.drop 3).toString.toNat? else none
 
+def boolArgOf? (s : String) : Option Nat :=
+  if s.startsWith "&b:" then (s.drop 3).toString.toNat? else none
+
 def firmOf? (s : String) : Option (Nat × String) :=
   if s.startsWith "&!" then
     match (s.drop 2).toString.splitOn ":" with
@@ -196,6 +199,7 @@ structure Req where
   sects : List (Nat × List (BitVec 8)) := []
   forms : List (Nat × ArgForm) := []
   nullFnArgs : List Nat := []
+  boolArgs : List Nat := []
   line : String := ""
 
 def section_ : String := "globals:section"
@@ -267,7 +271,7 @@ def reqOf0 (l : String) : Option Req :=
              ghosts := (List.range texts.length).map (solid.length + ·), datas := blobs.zipIdx.map fun (b, i) => (globs0.length + i, b)
              code := codeRaw.map slot, data := dataOf raw
              odd := codeRaw.filter (·.startsWith "!") ++ if twice (dataOf raw).length gmap (codeRaw.map slot) then ["!both:constant"] else [], globs := globs, gmap := gmap, areas := raw.filterMap areaOf?
-             tabs := raw.filterMap tabOf?, words := words, edges := Border.edgesOf raw, strays := Border.oddsOf raw, firm := raw.filterMap firmOf?, rests := raw.filterMap restOf?, sects := raw.filterMap sectOf?, nullFnArgs := raw.filterMap nullFnOf? }
+             tabs := raw.filterMap tabOf?, words := words, edges := Border.edgesOf raw, strays := Border.oddsOf raw, firm := raw.filterMap firmOf?, rests := raw.filterMap restOf?, sects := raw.filterMap sectOf?, nullFnArgs := raw.filterMap nullFnOf?, boolArgs := raw.filterMap boolArgOf? }
   | _ => none
 
 def askOf (r : Req) (cs : List Callee) : A64Run.OutPlan.Ask :=
@@ -448,7 +452,10 @@ def encodeSlot (pc : BitVec 64) (callee : Nat → Option (BitVec 64)) (data : Na
       | .ldr .w true .x => some 0x98000000#32
       | _ => none
     some (base ||| ((BitVec.ofInt 19 imm).setWidth 32 <<< 5) ||| rt.setWidth 32)
-  | .tabLo .. | .tls .. => none
+  | .tabLo rd rn k _ false _ => do
+    let dst ← data k
+    some (0x91000000#32 ||| ((dst &&& 0xfff#64).setWidth 32 <<< 10) ||| (rn.setWidth 32 <<< 5) ||| rd.setWidth 32)
+  | .tabLo _ _ _ _ true _ | .tls .. => none
 
 def plainCallName (s : String) : String := (((s.dropWhile (· == '!')).toString.splitOn "|").headD "")
 
@@ -456,7 +463,7 @@ def roGlobsOk (r : Req) : Bool :=
   r.odd.isEmpty &&
   r.tabs.isEmpty && r.merged.isEmpty && !r.areas.any (·.guess) && r.hazy.isEmpty &&
   !r.code.any (fun s => match s with
-    | .tls .. | .tabLo .. => true
+    | .tls .. | .tabLo _ _ _ _ true _ => true
     | .word w => match A64.decode w with
       | some (.mrs _ sr) => sr != .nzcv
       | _ => false
@@ -589,26 +596,28 @@ def linkFn (root : Req) (rootDepth : Nat) (extraDepth : Nat) (allReqs : List Req
       words := words ++ [w]
     if words.any widened && !tags.contains "isa:wide" then tags := tags ++ ["isa:wide"]
     fnCode := fnCode ++ [(base, words)]
-  let depth := if totalDepth > 4096 then 0 else totalDepth
-  if totalDepth > 4096 then failure
+  let depth := if totalDepth > 65536 then 0 else totalDepth
+  if totalDepth > 65536 then failure
   let sp := 0x7fff0000#64
   let stackLow := sp - BitVec.ofNat 64 depth
   if extraBufs.length > 200 then failure
   if extraBufs.any (fun (_, bs) => bs.length > 4096) then failure
   if extraBufs.foldl (fun acc (_, bs) => acc + bs.length) 0 > 20480 then failure
   let codeParts := fnCode.map fun (b, ws) => (b, bytesOfWords ws)
-  let allSyn := codeParts ++ (stackLow, List.replicate depth 0#8) :: synParts
-  let reserved := (0x280000#64, List.replicate 16 0#8) :: allSyn
+  let reserved := (0x280000#64, 16) :: (codeParts ++ synParts).map (fun (q, qs) => (q, qs.length)) ++ [(stackLow, depth)]
   for (p, bs) in extraBufs do
     if p.toNat + bs.length > 2 ^ 64 then failure
-    if reserved.any (fun (q, qs) => overlap p bs.length q qs.length) then failure
+    if reserved.any (fun (q, qlen) => overlap p bs.length q qlen) then failure
   let memParts := synParts ++ extraBufs
+  let mem :=
+    if depth > 4096 then layoutZero (codeParts ++ memParts) stackLow depth
+    else layout (codeParts ++ (stackLow, List.replicate depth 0#8) :: memParts)
   let start : State := { State.empty with
     pc := 0x10000#64
     sp := sp
     gprs := fun r => regs.getD r.val 0#64
     vregs := fun r => (floats.getD r.val 0#64).setWidth 128
-    mem := layout (codeParts ++ (stackLow, List.replicate depth 0#8) :: memParts) }
+    mem := mem }
   return (⟨fnCode, memParts, depth, tags⟩, start)
 
 def isPlacedFault (fnCode : List (BitVec 64 × List (BitVec 32))) (u : State) (isOwn : Bool) : Bool :=
@@ -622,7 +631,7 @@ def isPlacedFault (fnCode : List (BitVec 64 × List (BitVec 32))) (u : State) (i
   else
     let uFull : State := { u with mem := fun a => match u.mem a with
       | some b => some b
-      | none => if a.toNat < 0x70000000 || a.toNat ≥ 0x80000000 then some 0#8 else none }
+      | none => if a.toNat < 0x70000000 || a.toNat ≥ 0x7fff0000 then some 0#8 else none }
     (next1 uFull).isSome || match A64Run.step u with
       | .fault (.udf _) _ => true
       | .trap (.brk _) _ => true
@@ -635,19 +644,28 @@ def linkedText (name : String) (lk : Linked) (regs floats : List (BitVec 64)) (h
     s!"({hex b.toNat 64}, A64Safe.bytesOfWords {wrapWords (ws.map fun w => hex w.toNat 32)})"
   let memParts := lk.memParts.map fun (p, bs) =>
     s!"({hex p.toNat 64}, {ls (fun b => s!"{b.toNat}#8") bs})"
-  let stackPart := s!"({hex (0x7fff0000 - lk.depth) 64}, List.replicate {lk.depth} 0#8)"
-  let allParts := codeParts ++ stackPart :: memParts
-  s!"def {name}.start (u : Unsaid) : State :=\n  \{ State.empty with\n    pc := 0x10000#64\n    sp := 0x7fff0000#64\n    gprs := fun r => ({regsTx regs}).getD r.val 0#64\n    vregs := fun r => (({if hasFl || !floats.all (· == 0#64) then regsTx floats else "[]"}).getD r.val 0#64).setWidth 128\n    mem := A64Safe.layout [{", ".intercalate allParts}]\n    unsaid := u }\n\n" ++
+  let stackLow := 0x7fff0000 - lk.depth
+  let memTx :=
+    if lk.depth > 4096 then
+      s!"A64Safe.layoutZero [{", ".intercalate (codeParts ++ memParts)}] {hex stackLow 64} {lk.depth}"
+    else
+      let stackPart := s!"({hex stackLow 64}, List.replicate {lk.depth} 0#8)"
+      s!"A64Safe.layout [{", ".intercalate (codeParts ++ stackPart :: memParts)}]"
+  s!"def {name}.start (u : Unsaid) : State :=\n  \{ State.empty with\n    pc := 0x10000#64\n    sp := 0x7fff0000#64\n    gprs := fun r => ({regsTx regs}).getD r.val 0#64\n    vregs := fun r => (({if hasFl || !floats.all (· == 0#64) then regsTx floats else "[]"}).getD r.val 0#64).setWidth 128\n    mem := {memTx}\n    unsaid := u }\n\n" ++
   thmBody ++ s!"\n\n#print axioms {name}.leaves\n\n"
 
-def linkWitness (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) (allReqs : List Req := []) (isOwn : Bool := false) : Option (String × BitVec 64 × List String) := do
-  let q : Mach := startMach c seed
+def linkWitness (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) (allReqs : List Req := []) (isOwn : Bool := false)
+    (initBufs : Option (List (BitVec 64 × List (BitVec 8))) := none) : Option (String × BitVec 64 × List String) := do
   let argc := r.args.length
-  let extraBufs := c.bufs.toList.filterMap fun (i, p, n) =>
-    if i < argc || i ≥ argc + r.globs.length then
-      if n == 0 then none else
-      some (p, (List.range n).map fun k => BitVec.ofNat 8 (byteAt q (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat)
-    else none
+  let extraBufs := match initBufs with
+    | some bs => bs
+    | none =>
+      let q : Mach := startMach c seed
+      c.bufs.toList.filterMap fun (i, p, n) =>
+        if i < argc || i ≥ argc + r.globs.length then
+          if n == 0 then none else
+          some (p, (List.range n).map fun k => BitVec.ofNat 8 (byteAt q (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat)
+        else none
   let at_ (k : Nat) : BitVec 64 := BitVec.ofNat 64 (((((c.as.take argc).zipIdx).find? fun (_, j) => l.o.u.sig.locs.getD j j == k).map fun (v, _) => natOf v).getD 0)
   let regs := (List.range 8).map at_
   let floats := (List.range 8).map fun k => at_ (64 + k)
@@ -660,14 +678,18 @@ def linkWitness (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) (allReqs : List
   let thm := s!"theorem {r.name}.leaves (u : Unsaid) : ∃ i t, i < {fuel} ∧ runN i ({r.name}.start u) = some t ∧ t.pc = {hex u.pc.toNat 64} ∧ next1 t = none :=\n  A64Safe.stops_run {fuel} _ _ (by kernel_rfl)"
   return (linkedText r.name lk regs floats (r.args.any (·.fl)) thm, u.pc, lk.tags)
 
-def linkArith (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) (bad : BadArith) (pc : Nat) : Option (String × List String) := do
-  let q : Mach := startMach c seed
+def linkArith (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) (bad : BadArith) (pc : Nat)
+    (initBufs : Option (List (BitVec 64 × List (BitVec 8))) := none) : Option (String × List String) := do
   let argc := r.args.length
-  let extraBufs := c.bufs.toList.filterMap fun (i, p, n) =>
-    if i < argc || i ≥ argc + r.globs.length then
-      if n == 0 then none else
-      some (p, (List.range n).map fun k => BitVec.ofNat 8 (byteAt q (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat)
-    else none
+  let extraBufs := match initBufs with
+    | some bs => bs
+    | none =>
+      let q : Mach := startMach c seed
+      c.bufs.toList.filterMap fun (i, p, n) =>
+        if i < argc || i ≥ argc + r.globs.length then
+          if n == 0 then none else
+          some (p, (List.range n).map fun k => BitVec.ofNat 8 (byteAt q (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat)
+        else none
   let at_ (k : Nat) : BitVec 64 := BitVec.ofNat 64 (((((c.as.take argc).zipIdx).find? fun (_, j) => l.o.u.sig.locs.getD j j == k).map fun (v, _) => natOf v).getD 0)
   let regs := (List.range 8).map at_
   let floats := (List.range 8).map fun k => at_ (64 + k)
@@ -729,7 +751,7 @@ def allCodeHints (root : Req) (allReqs : List Req) : List Nat := Id.run do
 
 def searchLink (r : Req) (allReqs : List Req) (isOwn : Bool) (knownDepth : Option Nat := none) : Option LinkSearch.Hit :=
   let rootDepth := match knownDepth with
-    | some d => min 4096 (max 256 d)
+    | some d => min 65536 (max 256 d)
     | none => estStackDepth r.code
   let hasFl := r.args.any (·.fl)
   let forms : List (Nat × LinkSearch.FormKind) := r.forms.map fun (j, f) =>
@@ -737,7 +759,8 @@ def searchLink (r : Req) (allReqs : List Req) (isOwn : Bool) (knownDepth : Optio
     | .null c => (j, .null c)
     | .upto k => (j, .upto k)
     | .cases k ls => (j, .cases k ls)
-  let arithKinds := (r.code.flatMap fun s => match s with | .word w => LinkSearch.insnArithKinds w | _ => []).eraseDups
+  let arithKinds := ((reachableReqs r allReqs).flatMap fun q =>
+    q.code.flatMap fun s => match s with | .word w => LinkSearch.insnArithKinds w | _ => []).eraseDups
   let spec : LinkSearch.Spec :=
     { name := r.name
       args := r.args
@@ -748,7 +771,8 @@ def searchLink (r : Req) (allReqs : List Req) (isOwn : Bool) (knownDepth : Optio
       hints := allCodeHints r allReqs
       isOwn := isOwn
       arithKinds := arithKinds
-      nullFnArgs := r.nullFnArgs }
+      nullFnArgs := r.nullFnArgs
+      boolArgs := r.boolArgs }
   let linker : LinkSearch.Linker := fun extraBufs regs floats canary extraDepth =>
     (linkFn r rootDepth extraDepth allReqs (!isOwn) extraBufs regs floats canary).map fun (lk, start) =>
       let codeWords := lk.fnCode.flatMap (·.2)
@@ -758,8 +782,16 @@ def searchLink (r : Req) (allReqs : List Req) (isOwn : Bool) (knownDepth : Optio
           | some i => (A64Run.atomOf i).isSome || (match i with | .clrex _ => true | _ => false)
           | none => (lax w).isSome) then ["one_thread", "aligned:atomic"] else [])).eraseDups
       let codeParts := lk.fnCode.map fun (b, ws) => (b, bytesOfWords ws)
-      let stackPart := (0x7fff0000#64 - BitVec.ofNat 64 lk.depth, List.replicate lk.depth 0#8)
-      let fastState := { start with mem := LinkSearch.fastLayout (codeParts ++ stackPart :: lk.memParts) }
+      let stackLow := 0x7fff0000#64 - BitVec.ofNat 64 lk.depth
+      let fastMem :=
+        if lk.depth > 4096 then
+          let baseMem := LinkSearch.fastLayout (codeParts ++ lk.memParts)
+          fun a => match baseMem a with
+            | some b => some b
+            | none => zeroMem stackLow lk.depth a
+        else
+          LinkSearch.fastLayout (codeParts ++ (stackLow, List.replicate lk.depth 0#8) :: lk.memParts)
+      let fastState := { start with mem := fastMem }
       ⟨lk.fnCode, start, fastState, tags, fun thm => linkedText r.name lk regs floats hasFl thm⟩
   let isFault : LinkSearch.FaultCheck := fun fnCode u => isPlacedFault fnCode u true
   LinkSearch.search spec linker isFault
@@ -1071,7 +1103,7 @@ def study1 (r : Req) (l : OLifted) : Verdict × List String :=
     let acc ← accessRows r.name (askOf r []) l (allArgsL r l) r.args.length seen
     let acc := writeRows r l ++ acc
     if (v.row.splitOn s!"\t{r.name}.leaves\t").length > 1 then return (v, acc)
-    if let some v ← rooted r l seen v then return (v, acc)
+    let v := (← rooted r l seen v).getD v
     if seen.bad.isSome || seen.slip.isSome || seen.deep.isSome then return (v, acc)
     let (t, more) := if v.lean == "" then ("", []) else All.tell r.name l r.args r.globs r.edges r.strays v.lean
     if t == "" && r.tabs.isEmpty && r.words.isEmpty && r.strangers.isEmpty then
@@ -1080,7 +1112,7 @@ def study1 (r : Req) (l : OLifted) : Verdict × List String :=
         let (t, more) := All.tell r.name l r.args r.globs r.edges r.strays v.lean
         if t != "" then return ({ v with lean := v.lean ++ t }, acc ++ more)
     if v.lean == "" then return (v, acc)
-    if t == "" && r.strangers.isEmpty && more.any (fun row => match row.splitOn "\t" with
+    if t == "" && more.any (fun row => match row.splitOn "\t" with
       | _ :: _ :: k :: st :: _ => ["div0", "min_div", "shift", "frame", "unwritten"].contains k && st == "unknown"
       | _ => false) then
       if let some h := searchLink r [] false (some l.o.u.sig.depth) then
