@@ -65,7 +65,7 @@ theorem sample_reset_preserves :
   session_reset_preserves_globals sample_sReq1_clean rfl rfl rfl rfl
 
 theorem sample_trace_reach : SessionReach sampleHandlers sInit sShutdown := by
-  have hClean0 : GlobalClean sReq0 := ⟨fun _ _ ⟨_, hb, _⟩ => by cases hb, rfl⟩
+  have hClean0 : GlobalClean sReq0 := ⟨fun _ _ ⟨_, hb, _⟩ => (by cases hb), rfl⟩
   have hStep1 : SessionStep sampleHandlers sInit sReq0 :=
     .initOk rfl rfl hClean0
   have hStep2 : SessionStep sampleHandlers sReq0 sReq1 :=
@@ -91,7 +91,7 @@ theorem sample_trace_reach : SessionReach sampleHandlers sInit sShutdown := by
   exact .step (.step (.step (.step (.step .refl hStep1) hStep2) hStep3) hStep4) hStep5
 
 theorem sample_trace_safe : GlobalClean sShutdown :=
-  session_safe ⟨fun _ _ ⟨_, hb, _⟩ => by cases hb, rfl⟩ sample_trace_reach
+  session_safe ⟨fun _ _ ⟨_, hb, _⟩ => (by cases hb), rfl⟩ sample_trace_reach
 
 private def ret : BitVec 32 := 0xd65f03c0#32
 private def bl0 : BitVec 32 := 0x94000000#32

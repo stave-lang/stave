@@ -99,7 +99,6 @@ private theorem touches_eq_singleton {t : State} {x : Touch} (hx : x ∈ touches
     | some q =>
       obtain ⟨n, len, st⟩ := q
       rw [hs] at hx
-      simp only [] at hx ⊢
       cases ha : addrW t w with
       | none => rw [ha] at hx; cases hx
       | some a =>
@@ -144,7 +143,7 @@ private theorem nextE_clean_preserve {W : World} {banned : List Root} {os : List
   | some x =>
     have hmem := List.mem_of_find?_eq_some hf
     have hpred : (x.st && decide ((a - x.a).toNat < x.len)) = true :=
-      List.find?_some (p := fun x => x.st && decide ((a - x.a).toNat < x.len)) hf
+      List.find?_some (p := fun (x : Touch) => x.st && decide ((a - x.a).toNat < x.len)) hf
     rw [Bool.and_eq_true] at hpred
     exact if_pos (hs x hmem hpred.1 (of_decide_eq_true hpred.2))
 
@@ -158,6 +157,7 @@ private theorem strXReg_keeps {W : World} {i : Nat} {sl : Slot} {t : State} {rt 
   cases sl with
   | word w =>
     unfold strXReg at hr
+    simp only [] at hr
     cases hd : decode w with
     | none => rw [hd] at hr; cases hr
     | some j =>
@@ -170,6 +170,7 @@ private theorem strXReg_keeps {W : World} {i : Nat} {sl : Slot} {t : State} {rt 
           subst hr
           unfold keeps
           rw [rd hat]
+          simp only []
           unfold keepsW
           rw [hd]
         | b | h | w => cases hr
@@ -185,6 +186,7 @@ private theorem strXReg_keeps {W : World} {i : Nat} {sl : Slot} {t : State} {rt 
         obtain ⟨_, w, imm, h1, h2, _⟩ := hat
         unfold keeps
         rw [rd h1]
+        simp only []
         unfold keepsW
         rw [h2]
       | b | h | w => cases hr
@@ -385,6 +387,7 @@ theorem escape_ghost_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.l
               by_cases hexact : y.a.root = symR b.k ∧ y.a.lo = (b.off : Int) ∧ y.a.hi = (b.off : Int) ∧
                   0 ≤ y.a.lo ∧ y.a.lo + 8 ≤ 18446744073709551616
               · rw [if_pos hexact]
+                simp only []
                 obtain ⟨hrt, hlo, hhi, hlo0, h64⟩ := hexact
                 have hnx : next1 t = some u := by
                   obtain ⟨i', sl', e1, e2, _, e3⟩ := hm
