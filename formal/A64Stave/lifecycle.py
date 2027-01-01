@@ -43,7 +43,7 @@ COND_REQ_ALLOCS = {
     'pemalloc': ('request', 1),
     'zend_string_init': ('request', 2),
 }
-PERSIST_ALLOCS = {'malloc', 'calloc', 'realloc', 'strdup', 'strndup', 'mmap', 'aligned_alloc'}
+PERSIST_ALLOCS = {'malloc', 'calloc', 'realloc', 'reallocarray', 'strdup', 'strndup', 'mmap', 'aligned_alloc'}
 NULLABLE_ALLOCS = {'malloc', 'calloc', 'realloc', 'reallocarray', 'aligned_alloc', 'strdup', 'strndup'}
 FREE_FUNCS = {'free', 'efree', '_efree'}
 RESET_FUNCS = {
@@ -55,6 +55,8 @@ RESET_FUNCS = {
 }
 MEMSET_FUNCS = {'memset'}
 SHUTDOWN_RX = re.compile(r'(?:r?shutdown|deactivate|cleanup|destroy|dtor|teardown|fini|reset_state)(?:$|_)', re.I)
+RINIT_RX = re.compile(r'(?:^|_)(?:rinit|request_init|request_startup|zend_activate|init_compiler|init_executor)(?:$|_)', re.I)
+_DEREF_GLOB_RX = re.compile(r'^\*(.+)\+0x([0-9a-fA-F]+)$')
 
 WIT_STACK_LO = 0x7ffec000
 WIT_STACK_HI = 0x7fff0000
@@ -193,13 +195,16 @@ def _join_val(a, b):
     return TOP
 
 
-def _canon_glob(elf, sym_idx, add):
+def _canon_glob(elf, sym_idx, add, obj_tag=''):
     name, _, sec, val, size = elf.syms[sym_idx]
     if 0 < sec < 0xff00:
         sec_name = elf.section(sec)
         if name and not name.startswith('.'):
             return name, add, size or 0, not elf.is_writable_sec(sec)
-        return f'{sec_name}+0x{val:x}', add, size or 0, not elf.is_writable_sec(sec)
+        base = f'{sec_name}+0x{val:x}'
+        if obj_tag:
+            base = f'{obj_tag}:{base}'
+        return base, add, size or 0, not elf.is_writable_sec(sec)
     if name:
         return name, add, size or 0, False
     return f'ext_{sym_idx}', add, 0, False
@@ -640,9 +645,15 @@ def _resolve_linked_globs(elf, got_rel, data_starts, data_syms, fn, bir):
 
 def extract_binary(paths):
     bir = BinaryIR()
-    for path in paths:
+    base_counts = collections.Counter(os.path.basename(p) for p in paths)
+    multi = len(paths) > 1
+    for p_idx, path in enumerate(paths):
         obj = objects.Object(path)
         elf = obj.elf
+        bname = os.path.basename(path)
+        obj_tag = ''
+        if multi and elf.kind == 1:
+            obj_tag = bname if base_counts[bname] == 1 else f'{bname}#{p_idx}'
         _extract_dwarf_field_names(obj, bir)
         got_rel = _extract_rela_dyn(elf) if elf.kind != 1 else {}
         data_starts, data_syms = _build_data_syms(elf) if elf.kind != 1 else ([], [])
@@ -724,14 +735,14 @@ def extract_binary(paths):
                                 fn.tail_calls[idx] = cname
                         continue
                     if rkind in (TLS_HI12, TLS_LO12):
-                        gkey, goff, gsz, _ = _canon_glob(elf, sym, add)
+                        gkey, goff, gsz, _ = _canon_glob(elf, sym, add, obj_tag=obj_tag)
                         fn.tls_refs[idx] = (gkey, goff)
                         bir.global_tls.add(gkey)
                         if gsz:
                             bir.global_sizes[gkey] = max(bir.global_sizes.get(gkey, 0), gsz)
                         continue
                     if rkind in (ADR_PREL_PG_HI21, ADR_PREL_PG_HI21_NC, ADR_PREL_LO21, ADD_ABS_LO12_NC, GOT_PAGE, GOT_LO12) or rkind in LDST_LO12:
-                        gkey, goff, gsz, is_ro = _canon_glob(elf, sym, add)
+                        gkey, goff, gsz, is_ro = _canon_glob(elf, sym, add, obj_tag=obj_tag)
                         kind_tag = 'got' if rkind in (GOT_PAGE, GOT_LO12) else 'page' if rkind in (ADR_PREL_PG_HI21, ADR_PREL_PG_HI21_NC) else 'adr' if rkind == ADR_PREL_LO21 else 'addlo' if rkind == ADD_ABS_LO12_NC else 'memlo'
                         fn.rel_globs[idx] = (kind_tag, gkey, goff)
                         if gsz:
@@ -1130,7 +1141,7 @@ def _step_regs(fn, idx, w, regs, stack, bir, alloc_info):
             elif base.kind == 'glob_deref_val':
                 events.append(('gderef', base.glob, base.off, size))
             elif base.kind == 'arg':
-                events.append(('astore', base.arg, off, size, val))
+                events.append(('astore', base.arg, base.off + off, size, val))
             elif base.kind in ('req', 'persist') and base.uninit:
                 events.append(('ainit', base.site, off, size))
         elif op in ('ldr', 'ldr_wb', 'ldr_post'):
@@ -1170,8 +1181,8 @@ def _step_regs(fn, idx, w, regs, stack, bir, alloc_info):
             elif base.kind == 'glob_deref_val':
                 events.append(('gderef', base.glob, base.off, size))
             elif base.kind == 'arg':
-                events.append(('astore', base.arg, off, size, v1))
-                events.append(('astore', base.arg, off + size, size, v2))
+                events.append(('astore', base.arg, base.off + off, size, v1))
+                events.append(('astore', base.arg, base.off + off + size, size, v2))
         elif op in ('ldp', 'ldp_pre', 'ldp_post'):
             r1, r2 = rt
             if rn == 31 or rn == 29:
@@ -1326,6 +1337,7 @@ def propagate_allocators(bir, g=None):
 
     stores_arg = collections.defaultdict(set)
     derefs_arg = collections.defaultdict(set)
+    clears_arg = collections.defaultdict(set)
     info = {
         'req_allocs': req_allocs,
         'cond_req': cond_req,
@@ -1335,6 +1347,7 @@ def propagate_allocators(bir, g=None):
         'reset_funcs': reset_funcs,
         'stores_arg': stores_arg,
         'derefs_arg': derefs_arg,
+        'clears_arg': clears_arg,
     }
 
     for _ in range(3):
@@ -1348,7 +1361,7 @@ def propagate_allocators(bir, g=None):
                     r0 = in_regs[i].get(0, TOP)
                     if r0.is_zero():
                         saw_null_ret = True
-                    elif r0.kind in ('persist', 'req', 'cond_req'):
+                    elif r0.kind == 'persist':
                         saw_alloc_ret = True
                     if r0.kind == 'req' and name not in req_allocs:
                         req_allocs[name] = r0.arena
@@ -1379,6 +1392,13 @@ def propagate_allocators(bir, g=None):
                             if key not in stores_arg[name]:
                                 stores_arg[name].add(key)
                                 changed = True
+                    elif ev[0] == 'astore':
+                        _, arg_i, aoff, _, val = ev
+                        if val.is_zero() or val.kind == 'persist':
+                            ckey = (arg_i, aoff)
+                            if ckey not in clears_arg[name]:
+                                clears_arg[name].add(ckey)
+                                changed = True
                     elif ev[0] == 'aderef':
                         _, arg_i, _, _ = ev
                         if arg_i not in derefs_arg[name]:
@@ -1391,6 +1411,13 @@ def propagate_allocators(bir, g=None):
                                 key = (cregs[arg_i].arg, gkey, goff)
                                 if key not in stores_arg[name]:
                                     stores_arg[name].add(key)
+                                    changed = True
+                        for arg_i, aoff in clears_arg.get(callee, ()):
+                            cval = cregs.get(arg_i, TOP)
+                            if cval.kind == 'arg':
+                                ckey = (cval.arg, cval.off + aoff)
+                                if ckey not in clears_arg[name]:
+                                    clears_arg[name].add(ckey)
                                     changed = True
                         for arg_i in derefs_arg.get(callee, ()):
                             if cregs.get(arg_i, TOP).kind == 'arg':
@@ -1515,6 +1542,16 @@ def _null_branch_reaches_ret_without_clear(fn, succ, out_events, start, slot, al
                 _, cname, cregs = ev
                 for arg_i, g2, o2 in alloc_info['stores_arg'].get(cname, ()):
                     if (g2, o2) == slot and cregs.get(arg_i, TOP).is_zero():
+                        cleared_here = True
+                        break
+                if cleared_here:
+                    break
+                for arg_i, aoff in alloc_info.get('clears_arg', {}).get(cname, ()):
+                    cval = cregs.get(arg_i, TOP)
+                    if cval.kind == 'glob_addr' and (cval.glob, cval.off + aoff) == slot:
+                        cleared_here = True
+                        break
+                    if cval.kind == 'glob_val' and (f'*{cval.glob}+0x{cval.off:x}', aoff) == slot:
                         cleared_here = True
                         break
                 if cleared_here:
@@ -1657,6 +1694,17 @@ def analyze_function(fn, bir, alloc_info, bailouts):
                         clears[slot] = 'uncond'
                         restored.add(slot)
                         all_clears.append((i, gkey, goff))
+                for arg_i, aoff in alloc_info.get('clears_arg', {}).get(callee, ()):
+                    cval = cregs.get(arg_i, TOP)
+                    cslot = None
+                    if cval.kind == 'glob_addr':
+                        cslot = (cval.glob, cval.off + aoff)
+                    elif cval.kind == 'glob_val':
+                        cslot = (f'*{cval.glob}+0x{cval.off:x}', aoff)
+                    if cslot is not None:
+                        clears[cslot] = 'uncond'
+                        restored.add(cslot)
+                        all_clears.append((i, cslot[0], cslot[1]))
                 for arg_i in alloc_info['derefs_arg'].get(callee, ()):
                     val = cregs.get(arg_i, TOP)
                     if val.kind in ('glob_val', 'glob_deref_val'):
@@ -1859,6 +1907,7 @@ def analyze_function(fn, bir, alloc_info, bailouts):
 
 def _covered_by_clear(slot, clears_all, memset_all, shutdown_fns):
     gkey, goff = slot
+    result = ''
     for fn_name in clears_all.get(slot, ()):
         if fn_name in shutdown_fns:
             return 'shutdown'
@@ -1866,11 +1915,163 @@ def _covered_by_clear(slot, clears_all, memset_all, shutdown_fns):
         if g == gkey and lo <= goff < hi and fn_name in shutdown_fns:
             return 'shutdown'
     if clears_all.get(slot):
-        return 'other'
-    for _, g, lo, hi in memset_all:
-        if g == gkey and lo <= goff < hi:
-            return 'other'
-    return ''
+        result = 'other'
+    else:
+        for _, g, lo, hi in memset_all:
+            if g == gkey and lo <= goff < hi:
+                result = 'other'
+                break
+    m = _DEREF_GLOB_RX.match(gkey)
+    if m:
+        parent = _covered_by_clear((m.group(1), int(m.group(2), 16)), clears_all, memset_all, shutdown_fns)
+        if parent == 'shutdown':
+            return 'shutdown'
+        return result or parent
+    return result
+
+
+def _covered_by_rinit(slot, rinit_slots):
+    cur = slot
+    seen = set()
+    while cur not in seen:
+        if cur in rinit_slots:
+            return True
+        seen.add(cur)
+        m = _DEREF_GLOB_RX.match(cur[0])
+        if not m:
+            break
+        cur = (m.group(1), int(m.group(2), 16))
+    return False
+
+
+def _always_calls_before_ret(fn, succ, target_callee, non_returning):
+    n = len(fn.words)
+    if not n:
+        return False
+    seen = set()
+    stack = [0]
+    saw_call = False
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur < 0 or cur >= n:
+            continue
+        seen.add(cur)
+        tc = fn.tail_calls.get(cur)
+        cc = fn.calls.get(cur)
+        if cc == target_callee or tc == target_callee:
+            saw_call = True
+            continue
+        if cc in non_returning or tc in non_returning:
+            continue
+        if _is_ret(fn.words[cur]) or tc is not None:
+            return False
+        for nxt in succ.get(cur, ()):
+            if nxt not in seen:
+                stack.append(nxt)
+    return saw_call
+
+
+def _uncond_init_slots(fn, succ, out_events, alloc_info, non_returning):
+    n = len(fn.words)
+    if not n:
+        return set()
+    writes_at = collections.defaultdict(set)
+    reads_at = collections.defaultdict(set)
+    memset_at = collections.defaultdict(list)
+    for i in range(n):
+        for ev in out_events.get(i, ()):
+            if ev[0] == 'gstore':
+                writes_at[i].add((ev[1], ev[2]))
+            elif ev[0] in ('gload', 'gderef'):
+                reads_at[i].add((ev[1], ev[2]))
+            elif ev[0] == 'call':
+                _, cname, cregs = ev
+                for arg_i, g2, o2 in alloc_info['stores_arg'].get(cname, ()):
+                    writes_at[i].add((g2, o2))
+                for arg_i, aoff in alloc_info.get('clears_arg', {}).get(cname, ()):
+                    cval = cregs.get(arg_i, TOP)
+                    if cval.kind == 'glob_addr':
+                        writes_at[i].add((cval.glob, cval.off + aoff))
+                    elif cval.kind == 'glob_val':
+                        writes_at[i].add((f'*{cval.glob}+0x{cval.off:x}', aoff))
+                if cname in MEMSET_FUNCS:
+                    v0 = cregs.get(0, TOP)
+                    v1 = cregs.get(1, TOP)
+                    v2 = cregs.get(2, TOP)
+                    if v0.kind == 'glob_addr' and v1.kind == 'null' and v2.kind == 'const':
+                        memset_at[i].append((v0.glob, v0.off, v0.off + v2.const))
+    candidates = set()
+    for s in writes_at.values():
+        candidates |= s
+    inited = set()
+    for slot in candidates:
+        seen = set()
+        stack = [0]
+        saw_write = False
+        ok = True
+        gkey, goff = slot
+        while stack and ok:
+            cur = stack.pop()
+            if cur in seen or cur < 0 or cur >= n:
+                continue
+            seen.add(cur)
+            if slot in reads_at.get(cur, ()):
+                ok = False
+                break
+            if slot in writes_at.get(cur, ()) or any(g == gkey and lo <= goff < hi for g, lo, hi in memset_at.get(cur, ())):
+                saw_write = True
+                continue
+            cc = fn.calls.get(cur)
+            tc = fn.tail_calls.get(cur)
+            if cc in non_returning or tc in non_returning:
+                continue
+            if _is_ret(fn.words[cur]) or tc is not None:
+                ok = False
+                break
+            for nxt in succ.get(cur, ()):
+                if nxt not in seen:
+                    stack.append(nxt)
+        if ok and saw_write:
+            inited.add(slot)
+    return inited
+
+
+def discover_rinits(bir, g=None, bailouts=None, alloc_info=None, shutdowns=None, max_depth=3):
+    shut_fns = shutdowns['funcs'] if shutdowns is not None else set()
+    non_returning = set(PROCESS_EXIT)
+    if bailouts is not None:
+        non_returning |= set(bailouts.get('always', ()))
+    seeds = set()
+    for name in bir.funcs:
+        if name in shut_fns or SHUTDOWN_RX.search(name):
+            continue
+        if RINIT_RX.search(name):
+            seeds.add(name)
+    rinit_fns = set()
+    q = collections.deque((s, 0) for s in sorted(seeds))
+    while q:
+        cur, depth = q.popleft()
+        if cur in rinit_fns or cur in shut_fns or cur not in bir.funcs:
+            continue
+        rinit_fns.add(cur)
+        if depth >= max_depth:
+            continue
+        fn = bir.funcs[cur]
+        if depth > 0 and len(fn.words) > 600 and cur not in seeds:
+            continue
+        succ, _ = _build_cfg(fn)
+        for callee in sorted(fn.direct_callees):
+            if callee in bir.funcs and callee not in rinit_fns and callee not in shut_fns:
+                if _always_calls_before_ret(fn, succ, callee, non_returning):
+                    q.append((callee, depth + 1))
+    slots = set()
+    if alloc_info is not None:
+        for name in sorted(rinit_fns):
+            fn = bir.funcs[name]
+            succ, _ = _build_cfg(fn)
+            _, out_events = _dataflow(fn, bir, alloc_info)
+            slots |= _uncond_init_slots(fn, succ, out_events, alloc_info, non_returning)
+    return {'funcs': rinit_fns, 'slots': slots}
 
 
 def _cond_holds(cond, nzcv):
@@ -2396,6 +2597,7 @@ def analyze_binary(bir, g=None, simulate=True):
     bailouts = propagate_bailouts(bir, g)
     alloc_info = propagate_allocators(bir, g)
     shutdowns = discover_shutdowns(bir, g, bailouts, alloc_info)
+    rinits = discover_rinits(bir, g, bailouts, alloc_info, shutdowns)
 
     summaries = {}
     clears_all = collections.defaultdict(set)
@@ -2417,6 +2619,8 @@ def analyze_binary(bir, g=None, simulate=True):
             if clear_kind == 'shutdown':
                 continue
             for read_fn, rs in summaries.items():
+                if read_fn not in shutdowns['funcs'] and _covered_by_rinit(slot, rinits['slots']):
+                    continue
                 rinfo = rs['stale_reads'].get(slot)
                 if rinfo is None or not rinfo['derefed']:
                     continue
@@ -2452,6 +2656,8 @@ def analyze_binary(bir, g=None, simulate=True):
                 continue
             for read_fn, rs in summaries.items():
                 if read_fn == store_fn:
+                    continue
+                if read_fn not in shutdowns['funcs'] and _covered_by_rinit(slot, rinits['slots']):
                     continue
                 rinfo = rs['stale_reads'].get(slot)
                 if rinfo is None or not rinfo['derefed']:

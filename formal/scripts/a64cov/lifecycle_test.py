@@ -797,6 +797,127 @@ def test_free_cleared_before_bailout_and_filters():
           len(lifecycle.filter_findings(fake_report, confirmed_only=True)), 1)
 
 
+def test_multi_obj_section_glob_isolation():
+    class FakeElf:
+        syms = [
+            ('', 0, 0, 0, 0),
+            ('.bss', 3, 1, 0, 8),
+            ('g_shared', 1, 1, 8, 8),
+        ]
+        def section(self, sec):
+            return '.bss'
+        def is_writable_sec(self, sec):
+            return True
+
+    elf = FakeElf()
+    check('anon bss isolated with obj_tag',
+          (lifecycle._canon_glob(elf, 1, 0, 'a.o')[0], lifecycle._canon_glob(elf, 1, 0, 'b.o')[0]),
+          ('a.o:.bss+0x0', 'b.o:.bss+0x0'))
+    check('anon bss default unqualified', lifecycle._canon_glob(elf, 1, 0)[0], '.bss+0x0')
+    check('named global stays unqualified', lifecycle._canon_glob(elf, 2, 0, 'a.o')[0], 'g_shared')
+
+
+def test_req_alloc_not_nullable():
+    bir = lifecycle.BinaryIR(
+        funcs={
+            'wrap_req': lifecycle.FuncIR(
+                'wrap_req', words=[cbz(0, 3), BL0, RET, MOV_X9_0, 0xaa0903e0, RET], calls={1: '_emalloc'},
+            ),
+            'wrap_malloc': lifecycle.FuncIR(
+                'wrap_malloc', words=[cbz(0, 3), BL0, RET, MOV_X9_0, 0xaa0903e0, RET], calls={1: 'malloc'},
+            ),
+        }
+    )
+    info = lifecycle.propagate_allocators(bir)
+    check('req alloc wrapper not nullable', 'wrap_req' in info['nullable_allocs'], False)
+    check('malloc wrapper is nullable', 'wrap_malloc' in info['nullable_allocs'], True)
+    check('reallocarray in persist allocs', 'reallocarray' in info['persist_allocs'], True)
+
+
+def test_clears_arg_dtor_suppresses_escape():
+    bir = lifecycle.BinaryIR(
+        funcs={
+            'slot_dtor': lifecycle.FuncIR('slot_dtor', words=[MOV_X9_0, str_imm(9, 0, 16), RET]),
+            'store_slot': lifecycle.FuncIR(
+                'store_slot', base_va=0x100000,
+                words=[ADRP_X8, MOV_X20_X8, BL0, str_imm(0, 20, 16), RET],
+                calls={2: '_emalloc'}, rel_globs={0: ('page', 'g_state', 0)},
+            ),
+            'read_slot': lifecycle.FuncIR(
+                'read_slot', base_va=0x100800,
+                words=[ADRP_X8, ldr_imm(0, 8, 16), LDR_W0_X0, RET],
+                rel_globs={0: ('page', 'g_state', 0)},
+            ),
+            'ext_rshutdown': lifecycle.FuncIR(
+                'ext_rshutdown', base_va=0x101000,
+                words=[ADRP_X8, MOV_X0_X8, BL0, RET],
+                calls={2: 'slot_dtor'}, rel_globs={0: ('page', 'g_state', 0)},
+            ),
+        },
+        global_sizes={'g_state': 32},
+    )
+    rep = lifecycle.analyze_binary(bir, simulate=False)
+    check('clears_arg dtor in rshutdown suppresses escape',
+          [f for f in rep['findings'] if f['kind'] == 'arena_escape'], [])
+
+
+def test_parent_clear_covers_deref_child():
+    def mk_bir(clear_parent):
+        shut_words = [ADRP_X8, MOV_X9_0, STR_X9_X8, RET] if clear_parent else [RET]
+        return lifecycle.BinaryIR(
+            funcs={
+                'store_child': lifecycle.FuncIR(
+                    'store_child', base_va=0x100000,
+                    words=[ADRP_X8, LDR_X9_X8, 0xaa0903f4, BL0, str_imm(0, 20, 8), RET],
+                    calls={3: '_emalloc'}, rel_globs={0: ('page', 'g_ctx', 0)},
+                ),
+                'read_child': lifecycle.FuncIR(
+                    'read_child', base_va=0x100800,
+                    words=[ADRP_X8, LDR_X9_X8, ldr_imm(0, 9, 8), LDR_W0_X0, RET],
+                    rel_globs={0: ('page', 'g_ctx', 0)},
+                ),
+                'ext_rshutdown': lifecycle.FuncIR(
+                    'ext_rshutdown', base_va=0x101000,
+                    words=shut_words,
+                    rel_globs={0: ('page', 'g_ctx', 0)} if clear_parent else {},
+                ),
+            },
+            global_sizes={'g_ctx': 16},
+        )
+    check('parent cleared suppresses deref child escape',
+          [f for f in lifecycle.analyze_binary(mk_bir(True), simulate=False)['findings'] if f['kind'] == 'arena_escape'], [])
+    check('parent uncleared keeps deref child escape',
+          len([f for f in lifecycle.analyze_binary(mk_bir(False), simulate=False)['findings'] if f['kind'] == 'arena_escape']), 1)
+
+
+def test_uncond_rinit_suppresses_non_shutdown_only():
+    def mk_bir(cond_rinit, reader_name):
+        rinit_words = [cbz(0, 4), ADRP_X8, MOV_X9_0, STR_X9_X8, RET] if cond_rinit else [ADRP_X8, MOV_X9_0, STR_X9_X8, RET]
+        rinit_rel = {1: ('page', 'g_slot', 0)} if cond_rinit else {0: ('page', 'g_slot', 0)}
+        return lifecycle.BinaryIR(
+            funcs={
+                'request_init': lifecycle.FuncIR('request_init', base_va=0x100000, words=rinit_words, rel_globs=rinit_rel),
+                'store_slot': lifecycle.FuncIR(
+                    'store_slot', base_va=0x100400,
+                    words=[ADRP_X8, MOV_X20_X8, BL0, str_imm(0, 20, 0), RET],
+                    calls={2: '_emalloc'}, rel_globs={0: ('page', 'g_slot', 0)},
+                ),
+                reader_name: lifecycle.FuncIR(
+                    reader_name, base_va=0x100800,
+                    words=[ADRP_X8, LDR_X0_X8, LDR_W0_X0, RET],
+                    rel_globs={0: ('page', 'g_slot', 0)},
+                ),
+            },
+            global_sizes={'g_slot': 16},
+        )
+    check('uncond rinit suppresses non-shutdown reader',
+          [f for f in lifecycle.analyze_binary(mk_bir(False, 'read_fn'), simulate=False)['findings'] if f['kind'] == 'arena_escape'], [])
+    check('cond rinit does not suppress reader',
+          len([f for f in lifecycle.analyze_binary(mk_bir(True, 'read_fn'), simulate=False)['findings'] if f['kind'] == 'arena_escape']), 1)
+    check('uncond rinit does not suppress shutdown reader',
+          len([f for f in lifecycle.analyze_binary(mk_bir(False, 'ext_rshutdown'), simulate=False)['findings'] if f['kind'] == 'arena_escape']), 1)
+
+
 def main():
     test_given()
     test_bailout_propagation()
@@ -811,6 +932,11 @@ def main():
     test_expanded_simulator()
     test_lifecycle_corpus()
     test_free_cleared_before_bailout_and_filters()
+    test_multi_obj_section_glob_isolation()
+    test_req_alloc_not_nullable()
+    test_clears_arg_dtor_suppresses_escape()
+    test_parent_clear_covers_deref_child()
+    test_uncond_rinit_suppresses_non_shutdown_only()
     print(f'{COUNT} cases, {len(WRONG)} wrong', *WRONG, sep='\n' if WRONG else ' ')
     sys.exit(bool(WRONG))
 
