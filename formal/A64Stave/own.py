@@ -5,7 +5,7 @@ import extra, objects, outside, reads, regions, safety, verdict
 
 TOOL = 'a64pass'
 BOTH = {'outside', 'whole'}
-WITNESS = {'outside', 'contract', 'div0', 'min_div', 'shift', 'null'}
+WITNESS = {'outside', 'contract', 'div0', 'min_div', 'shift', 'null', 'brk'}
 SURE = re.compile(r'(?m)^def (old_\w+)\.sure(\d+) :')
 SWORN = re.compile(r'\b(old_\w+)\.(?:sworn|vouched)(\d+)\b')
 CALL = re.compile(r'\bcall at \+(\d+): ')
@@ -307,7 +307,9 @@ def request_for(program, d):
         return line
     args = program.said.get(objects.place(d), (d, None, None))[1]
     if args and regions.ranged(args) and 'out' not in regions.keys(args) and (l := regions.region(args)):
-        return outside.spoken(program, d, l, outside.answer(program, d), *outside.slots(program, d))
+        null_fns = [f'&n:{j}' for j, t in enumerate(args) if isinstance(t, dict) and 'fn' in t and t.get('null')]
+        bools = [f'&b:{j}' for j, t in enumerate(args) if t == 'bool']
+        return outside.spoken(program, d, l, outside.answer(program, d), *outside.slots(program, d), [*null_fns, *bools])
     return None
 
 

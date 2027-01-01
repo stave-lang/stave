@@ -333,6 +333,21 @@ class Program:
                 raise Untyped(str(e).replace(f'{d.name}: no signature, and ', f'{d.name}: the compiler may have changed the arguments, and '))
             read = []
         ints, reals = [t for t in read if t != 'f64'], [t for t in read if t == 'f64']
+        # Preserve --sigs specs when DWARF only lacked entry locations and reads confirm the ABI registers.
+        if read and shown and not shown[0] and len(seen) == len(named) and any(self.types.fit(d)):
+            want, wi, wr = [], 0, 0
+            for t in named:
+                real = t in REAL
+                want.append(('d', wr) if real else ('x', wi))
+                wi, wr = wi + (not real), wr + real
+            if all(k in ('frame', None) or k == w for k, w in zip(seen, want)):
+                for i, (k, w) in enumerate(zip(seen, want)):
+                    if k is not None or w in at:
+                        continue
+                    if w[0] == 'x' and w[1] < len(ints) and (not isinstance(named[i], dict) or ints[w[1]] == 'u64'):
+                        at[w] = i
+                    elif w[0] == 'd' and w[1] < len(reals):
+                        at[w] = i
         ints += ['u64'] * (max((r + 1 for k, r in at if k == 'x'), default=0) - len(ints))
         reals += ['f64'] * (max((r + 1 for k, r in at if k == 'd'), default=0) - len(reals))
         to = {i: r for (k, r), i in at.items() if k == 'x'}

@@ -137,8 +137,10 @@ def lines_of(program, d):
     if ranged or veiled:
         words = slots(program, d)
     null_fns = [f'&n:{j}' for j, t in enumerate(args) if isinstance(t, dict) and 'fn' in t and t.get('null')]
-    first = (l := regions.region(args)) and spoken(program, d, l, answer(program, d), *words, null_fns) if ranged else request(program, d)
-    second = (l := regions.veil(args)) and spoken(program, d, l, answer(program, d), *words, null_fns) if veiled else None
+    bools = [f'&b:{j}' for j, t in enumerate(args) if t == 'bool']
+    extra = [*null_fns, *bools]
+    first = (l := regions.region(args)) and spoken(program, d, l, answer(program, d), *words, extra) if ranged else request(program, d)
+    second = (l := regions.veil(args)) and spoken(program, d, l, answer(program, d), *words, extra) if veiled else None
     return first and '\n'.join(['region ' * ranged + first, *(['veil ' + second] if second else [])])
 
 
@@ -154,7 +156,8 @@ def request(program, d):
     said = args
     args, more = shaped or ([argument(t) for t in args], [])
     null_fns = [f'&n:{j}' for j, t in enumerate(said) if isinstance(t, dict) and 'fn' in t and t.get('null')]
-    return spoken(program, d, args, answer(program, d), words, calls, [*known.pointers(said), *more, *null_fns])
+    bools = [f'&b:{j}' for j, t in enumerate(said) if t == 'bool']
+    return spoken(program, d, args, answer(program, d), words, calls, [*known.pointers(said), *more, *null_fns, *bools])
 
 
 def refused(log):

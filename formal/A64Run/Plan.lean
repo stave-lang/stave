@@ -231,12 +231,18 @@ def targetsOf (code : List Slot) (pc : Nat) (rn : Reg) : List Nat :=
   let defs (r : Reg) (i : Nat) : Bool := match instrAt code i with
     | some j => (useDef j).2.contains r.toNat
     | none => match code[i]? with
-      | some (.tabLo rd ..) => rd = r
+      | some (.tabLo rd ..) | some (.page rd _) | some (.addLo rd ..) | some (.adrAt rd _) => rd = r
       | _ => false
   let last (p : Nat) (r : Reg) : Option Nat := back code p (defs r)
   let base (p : Nat) (r : Reg) : Option Nat :=
     (last p r).bind fun i => match instrAt code i with
       | some (.adr _ imm) => targetI code.length i (imm.signExtend 64)
+      | some (.addSubImm .add .x _ x imm sh) =>
+        (last i x).bind fun j => match instrAt code j with
+          | some (.adr _ imm2) =>
+            let off := if sh then imm.setWidth 64 <<< 12 else imm.setWidth 64
+            targetI code.length j (imm2.signExtend 64 + off)
+          | _ => none
       | _ => none
   let entries (p : Nat) (r : Reg) : Option (Nat × Tab × Bool × Width) :=
     (last p r).bind fun i => match instrAt code i with
@@ -268,9 +274,11 @@ def isTabLoad (code : List Slot) (pc : Nat) : Bool :=
     match back code pc fun i => match instrAt code i with
         | some j => (useDef j).2.contains b.toNat
         | none => match code[i]? with
-          | some (.tabLo rd ..) => rd = b
+          | some (.tabLo rd ..) | some (.page rd _) | some (.addLo rd ..) | some (.adrAt rd _) => rd = b
           | _ => false with
-    | some i => (instrAt code i).isNone
+    | some i => match code[i]? with
+      | some (.tabLo ..) => true
+      | _ => false
     | none => (nearTab code pc b).isSome
   | _ => false
 
@@ -805,12 +813,39 @@ def fanoutCuts (ns : Array Node) (seen : Array Bool) (joins : List Nat)
   let mut isJoin := Array.replicate n false
   for pc in joins do
     if pc < n then isJoin := isJoin.set! pc true
+  -- Compute reverse-postorder over cut-stopped forward edges so reordered blocks (s < pc) are counted.
+  let mut color : Array Nat := Array.replicate n 0
+  let mut post : Array Nat := #[]
+  let mut fuel := ns.foldl (fun (a : Nat) (nd : Node) => a + nd.succ.length + 2) 16
+  let starts : List Nat := (if n > 0 && seen[0]! then [0] else []) ++ baseCuts
+  for start in starts do
+    if start < n && seen[start]! && color[start]! == 0 then
+      color := color.set! start 1
+      let mut stack : List (Nat × List Nat) := [(start, ns[start]!.succ.eraseDups)]
+      while !stack.isEmpty && fuel > 0 do
+        fuel := fuel - 1
+        match stack with
+        | [] => break
+        | (pc, []) :: t =>
+          color := color.set! pc 2
+          post := post.push pc
+          stack := t
+        | (pc, s :: ss) :: t =>
+          stack := (pc, ss) :: t
+          if s < n && seen[s]! && !isCut[s]! && color[s]! == 0 then
+            color := color.set! s 1
+            stack := (s, ns[s]!.succ.eraseDups) :: stack
+  let order := post.reverse
+  let mut pos : Array Nat := Array.replicate n 0
+  for i in [0:order.size] do
+    pos := pos.set! order[i]! i
   let mut paths := Array.replicate n 0
   let mut extra : Array Nat := #[]
   if n > 0 && seen[0]! then
     paths := paths.set! 0 1
   let cap := maxPaths * 2
-  for pc in [0:n] do
+  for i in [0:order.size] do
+    let pc := order[i]!
     if !seen[pc]! then continue
     let mut p := paths[pc]!
     if isCut[pc]! then
@@ -821,7 +856,7 @@ def fanoutCuts (ns : Array Node) (seen : Array Bool) (joins : List Nat)
       p := 1
     if p == 0 then continue
     for s in ns[pc]!.succ.eraseDups do
-      if s > pc && s < n && !isCut[s]! then
+      if s < n && !isCut[s]! && color[s]! == 2 && pos[s]! > i then
         paths := paths.set! s (min cap (paths[s]! + p))
   return extra.toList
 

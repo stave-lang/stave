@@ -93,7 +93,11 @@ def text_of(obj):
 
 
 def flat(name):
-    return 'old_' + re.sub(r'\W', '_', name)
+    s = 'old_' + re.sub(r'\W', '_', name)
+    raw = s.encode('utf-8', errors='surrogateescape')
+    if len(raw) <= 160:
+        return s
+    return raw[:143].decode('utf-8', errors='ignore') + '_' + hashlib.sha256(name.encode() + b'\0').hexdigest()[:16]
 
 
 def waiting(out):
