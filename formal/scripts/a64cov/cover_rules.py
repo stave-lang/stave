@@ -144,7 +144,7 @@ def breaks(args, detail):
             if v in ('null', '0'):
                 if not t.get('null'):
                     return f'argument {k} is null, the signature forbids it'
-            known += 1
+                known += 1
             continue
         if t.get('any'):
             known += 1
@@ -185,26 +185,21 @@ def breaks(args, detail):
             if ('len' in t or 'size' in t or 'cases' in t) and want is not None and want > 0:
                 return f'argument {k} is null with a length above 0'
             known += 1
-        elif how == '->' and v == 'object':
-            known += 1
         elif how == '->' and v.isdigit() and unit:
             nbytes = int(v)
             if t.get('zero'):
                 if nbytes < unit:
                     return f'argument {k} has {v} bytes, the signature says at least {unit}'
-                known += 1
             elif 'end' in t:
                 if nbytes % unit != 0:
                     return f'argument {k} has {v} bytes, not a multiple of {unit}'
-                known += 1
             elif 'end_of' in t:
-                known += 1
+                pass
             elif is_struct:
                 if want is not None:
                     need = max(0, want) * unit
                     if nbytes < need:
                         return f'argument {k} has {v} bytes, the signature says {need}'
-                    known += 1
             elif want is not None:
                 need = max(0, want) * unit
                 if nbytes != need:
@@ -219,7 +214,6 @@ def breaks(args, detail):
                         return f'argument {t["end"]} is before argument {k}'
                     if unit and diff % unit != 0:
                         return f'argument {k} has {diff} bytes, not a multiple of {unit}'
-                    known += 1
             elif 'end_of' in t and isinstance(t['end_of'], int):
                 start_s = said.get(t['end_of'])
                 if start_s:
@@ -228,7 +222,6 @@ def breaks(args, detail):
                     if start_s[0] == '=' and start_s[1].isdigit() and start_s[1] != '0':
                         if int(v) < int(start_s[1]):
                             return f'argument {k} is before argument {t["end_of"]}'
-                        known += 1
     return '' if known == len(args) else None
 
 
