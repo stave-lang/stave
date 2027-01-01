@@ -160,25 +160,44 @@ def tell (r : OutRow.Req) (w : Want) (l : OLifted) (drops : List (Nat × Nat) :=
     let big ← drive1 w l [255, 256, 257, 4096, 16384, 65535, 65536] 2 60
     pure { seen with bad := big.bad }
   let noThm (t : String) : String := if t != "" then "" else if r.strangers.isEmpty then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
-  if let some (c, e, seed) := seen.bad then
-    let wit := hit1 r w l c e.pc seed
-    let t := (wit.map (·.1)).getD ""
-    let witPc := match wit with | some (_, addr, _) => hx (addr - 0x10000#64).toNat | none => hx (4 * e.pc)
-    let witNames := match wit with | some (_, _, ts) => (names ++ ts).eraseDups | none => names
-    let witPac := (if witNames.isEmpty then "" else s!"; [assume {" ".intercalate witNames}]") ++ pac
+  let badWit (c : Cx1) (e : Evt) (wit : String × BitVec 64 × List String) : Told1 :=
+    let (t, addr, ts) := wit
     let was (p : BitVec 64) : Bool := e.dead.any fun (q, n) => (p - q).toNat < n || p == q
     let kind := if e.why == "a call through a null pointer" then "null" else if e.why != "" then (if was e.a then "freed_twice" else "contract") else if e.a.toNat < 65536 then "null" else if was e.a then "freed" else "outside"
     let what := if e.why != "" then e.why else if e.sp then s!"a callee is asked to {if e.st then "write" else "read"} {e.len} bytes at" else s!"{if e.st then "store" else "load"} of {e.len} bytes at"
     let spot := if e.why == "a call through a null pointer" then "" else if was e.a then " memory that was given to free" else " " ++ placeText w c e.a
-    return ⟨[row witPc kind "input" (if t != "" then r.name ++ ".leaves" else "") s!"{what}{spot} with {describe w c}{noThm t}{mark}{witPac}"], t, "", "", ""⟩
-  if let some (c, st, off, n, _) := if l.blocks.any fun b => tested b.body then none else seen.slip then
+    ⟨[row (hx (addr - 0x10000#64).toNat) kind "input" (r.name ++ ".leaves") s!"{what}{spot} with {describe w c}{OutRow.searchTags r ts}"], t, "", "", ""⟩
+  let slipWit (c : Cx1) (st : Bool) (off : BitVec 64) (n : Nat) (wit : String × BitVec 64 × List String) : Told1 :=
+    let (t, addr, ts) := wit
+    let size := l.o.u.size
+    ⟨[row (hx (addr - 0x10000#64).toNat) "outside" "input" (r.name ++ ".leaves") s!"{if st then "store" else "load"} of {n} bytes at byte {off.toInt} of the function's own frame area, which has {size}; arguments {describe w c}{OutRow.searchTags r ts}"], t, "", "", ""⟩
+  if let some (c, e, seed) := seen.bad then
+    if let some wit := hit1 r w l c e.pc seed then
+      return badWit c e wit
+    let witPac := (if names.isEmpty then "" else s!"; [assume {" ".intercalate names}]") ++ pac
+    let was (p : BitVec 64) : Bool := e.dead.any fun (q, n) => (p - q).toNat < n || p == q
+    let kind := if e.why == "a call through a null pointer" then "null" else if e.why != "" then (if was e.a then "freed_twice" else "contract") else if e.a.toNat < 65536 then "null" else if was e.a then "freed" else "outside"
+    let what := if e.why != "" then e.why else if e.sp then s!"a callee is asked to {if e.st then "write" else "read"} {e.len} bytes at" else s!"{if e.st then "store" else "load"} of {e.len} bytes at"
+    let spot := if e.why == "a call through a null pointer" then "" else if was e.a then " memory that was given to free" else " " ++ placeText w c e.a
+    return ⟨[row (hx (4 * e.pc)) kind "input" "" s!"{what}{spot} with {describe w c}{noThm ""}{mark}{witPac}"], "", "", "", ""⟩
+  if let some (c, st, off, n, seed) := if l.blocks.any fun b => tested b.body then none else seen.slip then
     let size := l.o.u.size
     let away := off.toNat + n > size
+    if away then
+      if let some wit := hit1 r w l c 0 seed then
+        return slipWit c st off n wit
     let vague := if OutRow.sureOf l then OutRow.beside l loose away else OutRow.guessed
     return ⟨[row "" (if away then "outside" else "unwritten") (if vague == "" && loose.isEmpty then "input" else "unknown") "" s!"{if st then "store" else "load"} of {n} bytes at byte {off.toInt} of the function's own frame area, which has {size}; arguments {describe w c}{if vague == "" then noThm "" else vague}{mark}{pac}"], "", "", "", ""⟩
   if !seen.odd.isEmpty then return ⟨[row "" "outside" "unknown" "" s!"a call of {", ".intercalate seen.odd} with a text or with memory of the own frame{given}"], "", "", "", ""⟩
   if let some pc := seen.maybe then return ⟨[row (hx (4 * pc)) "outside" "unknown" "" s!"the access is not known to stay inside after an answer of a callee, a free of a buffer, or a load from a table of pointers{given}"], "", "", "", ""⟩
   let far ← drive1 w l (lvls1 w) 16 420 (some seen) (bend w)
+  if let some (c, e, seed) := far.bad then
+    if let some wit := hit1 r w l c e.pc seed then
+      return badWit c e wit
+  if let some (c, st, off, n, seed) := if l.blocks.any fun b => tested b.body then none else far.slip then
+    if off.toNat + n > l.o.u.size then
+      if let some wit := hit1 r w l c 0 seed then
+        return slipWit c st off n wit
   if far.bad.isSome || far.slip.isSome then return ⟨[row "" "outside" "unknown" "" s!"no relation found that keeps the access inside; {seen.runs} runs stay inside{given}"], "", "", "", ""⟩
   if let some pc := far.maybe then return ⟨[row (hx (4 * pc)) "outside" "unknown" "" s!"the access is not known to stay inside after an answer of a callee, a free of a buffer, or a load from a table of pointers{given}"], "", "", "", ""⟩
   let seen := far

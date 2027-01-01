@@ -179,10 +179,16 @@ def cands (argc : Nat) (ls : List Lens) (nums : List Nat) (rw : Width) (xs : Arr
   for k in nums do
     if xs.all fun (c, r) => r == tmN c (.arg k) then return [.num (.arg k) (.arg k)]
   let hi := xs.foldl (fun n (_, r) => max n r) 0
+  let lo := xs.foldl (fun n (_, r) => min n r) (2 ^ 64)
+  let loTm : Need.Tm := if lo ≥ 1 then .lit lo else .lit 0
   for k in nums do
     if xs.all fun (c, r) => r ≤ tmN c (.arg k) then
-      out := out ++ [if xs.all fun (c, r) => r < tmN c (.arg k) || r == 0 then .num (.lit 0) (.sub (.arg k) (.lit 1)) else .num (.lit 0) (.arg k)]
-  if hi ≤ 65536 then out := out ++ [.num (.lit 0) (.lit hi)]
+      let hiTm := if xs.all fun (c, r) => r < tmN c (.arg k) || r == 0 then Need.Tm.sub (.arg k) (.lit 1) else .arg k
+      out := out ++ [.num loTm hiTm]
+      if lo ≥ 1 then out := out ++ [.num (.lit 0) hiTm]
+  if hi ≤ 65536 then
+    out := out ++ [.num loTm (.lit hi)]
+    if lo ≥ 1 then out := out ++ [.num (.lit 0) (.lit hi)]
   return out
 
 def loose1 (argc : Nat) (ls : List Lens) (q : Need.Ret) (c : Cx) (r : Nat) : Option Need.Ret :=
@@ -195,8 +201,11 @@ def loose1 (argc : Nat) (ls : List Lens) (q : Need.Ret) (c : Cx) (r : Nat) : Opt
     | .lit k => if d ≤ 4 * k + 4096 then some (.into p lo (.lit d) null) else none
     | .sub H (.lit _) => if d ≤ tmN c H then some (strictly (tmN c H - d) H p null) else none
     | _ => none
+  | .num (.lit a) (.sub (.arg k) _) => if r ≤ tmN c (.arg k) then some (.num (.lit (min a r)) (.arg k)) else none
+  | .num (.lit a) (.arg k) => if r ≤ tmN c (.arg k) then some (.num (.lit (min a r)) (.arg k)) else none
+  | .num (.lit a) (.lit k) => if r ≤ 4 * k + 4096 && r ≤ 65536 then some (.num (.lit (min a r)) (.lit (max k r))) else none
   | .num lo (.sub (.arg k) _) => if r ≤ tmN c (.arg k) then some (.num lo (.arg k)) else none
-  | .num lo (.lit k) => if r ≤ 4 * k + 4096 && r ≤ 65536 then some (.num lo (.lit r)) else none
+  | .num lo (.lit k) => if r ≤ 4 * k + 4096 && r ≤ 65536 then some (.num lo (.lit (max k r))) else none
   | _ => none
 
 def holds1 (argc : Nat) (ls : List Lens) (s : Study) (facts : Array (List OutRow.Fact)) (h : Nat) (fs : List OutRow.Fact) (q : Need.Ret) (n : Nat) : R Bool := do

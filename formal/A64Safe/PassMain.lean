@@ -77,27 +77,20 @@ def soften (writes : Bool) (row : String) : String :=
 def unsure (row : String) : String :=
   (row.replace "\tinput\t" "\tunknown\t").replace "seen in a run of the model, no theorem" "seen in a run of the model with an answer that the contract of the own callee allows, no theorem"
 
-def stripOwnAssumes (row : String) (extra : List String) : String :=
-  match row.splitOn "; [assume " with
-  | [pre, rest] =>
-    match rest.splitOn "]" with
-    | inside :: tail =>
-      let kept := (inside.splitOn " ").filter fun n =>
-        n != "" && !n.startsWith "contract:old_" && !n.startsWith "callee:old_"
-      let all := (kept ++ extra).eraseDups
-      let tag := if all.isEmpty then "" else s!"; [assume {" ".intercalate all}]"
-      pre ++ tag ++ "]".intercalate tail
-    | [] => row
-  | _ =>
-    let all := extra.eraseDups
-    row ++ if all.isEmpty then "" else s!"; [assume {" ".intercalate all}]"
-
-def witnessRow (name : String) (row : String) (extra : List String) : String :=
+def witnessRow (r : Req) (row : String) (wpc : BitVec 64) (wtags : List String) : String :=
   match row.splitOn "\t" with
-  | [f, pc, kind, _, _, why] =>
-    let clean := (((why.replace "; seen in a run of the model with invented answers of the callee, no theorem" "").replace "; seen in a run of the model with an answer that the contract of the own callee allows, no theorem" "").replace "; seen in a run of the model, no theorem" "").replace "; the run needs a value that the model leaves open, so it decides nothing" ""
-    let k := if ["outside", "contract", "div0", "min_div", "shift", "null"].contains kind then kind else "outside"
-    "\t".intercalate [f, pc, k, "input", name ++ ".leaves", stripOwnAssumes clean extra]
+  | [f, _, kind, _, _, why] =>
+    let kept := (why.splitOn "; ").filter fun part =>
+      let p := part.trimAscii.toString
+      p != "" &&
+      !p.startsWith "seen in a run of the model" &&
+      !p.startsWith "the run needs a value that the model leaves open" &&
+      !p.startsWith "assumes of " &&
+      !p.startsWith "rests on the contract of " &&
+      !p.startsWith "[assume "
+    let base := "; ".intercalate kept
+    let k := if ["outside", "contract", "div0", "min_div", "shift", "null", "brk"].contains kind then kind else "outside"
+    "\t".intercalate [f, hx (wpc - 0x10000#64).toNat, k, "input", r.name ++ ".leaves", base ++ searchTags r wtags]
   | _ => row
 
 def searchRow (r : Req) (h : A64Safe.LinkSearch.Hit) : String :=
@@ -144,9 +137,9 @@ def step (wide : List String) (done : List Done) (r : Req) (allReqs : List Req :
         if r'.nullFnArgs.any fun j => A64Safe.OutRow.natOf (c.as.getD j default) != 0 then none
         else linkWitness r' l c seed allReqs true
       match witOpt with
-      | some (wt, _, wtags) =>
+      | some (wt, wpc, wtags) =>
         let whyTxt := ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ")
-        let wrow := witnessRow r.name v.row wtags
+        let wrow := witnessRow r' v.row wpc wtags
         ({ name := r.name, deal := none, why := whyTxt, globs := [], depth := 0, text := "", deps := [], assumes := [], rows := [wrow] }, some (paper wt), false)
       | none =>
         match searchLink r' allReqs true (some l.o.u.sig.depth) with
@@ -187,7 +180,8 @@ def step (wide : List String) (done : List Done) (r : Req) (allReqs : List Req :
     let ds := l.o.u.sig.depth
     let full := if ties.isEmpty then 0 else below ties
     let own := if ready.isEmpty then "" else (ownSrc r.name l.o.u ties (usesPtr l) v.lean).getD ""
-    let (deal, gets, why, sure, beside, tell) : Option Deal × String × String × List Nat × Option (Deal × Nat) × Thunk (List (Deal × String)) := match shapeOf r.name r.args r'.globs l true with
+    let isNull := (onlyNull r).isSome
+    let (deal, gets, why, sure, beside, tell) : Option Deal × String × String × List Nat × Option (Deal × Nat) × Thunk (List (Deal × String)) := match shapeOf r.name (filledIn r').args r'.globs l true with
       | .error e => (none, "", e, [], none, Thunk.pure [])
       | .ok s =>
         if s.mixed && triesIn v.lean then (none, "", "an argument in a floating point register, in a function that repeats an exclusive access", [], none, Thunk.pure []) else
@@ -203,8 +197,8 @@ def step (wide : List String) (done : List Done) (r : Req) (allReqs : List Req :
           let other := if r'.globs.isEmpty && !s.mixed then A64Safe.Fill.closeOf l E (full.map (·.at_)) else none
           let src (D' : Deal) (new all : List A64Safe.Fill.Sure) : String :=
             if new.isEmpty then "" else A64Safe.Fill.text r.name l.o.u.sig.ret l.o.u.sig.args D' new ++ A64Safe.Fill.swornText r.name l.o.u D all ties
-          (some E, s.dealSrc D ties ++ s.getsSrc v.lean ties ++ src D full full ++ src E other.toList (full ++ other.toList), "", full.map (·.at_), other.map fun q => (A64Safe.Fill.best E [q], q.at_),
-            Thunk.mk fun _ => if s.mixed then [] else (A64Safe.Give.tells r' s v.lean ties).map fun (D, t) => (D, v.lean ++ t))
+          (some E, s.dealSrc D ties ++ s.getsSrc v.lean ties (if isNull then "filled" else "settled") ++ src D full full ++ src E other.toList (full ++ other.toList), "", full.map (·.at_), other.map fun q => (A64Safe.Fill.best E [q], q.at_),
+            Thunk.mk fun _ => if s.mixed || isNull then [] else (A64Safe.Give.tells r' s v.lean ties).map fun (D, t) => (D, v.lean ++ t))
     let text := v.lean ++ gets
     let rows := if own == "" then [] else claim r.name (toString (ds + full)) assumes more (sure := backs)
     ({ name := r.name, deal := deal, why := why, globs := r'.globs, depth := ds + full, text := text, deps := deps, assumes := assumes, rows := rows, sure := sure, near := beside, tell := tell, far := farOf l.o.u ties, backs := backs }, some (page (String.join (deps.map (·.2)) ++ text ++ own)), false)
