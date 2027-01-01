@@ -188,8 +188,8 @@ def tailsOf (p : Plan) (bs : List Blk) (c : Cfg) (l : List Aid) : List Aid :=
     | _, _ => a
 
 def known : Size → Bool
-  | .lit _ => true
-  | .mul (.lit s) (.arg _) => 0 < s && s % 4 == 0
+  | .lit _ | .arg _ => true
+  | .mul (.lit s) (.arg _) => 0 < s
   | _ => false
 
 def Plan.ok (p : Plan) (bs : List Blk) (size : Size) (c : Cfg) (ap : List (Nat × Size)) (tos : List Aid) : Bool :=

@@ -173,6 +173,40 @@ def Shape.dealSrc (s : Shape) (D : Deal) (ts : List Tie) : String :=
   s!"def {f}.linked (img : Mem) (entry : BitVec 64){gsBind "g" ng} : Prop :=\n  ∃ callee data : Nat → BitVec 64, entry.toNat % 4 = 0 ∧ Placed img entry {f}.fn.u.code callee data ∧ A64Run.Holds img {f}.fn.u.data data ∧\n    GMapOk {f}.fn {gs} data ∧ {ties}True\n\n" ++
   s!"theorem {f}.aligned \{img : Mem} \{entry : BitVec 64}{(gsBind "g" ng).replace "(" "{" |>.replace ")" "}"} : {f}.linked img entry{gsApp "g" ng} → entry.toNat % 4 = 0 := fun ⟨_, _, h, _⟩ => h\n\n"
 
+def vcBodyOf (f : String) (said : String) (k : String) : Option (String × String × String) := do
+  let (_, rest) ← match said.splitOn s!"theorem {f}.vc{k} " with | [_, r] => some ("", r) | _ => none
+  let (hdr, body0) ← match rest.splitOn " := by\n" with | h :: t => some (h, " := by\n".intercalate t) | _ => none
+  let body := (body0.splitOn "\n\n").headD ""
+  if (body.splitOn " ").any fun w => (w.trimAsciiStart.toString.replace "(" "").startsWith "hap" then none
+  let (binds, goal) ← match hdr.splitOn " :\n  " with | [b, g] => some (b, g) | _ => none
+  let hTy ← match binds.splitOn " (h : " with
+    | [_, hRest] => if hRest.endsWith ")" then some (hRest.dropEnd 1).toString else none
+    | _ => none
+  return (hTy, goal, body)
+
+def staysFreeOf (f : String) (said : String) : Option String := do
+  let (_, rest) ← match said.splitOn s!"theorem {f}.stays " with | [_, r] => some ("", r) | _ => none
+  let (hdr, body0) ← match rest.splitOn " := by\n" with | h :: t => some (h, " := by\n".intercalate t) | _ => none
+  if (hdr.splitOn " (hap").length == 1 then none
+  let body := (body0.splitOn "\n\n").headD ""
+  let parts := body.splitOn "\n  · "
+  if parts.length < 2 then none
+  let arms := parts.drop 1
+  let mut out := "(by\n    intro h as hi\n    unfold " ++ f ++ ".inv at hi\n    split at hi\n"
+  for arm in arms.dropLast do
+    let lines := arm.splitOn "\n"
+    let first := (lines.headD "").trimAscii.toString
+    let rename := if first.startsWith "rename_i " then first else ""
+    let callLine := if rename == "" then first else ((lines.getD 1 "").trimAscii.toString)
+    let k ← match callLine.splitOn s!"kernel_exact {f}.vc" with
+      | [_, r] => some ((r.splitOn " ").headD "")
+      | _ => none
+    let (hTy, goal, vcBody) ← vcBodyOf f said k
+    let ind := "\n".intercalate ((vcBody.splitOn "\n").map fun l => "        " ++ l.trimAsciiStart.toString)
+    out := out ++ "    · " ++ (if rename == "" then "" else rename ++ "\n      ") ++
+      s!"exact (show {goal} from by\n        have h : {hTy} := hi\n{ind})\n"
+  return out ++ "    · exact hi.elim)"
+
 def Shape.getsSrc (s : Shape) (said : String) (ts : List Tie) : String := Id.run do
   let f := s.name
   let u := s.l.o.u
@@ -209,8 +243,9 @@ def Shape.getsSrc (s : Shape) (said : String) (ts : List Tie) : String := Id.run
   let init := String.join (List.replicate nh "⟨rfl, ") ++ "True.intro" ++ String.join (List.replicate nh "⟩")
   let rs := String.join (rooms.map (" " ++ ·))
   let inv := if (said.splitOn s!"theorem {f}.starts ").length > 1 then s!"({f}.starts{as}{gas}{rs})" else s!"(show {f}.inv{as}{gas} 0 _ from {init})"
+  let staysArg := (staysFreeOf f said).getD s!"({f}.stays{as}{gas}{rs})"
   if ts.isEmpty && !many then
-    let keep := if s.wr then s!"(I := {f}.inv{as}{gas}) (.inr ⟨rfl, by kernel_rfl, {f}.stays{as}{gas}{rs}, {inv}⟩)" else "(I := fun _ _ => True) (.inl (by kernel_rfl))"
+    let keep := if s.wr then s!"(I := {f}.inv{as}{gas}) (.inr ⟨rfl, by kernel_rfl, {staysArg}, {inv}⟩)" else "(I := fun _ _ => True) (.inl (by kernel_rfl))"
     let told := ((((said.splitOn s!"theorem {f}.settled ").getD 1 "").splitOn " := by\n").headD "").splitOn s!"∃ ans, Heard {f}.fn.u base s ans ∧ "
     let hs := if told.length == 2 then "obtain ⟨_, _, hs⟩" else "have hs"
     out := out ++ s!"  {hs} := {f}.settled img entry callee data hl hd t hp{as}{gas} {at_}{rs}{hg} M hM hB\n"
@@ -222,7 +257,7 @@ def Shape.getsSrc (s : Shape) (said : String) (ts : List Tie) : String := Id.run
     out := out ++ s!"  have hi : {hi}\n"
     let ck := if ng == 0 then s!"(ocheck_ok {f}.checked).2.2" else s!"{f}.checked"
     let fit := if ts.isEmpty then "hp hM" else "(A64Safe.Pass.pre_less hp (by decide)) (A64Safe.Pass.lends_less hM (by decide))"
-    out := out ++ s!"  kernel_exact {if own then "A64Safe.Excl.gets_tried" else if s.mixed then s!"A64Safe.Pass.gets_mixed (us := {us})" else "A64Safe.Pass.gets_nest"} (I := {f}.inv{as}{gas}) {if own then "(hx rfl) " else ""}hH rfl rfl {fit} {f}.certified (by kernel_rfl) rfl hi {ck} (by kernel_rfl)\n    hl hd hgmap rfl {at_} hs rfl ({f}.stays{as}{gas}{rs}) {inv} {keep} (by kernel_rfl)\n\n#print axioms {f}.gets\n\n"
+    out := out ++ s!"  kernel_exact {if own then "A64Safe.Excl.gets_tried" else if s.mixed then s!"A64Safe.Pass.gets_mixed (us := {us})" else "A64Safe.Pass.gets_nest"} (I := {f}.inv{as}{gas}) {if own then "(hx rfl) " else ""}hH rfl rfl {fit} {f}.certified (by kernel_rfl) rfl hi {ck} (by kernel_rfl)\n    hl hd hgmap rfl {at_} hs rfl {staysArg} {inv} {keep} (by kernel_rfl)\n\n#print axioms {f}.gets\n\n"
   return out
 
 def casesProof (k : Nat) (pad : String := "    ") (idx : Nat := 0) : List (Nat × Nat × Nat) → String
