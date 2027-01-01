@@ -25,7 +25,11 @@ def scripts():
 
 
 def old_name(n):
-    return 'old_' + n.replace('.', '_')
+    s = 'old_' + n.replace('.', '_')
+    raw = s.encode('utf-8', errors='surrogateescape')
+    if len(raw) <= 160:
+        return s
+    return raw[:143].decode('utf-8', errors='ignore') + '_' + digest(n)[:16]
 
 
 class Store:
