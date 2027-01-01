@@ -2,7 +2,7 @@ import collections, re
 
 PLAIN = set('types:debug types:sigs types:clone len:debug len:sigs buffers globals fields links objects:apart no_pac floats_ok fpcr0 border:debug'.split())
 WORDS = ['isa:wide', 'one_thread', 'aligned:atomic', 'excl_ends', 'len:ptrdiff']
-FACTS = ['top_byte', 'guard:fixed', 'got:fixed', 'tls:block', 'border:source', 'source:given']
+FACTS = ['top_byte', 'guard:fixed', 'got:fixed', 'tls:block', 'border:source', 'source:given', 'lifecycle:arena', 'lifecycle:bailout']
 SYSTEM = ['stack:N', *FACTS, 'table:fixed:SECTION', 'words:F', 'given:F']
 CHECKED = {'addresses'}
 OF_KIND = {'stack:8M': 'stack', 'aligned:args': 'align', 'aligned:loaded': 'align', 'aligned:heap': 'align', 'quad_elems': 'align', 'args_writable': 'const_write', 'loaded_writable': 'const_write', 'loaded_alive': 'dangling'}

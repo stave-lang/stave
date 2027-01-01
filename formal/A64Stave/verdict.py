@@ -11,7 +11,7 @@ LIBRARY = set('memcpy memmove memset memcmp memchr strlen strnlen strcpy strncpy
               'printf fprintf sprintf snprintf vsnprintf puts ext_read ext_sum ext_log ext_fail'.split())
 SILENT = ('const_write', 'falls', 'stack', 'dangling', 'heap_unwritten', 'format', 'align', 'float_int')
 CUTS = ('shift', 'align', 'float_int')
-NAMED = set('types:debug types:sigs types:clone len:debug len:sigs buffers globals fields links objects:apart one_thread no_pac floats_ok fpcr0 border:debug border:source source:given isa:wide aligned:atomic excl_ends len:ptrdiff top_byte guard:fixed got:fixed tls:block'.split())
+NAMED = set('types:debug types:sigs types:clone len:debug len:sigs buffers globals fields links objects:apart one_thread no_pac floats_ok fpcr0 border:debug border:source source:given isa:wide aligned:atomic excl_ends len:ptrdiff top_byte guard:fixed got:fixed tls:block lifecycle:arena lifecycle:bailout'.split())
 NEVER = {'border:base', 'globals:section', 'aligned:offset', 'heap:written'}
 NAMED_OF = ('need', 'words')
 STANDARD = set('memcpy memmove memset memcmp memchr strlen strnlen strcpy strncpy strcat strncat strcmp strncmp strchr strrchr strstr malloc calloc realloc aligned_alloc reallocarray free abort exit '

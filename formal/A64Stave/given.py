@@ -136,6 +136,7 @@ def contract(e):
 class Given:
     def __init__(self):
         self.names, self.pointers, self.holds, self.words, self.refused = {}, {}, {}, {}, {}
+        self.arena_alloc, self.arena_reset, self.may_bailout, self.shutdown = {}, {}, set(), set()
 
     def read(self, paths):
         self.__init__()
@@ -151,6 +152,17 @@ class Given:
                     self.take(name, e)
 
     def take(self, name, e):
+        if isinstance(e, dict) and name != '*':
+            if e.get('arena_alloc'):
+                self.arena_alloc[name] = str(e['arena_alloc'])
+            if e.get('arena_reset'):
+                self.arena_reset[name] = str(e['arena_reset'])
+            if e.get('may_bailout'):
+                self.may_bailout.add(name)
+            if e.get('shutdown'):
+                self.shutdown.add(name)
+            if 'contract' not in e and 'holds' not in e and any(k in e for k in ('arena_alloc', 'arena_reset', 'may_bailout', 'shutdown')):
+                return
         held = isinstance(e, dict) and isinstance(e.get('holds'), dict)
         try:
             c = contract(e['holds'] if held else e)
