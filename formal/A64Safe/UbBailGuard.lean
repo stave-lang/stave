@@ -111,9 +111,9 @@ private theorem disjGuardAcc_ne {W : World} {D : Nat} {specs : List GuardSpec}
   · obtain ⟨s, hs1, hs2⟩ := List.any_eq_true.mp hs
     obtain ⟨hne, hrt, hlo, hhi, h64⟩ := of_decide_eq_true hs2
     obtain ⟨o, ho1, ho2, _, ho4⟩ := hy.1
-    rw [hrt, root_sym] at ho4
-    have hlen : y.len = x.len := hy.2.2.1
-    have hj2_lt : (o + r).toNat < s.n := by omega
+    rw [hrt] at ho4
+    have hr0 : W.R (symR s.k) = (W.data s.k).toNat := root_sym _ _ _
+    rw [hr0] at ho4
     have hj2_64 : (o + r).toNat < 18446744073709551616 := by omega
     have hst : (s.k, s.n) ∈ specs.map fun s => (s.k, s.n) :=
       List.mem_map.mpr ⟨s, hs1, rfl⟩
@@ -127,7 +127,9 @@ private theorem disjGuardAcc_ne {W : World} {D : Nat} {specs : List GuardSpec}
       j hj_n hj64 (o + r).toNat hj2_lt hj2_64 (heq.trans haddr)
   · obtain ⟨hrt, hlo, h64, hsep⟩ := of_decide_eq_true hself
     obtain ⟨o, ho1, ho2, _, ho4⟩ := hy.1
-    rw [hrt, root_sym] at ho4
+    rw [hrt] at ho4
+    have hr0 : W.R (symR b.spec.k) = (W.data b.spec.k).toNat := root_sym _ _ _
+    rw [hr0] at ho4
     have hlen : y.len = x.len := hy.2.2.1
     have hq_eq : x.a + BitVec.ofNat 64 r = W.data b.spec.k + BitVec.ofNat 64 (o + r).toNat := by
       apply BitVec.eq_of_toNat_eq
@@ -168,9 +170,9 @@ theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.len
     Sim c W Bp.empty nextB (GbG.init specs) (nextABG c specs) (fun a b => a == b) chk (RelBG W specs) where
   rel0 := by
     refine ⟨?_, ?_⟩
-    · unfold GbG.init
-      rw [List.map_map]
-      simp
+    · induction specs with
+      | nil => rfl
+      | cons _ _ ih => simp [GbG.init, ih]
     · intro b hb
       obtain ⟨s, _, rfl⟩ := List.mem_map.mp hb
       exact ⟨fun _ _ _ _ _ _ => rfl, fun _ _ _ hin => by cases hin⟩
@@ -185,12 +187,13 @@ theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.len
     have hR := h.ok
     unfold nextABG
     rw [hs]
+    simp only []
     refine ⟨?_, ?_⟩
     · rw [fold_map_spec]; exact hr.1
     · intro b' hb'
       cases hacc : accs c.al A (c.code[i]'hl) with
       | nil =>
-        rw [List.foldl_nil] at hb' ⊢
+        rw [hacc, List.foldl_nil] at hb' ⊢
         have hno : ∀ y, y ∈ accs c.al A (c.code[i]'hl) → y.st = false := by
           rw [hacc]; intro y hy; cases hy
         refine ⟨fun hm' j hj_lo hj_hi hj_n hj64 => ?_,
@@ -205,6 +208,7 @@ theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.len
           | nil => rfl
           | cons _ _ => simp at hlen1
         subst hys
+        rw [hacc] at hb' ⊢
         simp only [List.foldl_cons, List.foldl_nil] at hb' ⊢
         obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hb'
         have hbt : b.spec ∈ specs := by
@@ -223,7 +227,11 @@ theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.len
         | true =>
           simp only [Bool.not_true, Bool.false_eq_true, ite_false]
           refine ⟨fun hm' j hj_lo hj_hi hj_n hj64 => ?_, fun j hj_n hj64 hin => ?_⟩
-          · simp only [Bool.or_eq_false_iff, Bool.not_eq_false'] at hm'
+          · rw [Bool.or_eq_false_iff] at hm'
+            have hm2 : disjGuardAcc c.D specs b y = true := by
+              cases hdq : disjGuardAcc c.D specs b y with
+              | false => rw [hdq] at hm'; cases hm'.2
+              | true => rfl
             unfold nextB
             rw [Bool.or_eq_false_iff]
             refine ⟨(hr.2 b hb).1 hm'.1 j hj_lo hj_hi hj_n hj64, ?_⟩
@@ -232,7 +240,7 @@ theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.len
             obtain ⟨z, hz1, hz2⟩ := accs_ok hR hA hp hsat him hx
             rw [hacc] at hz1
             cases List.mem_singleton.mp hz1
-            have hne := disjGuardAcc_ne hD hbt hz2 hm'.2 hj_lo hj_hi hj_n hj64
+            have hne := disjGuardAcc_ne hD hbt hz2 hm2 hj_lo hj_hi hj_n hj64
             simp [hst, hne]
           · split at hin
             · next hcond =>
@@ -258,7 +266,9 @@ theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.len
                 obtain ⟨o, ho1, ho2, _, ho4⟩ := hx2.1
                 have ho : o = y.a.lo := by omega
                 subst ho
-                rw [hrt, root_sym] at ho4
+                rw [hrt] at ho4
+                have hr0 : W.R (symR b.spec.k) = (W.data b.spec.k).toNat := root_sym _ _ _
+                rw [hr0] at ho4
                 unfold nextB
                 rw [Bool.or_eq_true]
                 refine Or.inr (List.any_eq_true.mpr ⟨x, hx1, ?_⟩)
@@ -304,7 +314,9 @@ theorem bail_guard_atomic {c : Cfg} {W : World} (h : Starts c W) (specs : List G
   unfold GbG.safe at hat
   rw [Bool.or_eq_true] at hat
   rcases hat with hmay | hcov
-  · exact Or.inl ((hrel.2 b hb).1 (Bool.not_eq_true'.mp hmay))
+  · cases hbm : b.gMay with
+    | false => exact Or.inl ((hrel.2 b hb).1 rfl)
+    | true => rw [hbm] at hmay; cases hmay
   · exact Or.inr fun k hk1 hk2 => (hrel.2 b hb).2 k hk1 hk2 (coverL_ok hcov k (Nat.zero_le _) hk1)
 
 end A64Safe.Ub

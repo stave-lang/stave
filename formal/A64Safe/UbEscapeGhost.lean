@@ -126,7 +126,7 @@ private theorem nextE_safe_hit {W : World} {banned : List Root} {os : List (Root
   unfold nextE
   rw [touches_eq_singleton hx]
   have hpos : (x.st && decide ((a - x.a).toNat < x.len)) = true := by simp [hst, hlt]
-  rw [List.find?_cons_of_pos hpos]
+  simp only [List.find?_cons, hpos]
   exact if_pos hs
 
 private theorem nextE_clean_preserve {W : World} {banned : List Root} {os : List (Root × Int × Int)}
@@ -253,7 +253,9 @@ private theorem disjSlotAcc_ne {W : World} {D : Nat} {slots : List SlotSpec}
   · obtain ⟨s, hs1, hs2⟩ := List.any_eq_true.mp hs
     obtain ⟨hne, hrt, hlo, hhi, h64⟩ := of_decide_eq_true hs2
     obtain ⟨o, ho1, ho2, _, ho4⟩ := hy.1
-    rw [hrt, root_sym] at ho4
+    rw [hrt] at ho4
+    have hr0 : W.R (symR s.1) = (W.data s.1).toNat := root_sym _ _ _
+    rw [hr0] at ho4
     have hlen : y.len = x.len := hy.2.2.1
     have hj2_lt : (o + (r : Int)).toNat - s.2 < 8 := by omega
     have hsum : s.2 + ((o + (r : Int)).toNat - s.2) = (o + (r : Int)).toNat := by omega
@@ -268,7 +270,9 @@ private theorem disjSlotAcc_ne {W : World} {D : Nat} {slots : List SlotSpec}
       j hj ((o + (r : Int)).toNat - s.2) hj2_lt (heq.trans haddr)
   · obtain ⟨hrt, hlo, h64, hsep⟩ := of_decide_eq_true hself
     obtain ⟨o, ho1, ho2, _, ho4⟩ := hy.1
-    rw [hrt, root_sym] at ho4
+    rw [hrt] at ho4
+    have hr0 : W.R (symR b.k) = (W.data b.k).toNat := root_sym _ _ _
+    rw [hr0] at ho4
     have hlen : y.len = x.len := hy.2.2.1
     have hfit := hD.fit (b.k, b.off) hb
     have hq_eq : x.a + BitVec.ofNat 64 r = W.data b.k + BitVec.ofNat 64 (o + r).toNat := by
@@ -291,9 +295,9 @@ theorem escape_ghost_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.l
       (fun a b => a == b) chk (RelE W slots) where
   rel0 := by
     refine ⟨?_, ?_⟩
-    · unfold Eb.init
-      rw [List.map_map]
-      simp
+    · induction slots with
+      | nil => rfl
+      | cons _ _ ih => simp [Eb.init, ih]
     · intro b _ _ _ _; rfl
   le a b g h1 h2 := by rw [← beq_iff_eq.mp h1]; exact h2
   step := by
@@ -306,12 +310,13 @@ theorem escape_ghost_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.l
     have hR := h.ok
     unfold nextAE
     rw [hs]
+    simp only []
     refine ⟨?_, ?_⟩
     · rw [fold_map_key]; exact hr.1
     · intro b' hb'
       cases hacc : accs c.al A (c.code[i]'hl) with
       | nil =>
-        rw [List.foldl_nil] at hb' ⊢
+        rw [hacc, List.foldl_nil] at hb' ⊢
         refine fun hd j hj => ?_
         rw [nextE_no_hit]
         · exact hr.2 b' hb' hd j hj
@@ -327,6 +332,7 @@ theorem escape_ghost_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.l
           | nil => rfl
           | cons _ _ => simp at hlen1
         subst hys
+        rw [hacc] at hb' ⊢
         simp only [List.foldl_cons, List.foldl_nil] at hb' ⊢
         obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hb'
         have hbt : (b.k, b.off) ∈ slots := by
@@ -392,7 +398,9 @@ theorem escape_ghost_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.l
                 obtain ⟨o, ho1, ho2, _, ho4⟩ := hx2.1
                 have ho : o = (b.off : Int) := by omega
                 subst ho
-                rw [hrt, root_sym] at ho4
+                rw [hrt] at ho4
+                have hr0 : W.R (symR b.k) = (W.data b.k).toNat := root_sym _ _ _
+                rw [hr0] at ho4
                 refine fun _ j hj => nextE_safe_hit hx1 hstx ?_ (hs_all x hx1)
                 have := x.a.isLt
                 have := (W.data b.k).isLt
@@ -454,6 +462,8 @@ theorem clean_at_exit_or_bail {c : Cfg} {W : World} (h : Starts c W)
   rw [← hrel.1] at hq
   obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hq
   have hnd := List.all_eq_true.mp kb b hb
-  exact hrel.2 b hb (Bool.not_eq_true'.mp hnd) k hklt
+  cases hbd : b.dirty with
+  | false => exact hrel.2 b hb rfl k hklt
+  | true => rw [hbd] at hnd; cases hnd
 
 end A64Safe.Ub

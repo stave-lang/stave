@@ -1,4 +1,5 @@
 import argparse
+import bisect
 import collections
 import dataclasses
 import json
@@ -127,6 +128,7 @@ class FuncIR:
 class BinaryIR:
     funcs: dict = dataclasses.field(default_factory=dict)
     table_hooks: set = dataclasses.field(default_factory=set)
+    fini_hooks: set = dataclasses.field(default_factory=set)
     global_sizes: dict = dataclasses.field(default_factory=dict)
     global_ro: set = dataclasses.field(default_factory=set)
     global_tls: set = dataclasses.field(default_factory=set)
@@ -387,15 +389,281 @@ def _base_glob(gkey):
     return gkey
 
 
+def _read_uleb128(buf, pos, end):
+    val = 0
+    shift = 0
+    while pos < end:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7f) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+    return val, pos
+
+
+def _read_enc_ptr(buf, pos, base_va, enc):
+    if enc == 0xff or enc == 0:
+        if enc == 0:
+            val, = struct.unpack_from('<Q', buf, pos)
+            return val, pos + 8
+        return None, pos
+    fmt = enc & 0x0f
+    rel = enc & 0x70
+    if fmt in (0x00, 0x04):
+        raw, = struct.unpack_from('<Q', buf, pos)
+        size = 8
+    elif fmt == 0x0c:
+        raw, = struct.unpack_from('<q', buf, pos)
+        size = 8
+    elif fmt == 0x03:
+        raw, = struct.unpack_from('<I', buf, pos)
+        size = 4
+    elif fmt == 0x0b:
+        raw, = struct.unpack_from('<i', buf, pos)
+        size = 4
+    else:
+        return None, pos
+    if rel == 0x10:
+        val = (base_va + raw) & ((1 << 64) - 1)
+    elif rel == 0x00:
+        val = raw & ((1 << 64) - 1)
+    else:
+        return None, pos + size
+    return val, pos + size
+
+
+def _extract_eh_frame_funcs(elf):
+    eh_idx = next((i for i, s in enumerate(elf.sec) if elf.sec_names.get(i) == '.eh_frame'), None)
+    if eh_idx is None:
+        return []
+    eh_va, eh_off, eh_size = elf.sec[eh_idx][3], elf.sec[eh_idx][4], elf.sec[eh_idx][5]
+    if eh_size <= 0 or eh_off + eh_size > len(elf.b):
+        return []
+    buf = elf.b[eh_off:eh_off + eh_size]
+    exec_secs = [(i, s[3], s[3] + s[5]) for i, s in enumerate(elf.sec) if s[1] == 1 and (s[2] & 4)]
+    cies = {}
+    out = []
+    pos = 0
+    while pos + 4 <= eh_size:
+        rec_start = pos
+        length, = struct.unpack_from('<I', buf, pos)
+        pos += 4
+        if length == 0:
+            break
+        if length == 0xffffffff:
+            if pos + 8 > eh_size:
+                break
+            length, = struct.unpack_from('<Q', buf, pos)
+            pos += 8
+        rec_end = pos + length
+        if rec_end > eh_size or pos + 4 > rec_end:
+            break
+        cie_ptr_off = pos
+        cie_id, = struct.unpack_from('<I', buf, pos)
+        pos += 4
+        if cie_id == 0:
+            # CIE entry: skip version(1)
+            if pos + 1 > rec_end:
+                pos = rec_end
+                continue
+            pos += 1
+            aug_end = buf.find(b'\0', pos, rec_end)
+            if aug_end == -1:
+                pos = rec_end
+                continue
+            aug = buf[pos:aug_end].decode('ascii', 'ignore')
+            pos = aug_end + 1
+            _, pos = _read_uleb128(buf, pos, rec_end)  # code_align
+            _, pos = _read_uleb128(buf, pos, rec_end)  # data_align (sleb skipped cleanly)
+            _, pos = _read_uleb128(buf, pos, rec_end)  # ret_reg
+            fde_enc = 0x00
+            if aug.startswith('z'):
+                aug_len, pos = _read_uleb128(buf, pos, rec_end)
+                aend = min(pos + aug_len, rec_end)
+                for ch in aug[1:]:
+                    if pos >= aend:
+                        break
+                    if ch == 'L':
+                        pos += 1
+                    elif ch == 'P':
+                        penc = buf[pos]
+                        pos += 1
+                        _, pos = _read_enc_ptr(buf, pos, eh_va + pos, penc)
+                    elif ch == 'R':
+                        fde_enc = buf[pos]
+                        pos += 1
+            cies[rec_start] = fde_enc
+        else:
+            cie_off = cie_ptr_off - cie_id
+            fde_enc = cies.get(cie_off, 0x00)
+            pc_begin, pos2 = _read_enc_ptr(buf, pos, eh_va + pos, fde_enc)
+            if pc_begin is not None and pos2 < rec_end:
+                fmt = fde_enc & 0x0f
+                if fmt in (0x03, 0x0b) and pos2 + 4 <= rec_end:
+                    pc_range, = struct.unpack_from('<I', buf, pos2)
+                elif fmt in (0x00, 0x04, 0x0c) and pos2 + 8 <= rec_end:
+                    pc_range, = struct.unpack_from('<Q', buf, pos2)
+                else:
+                    pc_range = 0
+                if pc_range >= 4:
+                    sec_idx = next((i for i, lo, hi in exec_secs if lo <= pc_begin < hi), None)
+                    if sec_idx is not None:
+                        out.append((sec_idx, pc_begin, pc_range))
+        pos = rec_end
+    return out
+
+
+def _extract_rela_dyn(elf):
+    got_rel = {}
+    for s in elf.sec:
+        if s[1] == 4:
+            for o in range(s[4], s[4] + s[5], s[9] or 24):
+                if o + 24 > len(elf.b):
+                    break
+                off, info, add = struct.unpack_from('<QQq', elf.b, o)
+                rkind = info & 0xffffffff
+                if rkind == 1027 and add > 0:
+                    got_rel[off] = add
+    return got_rel
+
+
+def _build_data_syms(elf):
+    syms = []
+    for name, kind, sec, val, size in elf.syms:
+        if 0 < sec < 0xff00 and kind != 2 and name and not name.startswith('.') and size > 0:
+            if not (elf.sec[sec][2] & 4):
+                syms.append((val, val + size, name, size, not elf.is_writable_sec(sec)))
+    syms.sort()
+    starts = [x[0] for x in syms]
+    return starts, syms
+
+
+def _va_to_glob(elf, got_rel, data_starts, data_syms, target_va, depth=0):
+    if depth > 2:
+        return None
+    if target_va in elf.got:
+        return elf.got[target_va], 0, 0, False, True
+    if target_va in got_rel:
+        inner = _va_to_glob(elf, got_rel, data_starts, data_syms, got_rel[target_va], depth + 1)
+        if inner is not None:
+            return inner[0], inner[1], inner[2], inner[3], True
+    sec = elf.sec_by_va(target_va)
+    if sec is None or (elf.sec[sec][2] & 4):
+        return None
+    s = elf.sec[sec]
+    is_ro = not elf.is_writable_sec(sec)
+    if data_starts:
+        pos = bisect.bisect_right(data_starts, target_va) - 1
+        if 0 <= pos < len(data_syms):
+            lo, hi, name, size, sro = data_syms[pos]
+            if lo <= target_va < hi:
+                return name, target_va - lo, size, sro, False
+    sname = elf.sec_names.get(sec, f'sec{sec}')
+    return f'{sname}+0x{target_va - s[3]:x}', 0, 0, is_ro, False
+
+
+def _resolve_linked_globs(elf, got_rel, data_starts, data_syms, fn, bir):
+    n = len(fn.words)
+    if n == 0:
+        return
+    targets = set()
+    for i, w in enumerate(fn.words):
+        t = _branch_target(i, w, n)
+        if t is not None:
+            targets.add(t)
+    pages = {}
+    for idx, w in enumerate(fn.words):
+        if idx in targets:
+            pages.clear()
+        pc_va = fn.base_va + 4 * idx
+        d = LIFT.decode_adrp(w, pc_va)
+        if d is not None:
+            rd, page_va = d
+            if rd < 31:
+                pages[rd] = (idx, page_va)
+            else:
+                pages.pop(rd, None)
+            continue
+        d = LIFT.decode_adr(w, pc_va)
+        if d is not None:
+            rd, target_va = d
+            pages.pop(rd, None)
+            res = _va_to_glob(elf, got_rel, data_starts, data_syms, target_va)
+            if res is not None:
+                gkey, goff, gsz, is_ro, is_got = res
+                fn.rel_globs[idx] = ('got' if is_got else 'adr', gkey, goff)
+                if gsz:
+                    bir.global_sizes[gkey] = max(bir.global_sizes.get(gkey, 0), gsz)
+                if is_ro:
+                    bir.global_ro.add(gkey)
+                    fn.static_ro.add(gkey)
+            continue
+        d = LIFT.decode_addlo(w)
+        if d is not None:
+            rd, rn, off = d
+            if rn in pages:
+                _, page_va = pages[rn]
+                target_va = page_va + off
+                res = _va_to_glob(elf, got_rel, data_starts, data_syms, target_va)
+                if res is not None:
+                    gkey, goff, gsz, is_ro, is_got = res
+                    fn.rel_globs[idx] = ('got' if is_got else 'addlo', gkey, goff)
+                    if gsz:
+                        bir.global_sizes[gkey] = max(bir.global_sizes.get(gkey, 0), gsz)
+                    if is_ro:
+                        bir.global_ro.add(gkey)
+                        fn.static_ro.add(gkey)
+            pages.pop(rd, None)
+            continue
+        d = LIFT.decode_memlo(w)
+        if d is not None:
+            mkind, _, _, rt, rn, off, is_load, is_gpr = d
+            if rn in pages:
+                _, page_va = pages[rn]
+                target_va = page_va + off
+                res = _va_to_glob(elf, got_rel, data_starts, data_syms, target_va)
+                if res is not None:
+                    gkey, goff, gsz, is_ro, is_got = res
+                    tag = 'got' if (is_got and is_load and is_gpr) else 'memlo'
+                    fn.rel_globs[idx] = (tag, gkey, goff)
+                    if gsz:
+                        bir.global_sizes[gkey] = max(bir.global_sizes.get(gkey, 0), gsz)
+                    if is_ro:
+                        bir.global_ro.add(gkey)
+                        fn.static_ro.add(gkey)
+            if is_load and is_gpr:
+                pages.pop(rt, None)
+            continue
+        LIFT.invalidate_pages(pages, w)
+
+
 def extract_binary(paths):
     bir = BinaryIR()
     for path in paths:
         obj = objects.Object(path)
         elf = obj.elf
         _extract_dwarf_field_names(obj, bir)
+        got_rel = _extract_rela_dyn(elf) if elf.kind != 1 else {}
+        data_starts, data_syms = _build_data_syms(elf) if elf.kind != 1 else ([], [])
+        va_to_name = {}
+        all_defs = []
+        for d in obj.defs:
+            if not d.name or d.size < 4:
+                continue
+            all_defs.append((d.name, d.section, d.value, d.size))
+            if elf.kind != 1:
+                va_to_name[d.value] = d.name
+        if elf.kind != 1:
+            for sec_idx, fva, fsz in _extract_eh_frame_funcs(elf):
+                if fva not in va_to_name:
+                    fname = f'sub_{fva:x}'
+                    va_to_name[fva] = fname
+                    all_defs.append((fname, sec_idx, fva, fsz))
         for sec_idx, rels in elf.relocs.items():
             sname = elf.section(sec_idx)
             if sname.startswith(('.data', '.init_array', '.fini_array')):
+                is_fini = sname.startswith('.fini_array')
                 for _, (rkind, sym, add) in rels.items():
                     if rkind == ABS64 and 0 <= sym < len(elf.syms):
                         tname, tkind, tsec, tval, _ = elf.syms[sym]
@@ -403,28 +671,41 @@ def extract_binary(paths):
                             local = obj.local_at(tsec, tval + add)
                             if local and local.name:
                                 bir.table_hooks.add(local.name)
+                                if is_fini:
+                                    bir.fini_hooks.add(local.name)
                             elif tkind == objects.FUNC and tname:
                                 bir.table_hooks.add(tname)
+                                if is_fini:
+                                    bir.fini_hooks.add(tname)
         if elf.kind != 1:
             for sec_idx, s in enumerate(elf.sec):
                 sname = elf.section(sec_idx)
-                if s[1] == 1 and sname.startswith(('.data', '.data.rel.ro')) and s[5] >= 8:
+                if s[1] == 1 and sname.startswith(('.data', '.data.rel.ro', '.fini_array')) and s[5] >= 8:
+                    is_fini = sname.startswith('.fini_array')
                     raw = elf.data(sec_idx, s[3], s[5] - (s[5] % 8))
                     for off in range(0, len(raw), 8):
                         va, = struct.unpack_from('<Q', raw, off)
-                        local = obj.local_at_va(va)
-                        if local and local.name:
-                            bir.table_hooks.add(local.name)
-        for d in obj.defs:
-            if not d.name or d.size < 4:
-                continue
-            raw = elf.data(d.section, d.value, d.size - (d.size % 4))
+                        name = va_to_name.get(va)
+                        if name:
+                            bir.table_hooks.add(name)
+                            if is_fini:
+                                bir.fini_hooks.add(name)
+            for off, add in got_rel.items():
+                sec = elf.sec_by_va(off)
+                sname = elf.sec_names.get(sec, '') if sec is not None else ''
+                if sname.startswith(('.data', '.init_array', '.fini_array')):
+                    name = va_to_name.get(add)
+                    if name:
+                        bir.table_hooks.add(name)
+                        if sname.startswith('.fini_array'):
+                            bir.fini_hooks.add(name)
+        for fname, fsec, fval, fsize in all_defs:
+            raw = elf.data(fsec, fval, fsize - (fsize % 4))
             words = [w for (w,) in struct.iter_unpack('<I', raw)]
-            rel = elf.relocs.get(d.section, {})
-            base_va = d.value if elf.kind != 1 else d.value
-            fn = FuncIR(name=d.name, path=path, base_va=base_va, words=words)
+            rel = elf.relocs.get(fsec, {})
+            fn = FuncIR(name=fname, path=path, base_va=fval, words=words)
             for idx, w in enumerate(words):
-                va = d.value + 4 * idx
+                va = fval + 4 * idx
                 r = rel.get(va)
                 op = w >> 26
                 if r is not None:
@@ -461,16 +742,20 @@ def extract_binary(paths):
                         continue
                 if op in (0b100101, 0b000101):
                     to = va + 4 * _sext(w & 0x3ffffff, 26)
-                    if op == 0b000101 and d.value <= to < d.value + d.size:
+                    if op == 0b000101 and fval <= to < fval + fsize:
                         continue
-                    target = obj.local_at(d.section, to) or (obj.local_at_va(to) if elf.kind != 1 else None)
-                    cname = target.name if target else (elf.plt.get(to) if elf.kind != 1 else None)
+                    cname = va_to_name.get(to) if elf.kind != 1 else None
+                    if not cname:
+                        target = obj.local_at(fsec, to)
+                        cname = target.name if target else (elf.plt.get(to) if elf.kind != 1 else None)
                     if cname:
                         if op == 0b100101:
                             fn.calls[idx] = cname
                         else:
                             fn.tail_calls[idx] = cname
-            bir.funcs[d.name] = fn
+            if elf.kind != 1:
+                _resolve_linked_globs(elf, got_rel, data_starts, data_syms, fn, bir)
+            bir.funcs[fname] = fn
     return bir
 
 
@@ -986,7 +1271,7 @@ def _dataflow(fn, bir, alloc_info):
     while work:
         i = work.popleft()
         visits[i] += 1
-        if visits[i] > 16:
+        if visits[i] > 8:
             continue
         regs = dict(in_regs[i])
         stack = dict(in_stack[i])
@@ -1172,11 +1457,14 @@ def _shutdown_reader_summary(fn, bir, alloc_info):
     return reads
 
 
-def discover_shutdowns(bir, g=None, bailouts=None, alloc_info=None):
-    seeds = set(bir.table_hooks)
+def discover_shutdowns(bir, g=None, bailouts=None, alloc_info=None, max_depth=3):
+    seeds = set(bir.fini_hooks)
     if g is not None:
         seeds |= set(g.shutdown)
     for name in bir.funcs:
+        if SHUTDOWN_RX.search(name):
+            seeds.add(name)
+    for name in bir.table_hooks:
         if SHUTDOWN_RX.search(name):
             seeds.add(name)
     for name, fn in bir.funcs.items():
@@ -1188,16 +1476,21 @@ def discover_shutdowns(bir, g=None, bailouts=None, alloc_info=None):
                 if callee and callee in bir.funcs:
                     seeds.add(callee)
     shutdown_fns = set()
-    q = collections.deque(s for s in seeds if s in bir.funcs)
+    q = collections.deque((s, 0) for s in sorted(seeds) if s in bir.funcs)
     while q:
-        cur = q.popleft()
+        cur, depth = q.popleft()
         if cur in shutdown_fns:
             continue
         shutdown_fns.add(cur)
+        if depth >= max_depth:
+            continue
         fn = bir.funcs[cur]
-        for callee in fn.direct_callees:
+        # Avoid walking from cleanup helpers through giant interpreter/dispatcher hubs.
+        if depth > 0 and len(fn.words) > 600 and cur not in seeds:
+            continue
+        for callee in sorted(fn.direct_callees):
             if callee in bir.funcs and callee not in shutdown_fns:
-                q.append(callee)
+                q.append((callee, depth + 1))
     readers = {}
     if alloc_info is not None:
         for name in sorted(shutdown_fns):
@@ -1413,11 +1706,50 @@ def analyze_function(fn, bir, alloc_info, bailouts):
                 last_zero = True
         return last_zero
 
+    def _reaches_without_clear(start, target, clear_sites):
+        seen = set()
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur == target:
+                return True
+            if cur != start and cur in clear_sites:
+                continue
+            for nxt in succ.get(cur, ()):
+                if nxt not in seen:
+                    stack.append(nxt)
+        return False
+
+    def _rev_reach(target):
+        seen = set()
+        stack = [target]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            for p in pred.get(cur, ()):
+                if p not in seen:
+                    stack.append(p)
+        return seen
+
+    clear_sites_by_slot = collections.defaultdict(set)
+    for cidx, cg, co in all_clears:
+        clear_sites_by_slot[(cg, co)].add(cidx)
+    _, pred = _build_cfg(fn)
+
     seen_temp_leaks = set()
     for bidx, callee, depth, chain in may_bail_sites:
+        can_reach_bail = _rev_reach(bidx)
+        reach_after_bail = _reachable_from(fn, [bidx])
         post_stores = []
         post_inits = set()
-        for j in range(bidx + 1, n):
+        for j in reach_after_bail:
+            if j <= bidx:
+                continue
             for ev in out_events.get(j, ()):
                 if ev[0] == 'gstore':
                     post_stores.append((j, ev[1], ev[2], ev[4]))
@@ -1426,11 +1758,12 @@ def analyze_function(fn, bir, alloc_info, bailouts):
         for sidx, gkey, goff, arena in pre_req_stores:
             if sidx >= bidx or (gkey, goff) in catch_clears or (gkey, goff) in req_stores:
                 continue
-            if (gkey, goff, bidx) in seen_temp_leaks:
+            if (gkey, goff, bidx) in seen_temp_leaks or sidx not in can_reach_bail:
                 continue
-            cleared_before = any(g == gkey and o == goff and sidx < cidx < bidx for cidx, g, o in all_clears)
-            cleared_after = any(g == gkey and o == goff and cidx > bidx for cidx, g, o in all_clears)
-            if not cleared_before and cleared_after:
+            if not _reaches_without_clear(sidx, bidx, clear_sites_by_slot.get((gkey, goff), ())):
+                continue
+            cleared_after = any(g == gkey and o == goff and cidx in reach_after_bail and cidx > bidx for cidx, g, o in all_clears)
+            if cleared_after:
                 seen_temp_leaks.add((gkey, goff, bidx))
                 bailout_arena_leaks.append({
                     'fn': fn.name,
@@ -1444,7 +1777,9 @@ def analyze_function(fn, bir, alloc_info, bailouts):
                     'bail_chain': chain,
                 })
         for fidx, gkey, goff in pre_frees:
-            if fidx < bidx and (gkey, goff) not in catch_clears:
+            if fidx < bidx and (gkey, goff) not in catch_clears and fidx in can_reach_bail:
+                if not _reaches_without_clear(fidx, bidx, clear_sites_by_slot.get((gkey, goff), ())):
+                    continue
                 cleared_after = any(g == gkey and o == goff and (v.is_zero() or v.is_req() or v.kind == 'persist') for _, g, o, v in post_stores)
                 if cleared_after:
                     bailout_windows.append({
@@ -1459,7 +1794,7 @@ def analyze_function(fn, bir, alloc_info, bailouts):
                         'bail_chain': chain,
                     })
         for pidx, gkey, goff, site in pre_uninit_pub:
-            if pidx < bidx and site in post_inits and (gkey, goff) not in catch_clears:
+            if pidx < bidx and pidx in can_reach_bail and site in post_inits and (gkey, goff) not in catch_clears:
                 bailout_windows.append({
                     'pattern': 'publish_uninit_before_bailout',
                     'fn': fn.name,
@@ -1473,7 +1808,7 @@ def analyze_function(fn, bir, alloc_info, bailouts):
                 })
         seen_pairs = set()
         for widx, gkey, off1, val1 in pre_gwrites:
-            if widx >= bidx or (gkey, off1) in catch_clears:
+            if widx >= bidx or widx not in can_reach_bail or (gkey, off1) in catch_clears:
                 continue
             for _, g2, off2, val2 in post_stores:
                 if g2 == gkey and off2 != off1 and (gkey, off1, off2, bidx) not in seen_pairs:
@@ -2139,6 +2474,7 @@ def analyze_binary(bir, g=None, simulate=True):
                 _attach_field_names(f, bir)
                 findings.append(f)
 
+    bailout_best = {}
     for init_fn, s in summaries.items():
         for win in s['bailout_windows']:
             gkey = win['glob']
@@ -2147,6 +2483,8 @@ def analyze_binary(bir, g=None, simulate=True):
             pat = win['pattern']
             matched_shutdowns = []
             for sh_fn, rmap in shutdowns['readers'].items():
+                if pat == 'split_fields_across_bailout' and sh_fn == init_fn:
+                    continue
                 r1 = rmap.get((gkey, off1))
                 r2 = rmap.get((gkey, off2))
                 if pat == 'split_fields_across_bailout':
@@ -2176,12 +2514,10 @@ def analyze_binary(bir, g=None, simulate=True):
                         'bail_depth': win['bail_depth'],
                         'bail_chain': win['bail_chain'],
                     }
-                    if simulate and tier == 1:
-                        wit = simulate_two_phase(bir, f, alloc_info, bailouts)
-                        if wit is not None:
-                            f['witness'] = wit
-                    _attach_field_names(f, bir)
-                    findings.append(f)
+                    dkey = (pat, gkey, off1, off2, init_fn, sh_fn)
+                    prev = bailout_best.get(dkey)
+                    if prev is None or (f['tier'], f['bail_depth']) < (prev['tier'], prev['bail_depth']):
+                        bailout_best[dkey] = f
             else:
                 f = {
                     'kind': 'bailout_init',
@@ -2197,8 +2533,17 @@ def analyze_binary(bir, g=None, simulate=True):
                     'bail_depth': win['bail_depth'],
                     'bail_chain': win['bail_chain'],
                 }
-                _attach_field_names(f, bir)
-                findings.append(f)
+                dkey = (pat, gkey, off1, off2, init_fn, '')
+                prev = bailout_best.get(dkey)
+                if prev is None or (f['tier'], f['bail_depth']) < (prev['tier'], prev['bail_depth']):
+                    bailout_best[dkey] = f
+    for f in bailout_best.values():
+        if simulate and f['tier'] == 1:
+            wit = simulate_two_phase(bir, f, alloc_info, bailouts)
+            if wit is not None:
+                f['witness'] = wit
+        _attach_field_names(f, bir)
+        findings.append(f)
 
     for init_fn, s in summaries.items():
         for win in s.get('nullable_alloc_windows', ()):
@@ -2231,10 +2576,35 @@ def analyze_binary(bir, g=None, simulate=True):
     }
 
 
+def filter_findings(report, kinds=None, globs=None, oom_only=False, confirmed_only=False):
+    alloc_names = set(report.get('req_allocs', ())) | set(report.get('cond_req', ())) | set(PERSIST_ALLOCS)
+    kind_set = set(kinds) if kinds else None
+    glob_pats = list(globs) if globs else None
+    out = []
+    for f in report['findings']:
+        if kind_set is not None and f['kind'] not in kind_set:
+            continue
+        if glob_pats is not None and not any(pat in f.get('glob', '') for pat in glob_pats):
+            continue
+        if confirmed_only and not f.get('witness'):
+            continue
+        if oom_only:
+            if f['kind'] in ('bailout_init', 'bailout_arena_leak'):
+                chain = f.get('bail_chain', ())
+                if not any(c in alloc_names for c in chain):
+                    continue
+        out.append(f)
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Cross-function lifecycle scanner for AArch64 ELF binaries')
     ap.add_argument('paths', nargs='+', help='AArch64 ELF executables or relocatable objects')
     ap.add_argument('--given', action='append', default=[], help='JSON file with lifecycle/contract hints')
+    ap.add_argument('--kind', action='append', default=[], help='Filter findings to this kind (repeatable)')
+    ap.add_argument('--glob', action='append', default=[], help='Filter findings to globals matching substring (repeatable)')
+    ap.add_argument('--oom-only', action='store_true', help='Restrict bailout findings to allocator-mediated OOM chains')
+    ap.add_argument('--confirmed-only', action='store_true', help='Only report findings with a confirmed concrete witness')
     ap.add_argument('--no-sim', action='store_true', help='Skip two-phase concrete simulation')
     ap.add_argument('--json', action='store_true', help='Emit JSON report')
     ap.add_argument('--summary-out', default='', help='Write compact JSON summary report to this path')
@@ -2246,6 +2616,8 @@ def main(argv=None):
         g.read(args.given)
     bir = extract_binary(args.paths)
     report = analyze_binary(bir, g, simulate=not args.no_sim)
+    if args.kind or args.glob or args.oom_only or args.confirmed_only:
+        report = {**report, 'findings': filter_findings(report, args.kind, args.glob, args.oom_only, args.confirmed_only)}
     if args.emit_lean:
         os.makedirs(args.emit_lean, exist_ok=True)
         for idx, f in enumerate(report['findings']):

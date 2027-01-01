@@ -762,6 +762,41 @@ def test_lifecycle_corpus():
               bool(harness) and 'setjmp' in harness and 'mprotect' in harness, True)
 
 
+def test_free_cleared_before_bailout_and_filters():
+    bir = lifecycle.BinaryIR(
+        funcs={
+            'zend_bailout': lifecycle.FuncIR('zend_bailout', words=[BL0, RET], calls={0: 'siglongjmp'}),
+            '_emalloc': lifecycle.FuncIR('_emalloc', words=[CBZ_X0_8, BL0, RET], calls={1: 'zend_bailout'}),
+            'safe_reset_mod': lifecycle.FuncIR(
+                'safe_reset_mod', base_va=0x100000,
+                words=[ADRP_X8, MOV_X20_X8, LDR_X0_X8, BL0, MOV_X9_0, STR_X9_X20_0, BL0, STR_X0_X20_8, RET],
+                calls={3: 'efree', 6: '_emalloc'},
+                rel_globs={0: ('page', 'g_mod', 0)},
+            ),
+        },
+        global_sizes={'g_mod': 16},
+    )
+    rep = lifecycle.analyze_binary(bir, simulate=False)
+    check('free cleared before bailout suppressed',
+          [f for f in rep['findings'] if f['kind'] == 'bailout_init' and f['pattern'] == 'free_before_bailout'], [])
+
+    fake_report = {
+        'req_allocs': {'_emalloc': 'request'},
+        'cond_req': {},
+        'findings': [
+            {'kind': 'bailout_init', 'tier': 1, 'glob': 'g_mod', 'bail_chain': ['_emalloc', 'zend_bailout']},
+            {'kind': 'bailout_init', 'tier': 1, 'glob': 'g_mod', 'bail_chain': ['zend_throw_error', 'zend_bailout']},
+            {'kind': 'arena_escape', 'tier': 1, 'glob': 'g_cache', 'witness': {'kind': 'arena_uaf'}},
+        ],
+    }
+    check('filter kind+oom_only',
+          len(lifecycle.filter_findings(fake_report, kinds=['bailout_init'], oom_only=True)), 1)
+    check('filter glob',
+          len(lifecycle.filter_findings(fake_report, globs=['g_cache'])), 1)
+    check('filter confirmed_only',
+          len(lifecycle.filter_findings(fake_report, confirmed_only=True)), 1)
+
+
 def main():
     test_given()
     test_bailout_propagation()
@@ -775,6 +810,7 @@ def main():
     test_nullable_alloc_rollback()
     test_expanded_simulator()
     test_lifecycle_corpus()
+    test_free_cleared_before_bailout_and_filters()
     print(f'{COUNT} cases, {len(WRONG)} wrong', *WRONG, sep='\n' if WRONG else ' ')
     sys.exit(bool(WRONG))
 
