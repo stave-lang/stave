@@ -246,7 +246,9 @@ theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.len
             rw [hacc] at hz1
             cases List.mem_singleton.mp hz1
             have hne := disjGuardAcc_ne hD hbt hz2 hm2 hj_lo hj_hi hj_n hj64
-            simp [hne]
+            intro h
+            rw [Bool.and_eq_true] at h
+            exact hne (of_decide_eq_true h.2)
           · split at hin
             · next hcond =>
               obtain ⟨hrt, heq, hlo, hhi⟩ := hcond
@@ -277,8 +279,8 @@ theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.len
                 unfold nextB
                 rw [Bool.or_eq_true]
                 refine Or.inr (List.any_eq_true.mpr ⟨x, hx1, ?_⟩)
-                rw [Bool.and_eq_true, hstx, true_and]
-                apply decide_eq_true
+                rw [Bool.and_eq_true]
+                refine ⟨hstx, decide_eq_true ?_⟩
                 have := x.a.isLt
                 have := (W.data b.spec.k).isLt
                 rw [BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_ofNat]

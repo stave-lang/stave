@@ -114,10 +114,11 @@ private theorem nextE_no_hit {W : World} {banned : List Root} {os : List (Root �
   unfold nextE
   have hf : ((touches t).find? fun x => x.st && decide ((a - x.a).toNat < x.len)) = none := by
     apply List.find?_eq_none.mpr
-    intro x hx
+    intro x hx h
+    rw [Bool.and_eq_true] at h
     rcases hno x hx with hst | hlt
-    · simp [hst]
-    · simp [hlt]
+    · rw [hst] at h; cases h.1
+    · exact hlt (of_decide_eq_true h.2)
   rw [hf]
 
 private theorem nextE_safe_hit {W : World} {banned : List Root} {os : List (Root × Int × Int)}
@@ -127,7 +128,8 @@ private theorem nextE_safe_hit {W : World} {banned : List Root} {os : List (Root
     nextE W banned os t u e a = false := by
   unfold nextE
   rw [touches_eq_singleton hx]
-  have hpos : (x.st && decide ((a - x.a).toNat < x.len)) = true := by simp [hst, hlt]
+  have hpos : (x.st && decide ((a - x.a).toNat < x.len)) = true := by
+    rw [Bool.and_eq_true]; exact ⟨hst, decide_eq_true hlt⟩
   simp only [List.find?_cons, hpos]
   exact if_pos hs
 
