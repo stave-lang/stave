@@ -113,6 +113,7 @@ def step (wide : List String) (done : List Done) (r : Req) (allReqs : List Req :
     ({ name := r.name, deal := none, why := why, globs := [], depth := 0, text := "", deps := [], assumes := [], rows := if vague then rows.map unsure else rows }, none, more)
   let page (t : String) : String := (if (t.splitOn "A64Safe.Region.").length > 1 then "import A64Safe.Veil\n" else "") ++
     (if (t.splitOn "A64Safe.Pass.gets_mixed ").length > 1 then "import A64Safe.PassMix\n" else "") ++ paper t
+  if !r.odd.isEmpty then fail s!"not lifted: {oddsText r.odd}" else
   if !r.forms.isEmpty && (onlyNull r).isSome && ready.isEmpty then
     match searchLink r' allReqs true with
     | some h =>
@@ -345,7 +346,7 @@ def main (argv : List String) : IO UInt32 := do
         | .error e =>
           for q in rs do
             let q' : Req := { q with callees := [], strangers := q.callees ++ q.strangers }
-            match searchLink q' allReqs true with
+            match if q.odd.isEmpty then searchLink q' allReqs true else none with
             | some h =>
               let d : Done := { name := q.name, deal := none, why := e, globs := [], depth := 0, text := "", deps := [], assumes := [], rows := [searchRow q' h] }
               done := done ++ [d]

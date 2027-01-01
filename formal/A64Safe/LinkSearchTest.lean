@@ -141,4 +141,31 @@ search_leaves_linked "outside"
   "fn old_ls_bigframe_leaf w 1 p4*1 0 d10803ff b90043ff b5000040 d4000001 b9400800 910803ff d65f03c0"
   "fn ls_bigframe_caller w 1 p4*1 1 !ls_bigframe_leaf a9bf7bfd 910003fd @0 a8c17bfd d65f03c0"
 
+-- Unknown relocation tokens (!other:...) are rejected (not hex-parsed into machine code) both directly and when linked as a callee.
+#guard match reqOf "fn ls_odd w 1 w 0 !other:__pthread_keys d65f03c0" with
+  | some r => !r.odd.isEmpty && !roGlobsOk r && r.code.head? == some (.word 0#32)
+  | none => false
+#guard (searchHit? "fn ls_odd w 1 w 0 !other:__pthread_keys d65f03c0").isNone
+#guard match reqOf "fn old_ls_odd w 1 w 0 !other:__pthread_keys f8606841 d65f03c0",
+             reqOf "fn ls_odd_thunk w 1 w 0 1 !ls_odd a9bf7bfd 910003fd @0 a8c17bfd d65f03c0" with
+  | some rc, some r =>
+    let r' := { r with callees := [], strangers := r.callees ++ r.strangers }
+    (searchLink r' [rc, r'] true).isNone
+  | _, _ => false
+
+-- Unmodeled system register reads (mrs _, tpidr_el0) are rejected by roGlobsOk and searchLink.
+#guard match reqOf "fn ls_tls w 1 x 0 d53bd041 f9400020 d65f03c0" with
+  | some r => !roGlobsOk r && (searchLink r [r] true).isNone
+  | none => false
+
+-- seen.deep (loading a pointer from unmodeled buffer memory and dereferencing it) stays unknown instead of calling searchLink.
+#guard match reqOf "fn ls_deep w 1 p1*16 0 f9400008 b9400100 d65f03c0" with
+  | some r =>
+    match A64Run.OutPlan.planO (askOf r []) with
+    | .ok l =>
+      let (v, _) := study1 r l
+      hasSub v.row "\toutside\tunknown\t" && hasSub v.row "loads a pointer from memory and accesses through it" && !hasSub v.row ".leaves"
+    | .error _ => false
+  | none => false
+
 end A64Safe.LinkSearchTest

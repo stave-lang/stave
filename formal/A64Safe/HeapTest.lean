@@ -140,6 +140,22 @@ def told (p l : String) : String := match HeapRow.special l fun _ _ => (A64Safe.
 
 #guard (A64Safe.Chk.hushOf (lent_ 4) held_).toOption.isSome
 #guard has (told (lent_ 4) held_) "whole_ask_calm_h"
+
+-- Unmodeled pointer field loaded from an object stays unknown (not a false .leaves witness), even with a .rodata global.
+private def rowStr (l : String) : String := match HeapRow.special l with
+  | some (t, _) => "\n".intercalate t.rows
+  | none => ""
+
+#guard let s := rowStr "fn unmodeled_ptr_load w 1 O:0:0 0 f9400408 b9400100 d65f03c0 ~16:-:- *01020304 &!0:.rodata"
+  has s "\toutside\tunknown\t" && !has s ".leaves"
+
+-- Modeled nullable link field dereference is still caught as input with a .leaves witness.
+#guard let s := rowStr "fn modeled_null_link w 1 O:0:0 0 f9400008 b9400100 d65f03c0 ~16:0.L.0.1.0.-:-"
+  has s "\tinput\t" && has s ".leaves"
+
+-- Explicit null store followed by reload and dereference is still caught as input.
+#guard let s := rowStr "fn written_null_deref w 1 O:0:0 0 f900041f f9400408 b9400100 d65f03c0 ~16:-:-"
+  has s "\tinput\t" && has s ".leaves"
 #guard has (told (lent_ 4) held_) "⟨5, 0, 4503599627370496, 4, false⟩"
 #guard (A64Safe.Chk.hushOf (lent_ 0) held_).toOption.isNone
 #guard (A64Safe.Chk.hushOf (lent_ 4) odd_).toOption.isNone

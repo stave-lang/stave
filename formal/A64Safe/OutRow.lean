@@ -260,6 +260,7 @@ def reqOf0 (l : String) : Option Req :=
     let slot (s : String) : Slot :=
       if let some d := dataSlot? s then d
       else if s.startsWith "@" then .call (order.idxOf (cs.getD ((s.drop 1).toString.toNat!) ""))
+      else if s.startsWith "!" then .word 0#32
       else .word (BitVec.ofNat 32 (hexOf s))
     return { name := name, ret := (if ret == "w" then .w else .x), fret := ret == "d", args := args, callees := known
              strangers := strange.map (fun s => (((s.drop 1).toString.splitOn "|").headD "")), deals := deals
@@ -452,8 +453,14 @@ def encodeSlot (pc : BitVec 64) (callee : Nat → Option (BitVec 64)) (data : Na
 def plainCallName (s : String) : String := (((s.dropWhile (· == '!')).toString.splitOn "|").headD "")
 
 def roGlobsOk (r : Req) : Bool :=
+  r.odd.isEmpty &&
   r.tabs.isEmpty && r.merged.isEmpty && !r.areas.any (·.guess) && r.hazy.isEmpty &&
-  !r.code.any (fun s => match s with | .tls .. | .tabLo .. => true | _ => false) &&
+  !r.code.any (fun s => match s with
+    | .tls .. | .tabLo .. => true
+    | .word w => match A64.decode w with
+      | some (.mrs _ sr) => sr != .nzcv
+      | _ => false
+    | _ => false) &&
   r.globs.zipIdx.all fun (sz, m) =>
     if sz == 0 then true
     else if r.words.any (fun p => p.1 == m || p.2 == m) then true
@@ -920,7 +927,7 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
     let badNullFn := r.nullFnArgs.any fun j => natOf (c.as.getD j default) != 0
     let wit := if badNullFn then none else linkWitness r l c seed
     let t := (wit.map (·.1)).getD ""
-    if t == "" then
+    if t == "" && seen.deep.isNone then
       if let some h := searchLink r [] false (some l.o.u.sig.depth) then
         return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none, ""⟩
     let witPc := match wit with | some (_, pc, _) => hx (pc - 0x10000#64).toNat | none => hx (4 * e.pc)
@@ -937,7 +944,7 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
     let wit := if away && seen.deep.isNone && !badNullFn then linkWitness r l c seed else none
     let pc := wit.map fun (_, addr, _) => (addr - 0x10000#64).toNat / 4
     let t := (wit.map (·.1)).getD ""
-    if away && t == "" then
+    if away && t == "" && seen.deep.isNone then
       if let some h := searchLink r [] false (some l.o.u.sig.depth) then
         return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none, ""⟩
     let witPac := match wit with | some (_, _, ts) => searchTags r ts | none => pac
@@ -946,8 +953,7 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
     let what := if away then s!"{if p.st then "store" else "load"} of {p.n} bytes at byte {p.off.toInt} of the function's own frame area, which has {size}" else s!"read of bytes {p.off.toNat} to {p.off.toNat + p.n - 1} of the own frame area, never written"
     return ⟨head ++ s!"{match pc with | some k => hx (4 * k) | none => ""}\t{if away then "outside" else "unwritten"}\t{if ((sure && vague == "") || t != "") && loose.isEmpty then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{what}; arguments {countText allA argc c}{if vague == "" then none_ else vague}{sizeText r}{if t != "" then "" else mark}{witPac}", "", "", t, none, ""⟩
   if let some _ := seen.deep then
-    if let some h := searchLink r [] false (some l.o.u.sig.depth) then
-      return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none, ""⟩
+  if let some _ := seen.deep then
     return ⟨head ++ s!"\toutside\tunknown\t\tloads a pointer from memory and accesses through it{mark}{pac}", "", "", "", none, ""⟩
   if r.args.any fun a => a.size > 0 && a.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer argument without a length{pac}", "", "", "", none, ""⟩
   if r.args.any fun a => a.fields.any fun fs => fs.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer field without a length{pac}", "", "", "", none, ""⟩
@@ -1067,7 +1073,7 @@ def study1 (r : Req) (l : OLifted) : Verdict × List String :=
     let acc := writeRows r l ++ acc
     if (v.row.splitOn s!"\t{r.name}.leaves\t").length > 1 then return (v, acc)
     if let some v ← rooted r l seen v then return (v, acc)
-    if seen.bad.isSome || seen.slip.isSome then return (v, acc)
+    if seen.bad.isSome || seen.slip.isSome || seen.deep.isSome then return (v, acc)
     let (t, more) := if v.lean == "" then ("", []) else All.tell r.name l r.args r.globs r.edges r.strays v.lean
     if t == "" && r.tabs.isEmpty && r.words.isEmpty && r.strangers.isEmpty then
       if let some c := Ends.lend l r.args r.globs then
