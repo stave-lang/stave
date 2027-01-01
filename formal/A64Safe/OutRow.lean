@@ -953,7 +953,6 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
     let what := if away then s!"{if p.st then "store" else "load"} of {p.n} bytes at byte {p.off.toInt} of the function's own frame area, which has {size}" else s!"read of bytes {p.off.toNat} to {p.off.toNat + p.n - 1} of the own frame area, never written"
     return ⟨head ++ s!"{match pc with | some k => hx (4 * k) | none => ""}\t{if away then "outside" else "unwritten"}\t{if ((sure && vague == "") || t != "") && loose.isEmpty then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{what}; arguments {countText allA argc c}{if vague == "" then none_ else vague}{sizeText r}{if t != "" then "" else mark}{witPac}", "", "", t, none, ""⟩
   if let some _ := seen.deep then
-  if let some _ := seen.deep then
     return ⟨head ++ s!"\toutside\tunknown\t\tloads a pointer from memory and accesses through it{mark}{pac}", "", "", "", none, ""⟩
   if r.args.any fun a => a.size > 0 && a.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer argument without a length{pac}", "", "", "", none, ""⟩
   if r.args.any fun a => a.fields.any fun fs => fs.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer field without a length{pac}", "", "", "", none, ""⟩
