@@ -7,9 +7,12 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, '..', '..', 'A64Stave')
 sys.path.insert(0, TOOL)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
 import given as given_mod
 import lifecycle
+import lifecycle_corpus
 
 RET = 0xd65f03c0
 BL0 = 0x94000000
@@ -35,6 +38,52 @@ LDR_W0_X0 = 0xb9400000
 CBZ_X0_8 = 0xb4000040
 CBZ_X9_12 = 0xb4000069
 CBNZ_X0_8 = 0xb5000040
+
+
+def cbz(rt, delta_words, sf=1):
+    return (sf << 31) | 0x34000000 | ((delta_words & 0x7ffff) << 5) | (rt & 31)
+
+
+def cbnz(rt, delta_words, sf=1):
+    return (sf << 31) | 0x35000000 | ((delta_words & 0x7ffff) << 5) | (rt & 31)
+
+
+def b_cond(cond, delta_words):
+    return 0x54000000 | ((delta_words & 0x7ffff) << 5) | (cond & 0xf)
+
+
+def cmp_imm(rn, imm12, sf=1):
+    return (sf << 31) | 0x7100001f | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5)
+
+
+def stp_pre(rt, rt2, rn, imm_bytes, sf=1):
+    scale = 8 if sf else 4
+    imm7 = (imm_bytes // scale) & 0x7f
+    return (sf << 31) | 0x29800000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def ldp_post(rt, rt2, rn, imm_bytes, sf=1):
+    scale = 8 if sf else 4
+    imm7 = (imm_bytes // scale) & 0x7f
+    return (sf << 31) | 0x28c00000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def movk(rd, imm16, hw=0, sf=1):
+    return (sf << 31) | 0x72800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 31)
+
+
+def _ldst_size_code(size):
+    return {1: 0, 2: 1, 4: 2, 8: 3}[size]
+
+
+def str_imm(rt, rn, off_bytes, size=8):
+    sc = _ldst_size_code(size)
+    return (sc << 30) | 0x39000000 | (((off_bytes >> sc) & 0xfff) << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def ldr_imm(rt, rn, off_bytes, size=8):
+    sc = _ldst_size_code(size)
+    return (sc << 30) | 0x39400000 | (((off_bytes >> sc) & 0xfff) << 10) | ((rn & 31) << 5) | (rt & 31)
 
 WRONG = []
 COUNT = 0
@@ -443,12 +492,289 @@ def test_elf_roundtrip():
         check('elf roundtrip produces witness', bool(esc and esc[0].get('witness')), True)
 
 
+def test_struct_hop_escape():
+    # Allocate before loading g_ctx into caller-saved x9 so x9 survives _emalloc.
+    bir_bad = lifecycle.BinaryIR(
+        funcs={
+            'store_hop': lifecycle.FuncIR(
+                'store_hop', base_va=0x100000,
+                words=[BL0, ADRP_X8, ldr_imm(9, 8, 0), str_imm(0, 9, 8), RET],
+                calls={0: '_emalloc'},
+                rel_globs={1: ('page', 'g_ctx', 0)},
+            ),
+            'read_hop': lifecycle.FuncIR(
+                'read_hop', base_va=0x101000,
+                words=[ADRP_X8_B, ldr_imm(9, 8, 0), ldr_imm(0, 9, 8), LDR_W0_X0, RET],
+                rel_globs={0: ('page', 'g_ctx', 0)},
+            ),
+        },
+        global_sizes={'g_ctx': 16},
+    )
+    rep_bad = lifecycle.analyze_binary(bir_bad, simulate=False)
+    esc = [f for f in rep_bad['findings'] if f['kind'] == 'arena_escape']
+    check('struct hop arena escape tier 1',
+          [(f['tier'], f['glob'], f['off1'], f['fn_store'], f['fn_read']) for f in esc],
+          [(1, '*g_ctx+0x0', 8, 'store_hop', 'read_hop')])
+
+    bir_ok = lifecycle.BinaryIR(
+        funcs={
+            **bir_bad.funcs,
+            'ext_rshutdown': lifecycle.FuncIR(
+                'ext_rshutdown', base_va=0x102000,
+                words=[ADRP_X8, ldr_imm(9, 8, 0), MOV_X1_0, str_imm(1, 9, 8), RET],
+                rel_globs={0: ('page', 'g_ctx', 0)},
+            ),
+        },
+        global_sizes={'g_ctx': 16},
+    )
+    rep_ok = lifecycle.analyze_binary(bir_ok, simulate=False)
+    check('struct hop cleared in rshutdown suppressed',
+          [f for f in rep_ok['findings'] if f['kind'] == 'arena_escape'], [])
+
+
+def test_bailout_arena_leak():
+    base_funcs = {
+        'zend_bailout': lifecycle.FuncIR('zend_bailout', words=[BL0, RET], calls={0: 'siglongjmp'}),
+        '_emalloc': lifecycle.FuncIR('_emalloc', words=[cbz(0, 2), BL0, RET], calls={1: 'zend_bailout'}),
+        'safe_helper': lifecycle.FuncIR('safe_helper', words=[RET]),
+        'read_cache': lifecycle.FuncIR(
+            'read_cache', base_va=0x101000,
+            words=[ADRP_X8_B, LDR_X0_X8, cbz(0, 2), LDR_W0_X0, RET],
+            rel_globs={0: ('page', 'g_cache', 0)},
+        ),
+    }
+    bir_bad = lifecycle.BinaryIR(
+        funcs={
+            **base_funcs,
+            'temp_store': lifecycle.FuncIR(
+                'temp_store', base_va=0x100000,
+                words=[BL0, ADRP_X8, str_imm(0, 8, 0), BL0, ADRP_X8, MOV_X9_0, str_imm(9, 8, 0), RET],
+                calls={0: '_emalloc', 3: '_emalloc'},
+                rel_globs={1: ('page', 'g_cache', 0), 4: ('page', 'g_cache', 0)},
+            ),
+        },
+        global_sizes={'g_cache': 16},
+    )
+    rep_bad = lifecycle.analyze_binary(bir_bad, simulate=False)
+    leaks = [f for f in rep_bad['findings'] if f['kind'] == 'bailout_arena_leak']
+    check('bailout arena leak detected',
+          [(f['tier'], f['glob'], f['fn_store'], f['fn_read']) for f in leaks],
+          [(2, 'g_cache', 'temp_store', 'read_cache')])
+
+    bir_ok = lifecycle.BinaryIR(
+        funcs={
+            **base_funcs,
+            'temp_store': lifecycle.FuncIR(
+                'temp_store', base_va=0x100000,
+                words=[BL0, ADRP_X8, str_imm(0, 8, 0), BL0, ADRP_X8, MOV_X9_0, str_imm(9, 8, 0), RET],
+                calls={0: '_emalloc', 3: 'safe_helper'},
+                rel_globs={1: ('page', 'g_cache', 0), 4: ('page', 'g_cache', 0)},
+            ),
+        },
+        global_sizes={'g_cache': 16},
+    )
+    rep_ok = lifecycle.analyze_binary(bir_ok, simulate=False)
+    check('temp store without bailout clean',
+          [f for f in rep_ok['findings'] if f['kind'] in ('arena_escape', 'bailout_arena_leak')], [])
+
+
+def test_cond_req_branch_aware():
+    read_fn = lifecycle.FuncIR(
+        'read_cache', base_va=0x101000,
+        words=[ADRP_X8_B, LDR_X0_X8, cbz(0, 2), LDR_W0_X0, RET],
+        rel_globs={0: ('page', 'g_cache', 0)},
+    )
+    # Fallthrough of cbz x1 implies x1 != 0, so pemalloc resolves to PERSIST.
+    bir_persist = lifecycle.BinaryIR(
+        funcs={
+            'store_persist': lifecycle.FuncIR(
+                'store_persist', base_va=0x100000,
+                words=[cbz(1, 5), BL0, ADRP_X8, str_imm(0, 8, 0), RET, RET],
+                calls={1: 'pemalloc'},
+                rel_globs={2: ('page', 'g_cache', 0)},
+            ),
+            'read_cache': read_fn,
+        },
+        global_sizes={'g_cache': 16},
+    )
+    rep_p = lifecycle.analyze_binary(bir_persist, simulate=False)
+    check('cond_req nonzero branch suppressed',
+          [f for f in rep_p['findings'] if f['kind'] == 'arena_escape'], [])
+
+    # Fallthrough of cbnz x1 implies x1 == 0, so pemalloc resolves to request arena.
+    bir_req = lifecycle.BinaryIR(
+        funcs={
+            'store_persist': lifecycle.FuncIR(
+                'store_persist', base_va=0x100000,
+                words=[cbnz(1, 5), BL0, ADRP_X8, str_imm(0, 8, 0), RET, RET],
+                calls={1: 'pemalloc'},
+                rel_globs={2: ('page', 'g_cache', 0)},
+            ),
+            'read_cache': read_fn,
+        },
+        global_sizes={'g_cache': 16},
+    )
+    rep_r = lifecycle.analyze_binary(bir_req, simulate=False)
+    esc = [f for f in rep_r['findings'] if f['kind'] == 'arena_escape']
+    check('cond_req zero branch detected',
+          [(f['tier'], f['glob'], f['fn_store'], f['fn_read']) for f in esc],
+          [(1, 'g_cache', 'store_persist', 'read_cache')])
+
+
+def test_split_null_checked_suppression():
+    bir = lifecycle.BinaryIR(
+        funcs={
+            'zend_bailout': lifecycle.FuncIR('zend_bailout', words=[BL0, RET], calls={0: 'siglongjmp'}),
+            '_emalloc': lifecycle.FuncIR('_emalloc', words=[cbz(0, 2), BL0, RET], calls={1: 'zend_bailout'}),
+            'mod_init': lifecycle.FuncIR(
+                'mod_init', base_va=0x100000,
+                words=[ADRP_X8, MOV_X20_X8, MOV_X9_1, str_imm(9, 20, 0), BL0, str_imm(0, 20, 8), RET],
+                calls={4: '_emalloc'},
+                rel_globs={0: ('page', 'g_mod', 0)},
+            ),
+            'request_loop': lifecycle.FuncIR(
+                'request_loop', base_va=0x102000,
+                words=[BL0, cbnz(0, 2), RET, BL0, RET],
+                calls={0: 'sigsetjmp', 3: 'safe_shutdown'},
+            ),
+            'safe_shutdown': lifecycle.FuncIR(
+                'safe_shutdown', base_va=0x101000,
+                words=[ADRP_X8_B, ldr_imm(9, 8, 0), cbz(9, 4), ldr_imm(0, 8, 8), cbz(0, 2), LDR_W0_X0, RET],
+                rel_globs={0: ('page', 'g_mod', 0)},
+            ),
+        },
+        global_sizes={'g_mod': 16},
+    )
+    rep = lifecycle.analyze_binary(bir, simulate=False)
+    check('known-zero off2 with null-checked shutdown suppressed',
+          [f for f in rep['findings'] if f['kind'] == 'bailout_init'], [])
+
+
+def test_nullable_alloc_rollback():
+    shut = lifecycle.FuncIR(
+        'mod_shutdown', base_va=0x101000,
+        words=[ADRP_X8_B, ldr_imm(9, 8, 0), cbz(9, 3), ldr_imm(0, 8, 8), LDR_W0_X0, RET],
+        rel_globs={0: ('page', 'g_mod', 0)},
+    )
+    bir_bad = lifecycle.BinaryIR(
+        funcs={
+            'bad_init': lifecycle.FuncIR(
+                'bad_init', base_va=0x100000,
+                words=[ADRP_X8, MOV_X20_X8, MOV_X9_1, str_imm(9, 20, 0), BL0, cbz(0, 3), str_imm(0, 20, 8), RET, RET],
+                calls={4: 'malloc'},
+                rel_globs={0: ('page', 'g_mod', 0)},
+            ),
+            'mod_shutdown': shut,
+        },
+        global_sizes={'g_mod': 16},
+    )
+    rep_bad = lifecycle.analyze_binary(bir_bad, simulate=False)
+    nr = [f for f in rep_bad['findings'] if f['kind'] == 'nullable_alloc_rollback']
+    check('nullable_alloc_rollback tier 1 detected',
+          [(f['tier'], f['glob']) for f in nr], [(1, 'g_mod')])
+
+    bir_ok = lifecycle.BinaryIR(
+        funcs={
+            'ok_init': lifecycle.FuncIR(
+                'ok_init', base_va=0x100000,
+                words=[
+                    ADRP_X8, MOV_X20_X8, MOV_X9_1, str_imm(9, 20, 0), BL0,
+                    cbz(0, 3), str_imm(0, 20, 8), RET,
+                    MOV_X9_0, str_imm(9, 20, 0), RET,
+                ],
+                calls={4: 'malloc'},
+                rel_globs={0: ('page', 'g_mod', 0)},
+            ),
+            'mod_shutdown': shut,
+        },
+        global_sizes={'g_mod': 16},
+    )
+    rep_ok = lifecycle.analyze_binary(bir_ok, simulate=False)
+    check('nullable_alloc_rollback rolled back suppressed',
+          [f for f in rep_ok['findings'] if f['kind'] == 'nullable_alloc_rollback'], [])
+
+
+def test_expanded_simulator():
+    bir = lifecycle.BinaryIR(
+        funcs={
+            'store_sim': lifecycle.FuncIR(
+                'store_sim', base_va=0x100000,
+                words=[
+                    stp_pre(29, 30, 31, -16),
+                    MOV_X9_1,
+                    movk(9, 0x0002, hw=1),
+                    cmp_imm(9, 0),
+                    b_cond(0, 4),
+                    BL0,
+                    ADRP_X8,
+                    str_imm(0, 8, 0),
+                    ldp_post(29, 30, 31, 16),
+                    RET,
+                ],
+                calls={5: '_emalloc'},
+                rel_globs={6: ('page', 'g_cache', 0)},
+            ),
+            'read_sim': lifecycle.FuncIR(
+                'read_sim', base_va=0x101000,
+                words=[
+                    stp_pre(29, 30, 31, -16),
+                    ADRP_X8_B,
+                    ldr_imm(0, 8, 0),
+                    cmp_imm(0, 0),
+                    b_cond(0, 2),
+                    ldr_imm(0, 0, 0, size=4),
+                    ldp_post(29, 30, 31, 16),
+                    RET,
+                ],
+                rel_globs={1: ('page', 'g_cache', 0)},
+            ),
+        },
+        global_sizes={'g_cache': 16},
+    )
+    rep = lifecycle.analyze_binary(bir, simulate=True)
+    esc = [f for f in rep['findings'] if f['kind'] == 'arena_escape']
+    check('expanded simulator finds arena escape',
+          [(f['tier'], f['glob'], f['fn_store'], f['fn_read']) for f in esc],
+          [(1, 'g_cache', 'store_sim', 'read_sim')])
+    check('expanded simulator produces witness', bool(esc and esc[0].get('witness')), True)
+
+
+def test_lifecycle_corpus():
+    with tempfile.TemporaryDirectory() as td:
+        manifest = lifecycle_corpus.generate(td)
+        twins = manifest['twins']
+        check('corpus has 7 twin pairs', len(twins), 7)
+        check('corpus twin names unique', len({t['name'] for t in twins}), 7)
+        required_keys = {'name', 'kind', 'bad_path', 'ok_path', 'bad_fn', 'ok_fn'}
+        all_ok = all(
+            required_keys.issubset(t.keys())
+            and os.path.isfile(t['bad_path']) and os.path.getsize(t['bad_path']) > 0
+            and os.path.isfile(t['ok_path']) and os.path.getsize(t['ok_path']) > 0
+            for t in twins
+        )
+        check('corpus twin files present and non-empty', all_ok, True)
+        g = given_mod.Given()
+        g.read([manifest['given_path']])
+        check('corpus given.json valid', (g.refused, 'req_alloc' in g.arena_alloc, 'may_bail' in g.may_bailout), ({}, True, True))
+        with open(manifest['harness_path']) as f:
+            harness = f.read()
+        check('corpus harness.c non-empty with setjmp and mprotect',
+              bool(harness) and 'setjmp' in harness and 'mprotect' in harness, True)
+
+
 def main():
     test_given()
     test_bailout_propagation()
     test_arena_escape_twins()
     test_bailout_init_twins()
     test_elf_roundtrip()
+    test_struct_hop_escape()
+    test_bailout_arena_leak()
+    test_cond_req_branch_aware()
+    test_split_null_checked_suppression()
+    test_nullable_alloc_rollback()
+    test_expanded_simulator()
+    test_lifecycle_corpus()
     print(f'{COUNT} cases, {len(WRONG)} wrong', *WRONG, sep='\n' if WRONG else ' ')
     sys.exit(bool(WRONG))
 
