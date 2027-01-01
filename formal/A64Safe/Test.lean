@@ -37,6 +37,9 @@ import A64Safe.LinkSearchTest
 import A64Safe.PassCleanTest
 import A64Safe.CleanInvTest
 import A64Safe.UbWitnessTest
+import A64Safe.UbLifecycleTest
+import A64Safe.UbLifecycleGuardTest
+import A64Safe.SessionTest
 
 set_option autoImplicit false
 set_option maxRecDepth 100000
