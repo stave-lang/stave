@@ -114,6 +114,8 @@ private theorem disjGuardAcc_ne {W : World} {D : Nat} {specs : List GuardSpec}
     rw [hrt] at ho4
     have hr0 : W.R (symR s.k) = (W.data s.k).toNat := root_sym _ _ _
     rw [hr0] at ho4
+    have hlen : y.len = x.len := hy.2.2.1
+    have hj2_lt : (o + r).toNat < s.n := by omega
     have hj2_64 : (o + r).toNat < 18446744073709551616 := by omega
     have hst : (s.k, s.n) ∈ specs.map fun s => (s.k, s.n) :=
       List.mem_map.mpr ⟨s, hs1, rfl⟩
@@ -164,15 +166,18 @@ private theorem nextB_unchangedG {c : Cfg} {W : World} {D : Nat} {A : St} {i : N
     simp [hst]
   rw [hfalse, Bool.or_false]
 
+private theorem map_init_spec : ∀ specs : List GuardSpec,
+    (GbG.init specs).map GbG.spec = specs
+  | [] => rfl
+  | s :: ss => congrArg (List.cons s) (map_init_spec ss)
+
 theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.length < 4294967296)
     (specs : List GuardSpec) (hD : Disj W c.D (specs.map fun s => (s.k, s.n)))
     (chk : Nat → St → List GbG → Bool) :
     Sim c W Bp.empty nextB (GbG.init specs) (nextABG c specs) (fun a b => a == b) chk (RelBG W specs) where
   rel0 := by
     refine ⟨?_, ?_⟩
-    · induction specs with
-      | nil => rfl
-      | cons _ _ ih => simp [GbG.init, ih]
+    · exact map_init_spec specs
     · intro b hb
       obtain ⟨s, _, rfl⟩ := List.mem_map.mp hb
       exact ⟨fun _ _ _ _ _ _ => rfl, fun _ _ _ hin => by cases hin⟩
@@ -193,7 +198,7 @@ theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.len
     · intro b' hb'
       cases hacc : accs c.al A (c.code[i]'hl) with
       | nil =>
-        rw [hacc, List.foldl_nil] at hb' ⊢
+        rw [hacc, List.foldl_nil] at hb'
         have hno : ∀ y, y ∈ accs c.al A (c.code[i]'hl) → y.st = false := by
           rw [hacc]; intro y hy; cases hy
         refine ⟨fun hm' j hj_lo hj_hi hj_n hj64 => ?_,
@@ -208,8 +213,8 @@ theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.len
           | nil => rfl
           | cons _ _ => simp at hlen1
         subst hys
-        rw [hacc] at hb' ⊢
-        simp only [List.foldl_cons, List.foldl_nil] at hb' ⊢
+        rw [hacc] at hb'
+        simp only [List.foldl_cons, List.foldl_nil] at hb'
         obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hb'
         have hbt : b.spec ∈ specs := by
           rw [← hr.1]
@@ -241,7 +246,7 @@ theorem bail_guard_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.len
             rw [hacc] at hz1
             cases List.mem_singleton.mp hz1
             have hne := disjGuardAcc_ne hD hbt hz2 hm2 hj_lo hj_hi hj_n hj64
-            simp [hst, hne]
+            simp [hne]
           · split at hin
             · next hcond =>
               obtain ⟨hrt, heq, hlo, hhi⟩ := hcond
@@ -315,7 +320,7 @@ theorem bail_guard_atomic {c : Cfg} {W : World} (h : Starts c W) (specs : List G
   rw [Bool.or_eq_true] at hat
   rcases hat with hmay | hcov
   · cases hbm : b.gMay with
-    | false => exact Or.inl ((hrel.2 b hb).1 rfl)
+    | false => exact Or.inl ((hrel.2 b hb).1 hbm)
     | true => rw [hbm] at hmay; cases hmay
   · exact Or.inr fun k hk1 hk2 => (hrel.2 b hb).2 k hk1 hk2 (coverL_ok hcov k (Nat.zero_le _) hk1)
 

@@ -92,16 +92,18 @@ private theorem touches_eq_singleton {t : State} {x : Touch} (hx : x ∈ touches
   cases hr : t.readU32 t.pc with
   | none => rw [hr] at hx; cases hx
   | some w =>
-    rw [hr] at hx ⊢
+    rw [hr] at hx
+    simp only [] at hx ⊢
     cases hs : sizeW w with
     | none => rw [hs] at hx; cases hx
     | some q =>
       obtain ⟨n, len, st⟩ := q
-      rw [hs] at hx ⊢
+      rw [hs] at hx
+      simp only [] at hx ⊢
       cases ha : addrW t w with
       | none => rw [ha] at hx; cases hx
       | some a =>
-        rw [ha] at hx ⊢
+        rw [ha] at hx
         simp only [List.mem_singleton] at hx
         rw [hx]
 
@@ -288,6 +290,11 @@ private theorem disjSlotAcc_ne {W : World} {D : Nat} {slots : List SlotSpec}
     have := (W.data b.k).isLt
     rcases hsep with hsep | hsep <;> omega
 
+private theorem map_init_key : ∀ slots : List SlotSpec,
+    (Eb.init slots).map (fun b => (b.k, b.off)) = slots
+  | [] => rfl
+  | (k, off) :: ss => congrArg (List.cons (k, off)) (map_init_key ss)
+
 theorem escape_ghost_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.length < 4294967296)
     (banned : List Root) (os : List (Root × Int × Int)) (slots : List SlotSpec)
     (hD : DisjSlot W c.D slots) (chk : Nat → St → List Eb → Bool) :
@@ -295,9 +302,7 @@ theorem escape_ghost_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.l
       (fun a b => a == b) chk (RelE W slots) where
   rel0 := by
     refine ⟨?_, ?_⟩
-    · induction slots with
-      | nil => rfl
-      | cons _ _ ih => simp [Eb.init, ih]
+    · exact map_init_key slots
     · intro b _ _ _ _; rfl
   le a b g h1 h2 := by rw [← beq_iff_eq.mp h1]; exact h2
   step := by
@@ -316,7 +321,7 @@ theorem escape_ghost_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.l
     · intro b' hb'
       cases hacc : accs c.al A (c.code[i]'hl) with
       | nil =>
-        rw [hacc, List.foldl_nil] at hb' ⊢
+        rw [hacc, List.foldl_nil] at hb'
         refine fun hd j hj => ?_
         rw [nextE_no_hit]
         · exact hr.2 b' hb' hd j hj
@@ -332,8 +337,8 @@ theorem escape_ghost_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.l
           | nil => rfl
           | cons _ _ => simp at hlen1
         subst hys
-        rw [hacc] at hb' ⊢
-        simp only [List.foldl_cons, List.foldl_nil] at hb' ⊢
+        rw [hacc] at hb'
+        simp only [List.foldl_cons, List.foldl_nil] at hb'
         obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hb'
         have hbt : (b.k, b.off) ∈ slots := by
           rw [← hr.1]
@@ -463,7 +468,7 @@ theorem clean_at_exit_or_bail {c : Cfg} {W : World} (h : Starts c W)
   obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hq
   have hnd := List.all_eq_true.mp kb b hb
   cases hbd : b.dirty with
-  | false => exact hrel.2 b hb rfl k hklt
+  | false => exact hrel.2 b hb hbd k hklt
   | true => rw [hbd] at hnd; cases hnd
 
 end A64Safe.Ub

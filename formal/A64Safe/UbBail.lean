@@ -158,14 +158,17 @@ private theorem nextB_unchanged {c : Cfg} {W : World} {D : Nat} {A : St} {i : Na
     simp [hst]
   rw [hfalse, Bool.or_false]
 
+private theorem map_init_kn : ∀ targets : List (Nat × Nat),
+    (Gb.init targets).map (fun b => (b.k, b.n)) = targets
+  | [] => rfl
+  | (k, n) :: ps => congrArg (List.cons (k, n)) (map_init_kn ps)
+
 theorem bail_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.length < 4294967296)
     (targets : List (Nat × Nat)) (hD : Disj W c.D targets) (chk : Nat → St → List Gb → Bool) :
     Sim c W Bp.empty nextB (Gb.init targets) (nextAB c targets) (fun a b => a == b) chk (RelB W targets) where
   rel0 := by
     refine ⟨?_, ?_⟩
-    · induction targets with
-      | nil => rfl
-      | cons _ _ ih => simp [Gb.init, ih]
+    · exact map_init_kn targets
     · intro b hb
       obtain ⟨p, _, rfl⟩ := List.mem_map.mp hb
       exact ⟨fun _ _ _ _ => rfl, fun _ _ _ hin => by cases hin⟩
@@ -186,7 +189,7 @@ theorem bail_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.length < 
     · intro b' hb'
       cases hacc : accs c.al A (c.code[i]'hl) with
       | nil =>
-        rw [hacc, List.foldl_nil] at hb' ⊢
+        rw [hacc, List.foldl_nil] at hb'
         have hno : ∀ y, y ∈ accs c.al A (c.code[i]'hl) → y.st = false := by
           rw [hacc]; intro y hy; cases hy
         refine ⟨fun hm' j hj hj64 => ?_, fun j hj hj64 hin => nextB_mono t u g _ ((hr.2 b' hb').2 j hj hj64 hin)⟩
@@ -200,13 +203,12 @@ theorem bail_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.length < 
           | nil => rfl
           | cons _ _ => simp at hlen1
         subst hys
-        rw [hacc] at hb' ⊢
-        simp only [List.foldl_cons, List.foldl_nil] at hb' ⊢
+        rw [hacc] at hb'
+        simp only [List.foldl_cons, List.foldl_nil] at hb'
         obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hb'
         have hbt : (b.k, b.n) ∈ targets := by
           rw [← hr.1]
           exact List.mem_map.mpr ⟨b, hb, rfl⟩
-        have hkn := stepGb1_kn c.D targets y b
         unfold stepGb1
         cases hst : y.st with
         | false =>
@@ -233,7 +235,7 @@ theorem bail_sim {c : Cfg} {W : World} (h : Starts c W) (hlen : c.code.length < 
             rw [hacc] at hz1
             cases List.mem_singleton.mp hz1
             have hne := disjAcc_ne hD hbt hz2 hm2 hj hj64
-            simp [hst, hne]
+            simp [hne]
           · split at hin
             · next hcond =>
               obtain ⟨hrt, heq, hlo, hhi⟩ := hcond
@@ -303,7 +305,7 @@ theorem bail_atomic {c : Cfg} {W : World} (h : Starts c W) (targets : List (Nat 
   rw [Bool.or_eq_true] at hat
   rcases hat with hmay | hcov
   · cases hbm : b.may with
-    | false => exact Or.inl ((hrel.2 b hb).1 rfl)
+    | false => exact Or.inl ((hrel.2 b hb).1 hbm)
     | true => rw [hbm] at hmay; cases hmay
   · exact Or.inr fun k hk1 hk2 => (hrel.2 b hb).2 k hk1 hk2 (coverL_ok hcov k (Nat.zero_le _) hk1)
 

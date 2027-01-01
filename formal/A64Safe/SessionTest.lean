@@ -54,7 +54,7 @@ private theorem sample_sReq1_clean : GlobalClean sReq1 :=
   ⟨fun gv hgv => by
     have hg := List.mem_singleton.mp hgv
     subst hg
-    exact not_in_single (by show 0x300000 < 0x400000; decide),
+    exact not_in_single (by decide),
    rfl⟩
 
 theorem sample_reset_preserves :
@@ -83,7 +83,7 @@ theorem sample_trace_reach : SessionReach sampleHandlers sInit sShutdown := by
       (fun gv hgv => by
         have hg := List.mem_singleton.mp hgv
         subst hg
-        exact not_in_single (by show 0x300008 < 0x500000; decide))
+        exact not_in_single (by decide))
   have hStep5 : SessionStep sampleHandlers sReq2 sShutdown :=
     .bailoutToShutdown hBail rfl
       (List.mem_cons.mpr (Or.inr (List.mem_cons.mpr (Or.inl rfl))))
