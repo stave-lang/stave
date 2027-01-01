@@ -91,9 +91,54 @@ search_leaves_linked "outside"
 -- Live function-pointer arguments are skipped safely (no synthetic code or KCFI header).
 #guard (searchHit? "fn ls_live_fn w 2 f w 0 d63f0000 d65f03c0").isNone
 
+elab "search_leaves_check " kind:str off:num sub:str line:str : command => do
+  let some r := reqOf line.getString | throwError "bad request"
+  let r' := { r with callees := [], strangers := r.callees ++ r.strangers }
+  let some h := searchLink r' [r'] true | throwError "expected witness hit"
+  if h.kind != kind.getString then
+    throwError s!"expected kind {kind.getString}, got {h.kind} ({h.detail})"
+  let gotOff := (h.pc - 0x10000#64).toNat
+  if gotOff != off.getNat then
+    throwError s!"expected pc offset {off.getNat}, got {gotOff} ({h.detail})"
+  if !hasSub h.detail sub.getString then
+    throwError s!"expected detail containing {sub.getString}, got {h.detail}"
+  if let some why ← checkLean (← getEnv) r.name h.lean then
+    throwError why
+
 -- Detail string includes all arguments.
 #guard match searchHit? "fn ls_detail w 2 p4@1 w 0 b8615800 d65f03c0" with
   | some h => hasSub h.detail "a0 -> 0 bytes" && hasSub h.detail "a1 = 0"
   | none => false
+
+-- Buffer-loaded i32 INT_MIN / -1 caught via targeted arith pass, guarded twin stays clean.
+search_leaves_ok "min_div"
+  "fn ls_mdbuf1_bad w 3 p4@1 w w 0 34000122 52800008 6b01011f 540000c2 b8687809 1ac20d29 b8287809 11000508 17fffffa 52800000 d65f03c0"
+#guard (searchHit? "fn ls_mdbuf1_ok w 3 p4@1 w w 0 34000162 3100045f 54000120 52800008 6b01011f 540000c2 b8687809 1ac20d29 b8287809 11000508 17fffffa 52800000 d65f03c0").isNone
+
+-- Buffer-loaded shift count >= width caught in loop.
+search_leaves_ok "shift"
+  "fn ls_shbytes1_bad w 2 p1@1 w 0 52800008 52800009 6b01011f 540000c2 3868680a 5280002b 1aca216b 11000508 17fffffa 52800000 d65f03c0"
+
+-- Nullable function pointer token &n:0 parsing.
+#guard (reqOf "fn ls_nfn_tok w 2 x w 0 d63f0000 d65f03c0 &n:0").any fun r => r.nullFnArgs == [0]
+
+-- Nullable function pointer witnesses: plain (blr at +0x10), checked (ldur at +0x0), clean twins.
+search_leaves_check "null" 0x10 "a0 = null"
+  "fn ls_nfcall1_bad_plain w 2 x w 0 a9bf7bfd 910003fd aa0003e8 d503201f d63f0100 a8c17bfd d65f03c0 &n:0"
+search_leaves_check "outside" 0x0 "a0 = null"
+  "fn ls_nfcall1_bad_checked w 2 x w 0 b85f8009 d63f0000 d65f03c0 &n:0"
+#guard (searchHit? "fn ls_nfcall1_ok_plain w 2 x w 0 b4000040 d63f0000 52800000 d65f03c0 &n:0").isNone
+#guard (searchHit? "fn ls_nfcall1_ok_checked w 2 x w 0 b4000060 b85f8009 d63f0000 52800000 d65f03c0 &n:0").isNone
+
+-- Linked caller->callee inherits callee threshold constant (cmp w0, #42) via allCodeHints.
+search_leaves_linked "outside"
+  "fn old_ls_hint_leaf w 2 w p4*1 0 7100a81f 54000041 b9406420 d65f03c0"
+  "fn ls_hint_caller w 2 w p4*1 1 !ls_hint_leaf a9bf7bfd 910003fd @0 a8c17bfd d65f03c0"
+
+-- Linked caller->callee with unlifted >256-byte frame uses estStackDepth instead of 256.
+#guard (reqOf "fn old_ls_bigframe_leaf w 1 p4*1 0 d10803ff b90043ff b5000040 d4000001 b9400800 910803ff d65f03c0").any fun r => estStackDepth r.code == 1024
+search_leaves_linked "outside"
+  "fn old_ls_bigframe_leaf w 1 p4*1 0 d10803ff b90043ff b5000040 d4000001 b9400800 910803ff d65f03c0"
+  "fn ls_bigframe_caller w 1 p4*1 1 !ls_bigframe_leaf a9bf7bfd 910003fd @0 a8c17bfd d65f03c0"
 
 end A64Safe.LinkSearchTest

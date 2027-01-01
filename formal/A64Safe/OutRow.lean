@@ -113,6 +113,9 @@ def wordsFrom (n : Nat) : List (Nat × Nat) → List Nat × List (Nat × Nat)
 
 def isGlobTok (s : String) : Bool := s.startsWith "?" || s.startsWith "=" || s.startsWith "$" || s.startsWith "#" || s.startsWith "^" || s.startsWith "&"
 
+def nullFnOf? (s : String) : Option Nat :=
+  if s.startsWith "&n:" then (s.drop 3).toString.toNat? else none
+
 def firmOf? (s : String) : Option (Nat × String) :=
   if s.startsWith "&!" then
     match (s.drop 2).toString.splitOn ":" with
@@ -192,6 +195,7 @@ structure Req where
   rests : List String := []
   sects : List (Nat × List (BitVec 8)) := []
   forms : List (Nat × ArgForm) := []
+  nullFnArgs : List Nat := []
   line : String := ""
 
 def section_ : String := "globals:section"
@@ -262,7 +266,7 @@ def reqOf0 (l : String) : Option Req :=
              ghosts := (List.range texts.length).map (solid.length + ·), datas := blobs.zipIdx.map fun (b, i) => (globs0.length + i, b)
              code := codeRaw.map slot, data := dataOf raw
              odd := codeRaw.filter (·.startsWith "!") ++ if twice (dataOf raw).length gmap (codeRaw.map slot) then ["!both:constant"] else [], globs := globs, gmap := gmap, areas := raw.filterMap areaOf?
-             tabs := raw.filterMap tabOf?, words := words, edges := Border.edgesOf raw, strays := Border.oddsOf raw, firm := raw.filterMap firmOf?, rests := raw.filterMap restOf?, sects := raw.filterMap sectOf? }
+             tabs := raw.filterMap tabOf?, words := words, edges := Border.edgesOf raw, strays := Border.oddsOf raw, firm := raw.filterMap firmOf?, rests := raw.filterMap restOf?, sects := raw.filterMap sectOf?, nullFnArgs := raw.filterMap nullFnOf? }
   | _ => none
 
 def askOf (r : Req) (cs : List Callee) : A64Run.OutPlan.Ask :=
@@ -343,6 +347,7 @@ structure Verdict where
   facts : String := ""
   lean : String := ""
   hit : Option (Cx × UInt64) := none
+  leaves : String := ""
 
 def onlyWords (r : Req) : Bool :=
   r.code.all fun s => match s with | .word _ => true | _ => false
@@ -468,6 +473,25 @@ structure Linked where
   depth : Nat
   tags : List String
 
+def estStackDepth (code : List Slot) : Nat := Id.run do
+  let mut acc : Nat := 0
+  for s in code do
+    if let .word w := s then
+      let v := w.toNat
+      if v &&& 0xff8003ff == 0xd10003ff then
+        let imm := (v >>> 10) &&& 0xfff
+        let sh := (v >>> 22) &&& 1
+        acc := acc + (if sh == 1 then imm <<< 12 else imm)
+      else if v &&& 0x3bc003e0 == 0x298003e0 then
+        let imm7 := (v >>> 15) &&& 0x7f
+        if imm7 ≥ 64 then acc := acc + (128 - imm7) * 16
+      else if v &&& 0x3b200fe0 == 0x38000fe0 then
+        let imm9 := (v >>> 12) &&& 0x1ff
+        if imm9 ≥ 256 then acc := acc + (512 - imm9)
+  let padded := max 512 (acc + 512)
+  let aligned := (padded + 15) / 16 * 16
+  return min 4096 aligned
+
 def linkFn (root : Req) (rootDepth : Nat) (extraDepth : Nat) (allReqs : List Req) (rootOnly : Bool)
     (extraBufs : List (BitVec 64 × List (BitVec 8))) (regs : List (BitVec 64)) (floats : List (BitVec 64))
     (canaryVal : Nat → BitVec 64) : Option (Linked × State) := do
@@ -502,7 +526,7 @@ def linkFn (root : Req) (rootDepth : Nat) (extraDepth : Nat) (allReqs : List Req
     if r.name != root.name then
       totalDepth := totalDepth + (match planO (askOf { r with callees := [], strangers := r.callees ++ r.strangers } []) with
         | .ok l => l.o.u.sig.depth
-        | .error _ => 256)
+        | .error _ => estStackDepth r.code)
     let align16 (n : Nat) := (n + 15) / 16 * 16
     let litBase := BitVec.ofNat 64 (align16 nextLit)
     let gotBase := BitVec.ofNat 64 (align16 nextGot)
@@ -653,25 +677,6 @@ def linkArith (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) (bad : BadArith) 
 def stopOf (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) : Option Nat :=
   (linkWitness r l c seed).map fun (_, pc, _) => (pc - 0x10000#64).toNat / 4
 
-def estStackDepth (code : List Slot) : Nat := Id.run do
-  let mut acc : Nat := 0
-  for s in code do
-    if let .word w := s then
-      let v := w.toNat
-      if v &&& 0xff8003ff == 0xd10003ff then
-        let imm := (v >>> 10) &&& 0xfff
-        let sh := (v >>> 22) &&& 1
-        acc := acc + (if sh == 1 then imm <<< 12 else imm)
-      else if v &&& 0x3bc003e0 == 0x298003e0 then
-        let imm7 := (v >>> 15) &&& 0x7f
-        if imm7 ≥ 64 then acc := acc + (128 - imm7) * 16
-      else if v &&& 0x3b200fe0 == 0x38000fe0 then
-        let imm9 := (v >>> 12) &&& 0x1ff
-        if imm9 ≥ 256 then acc := acc + (512 - imm9)
-  let padded := max 512 (acc + 512)
-  let aligned := (padded + 15) / 16 * 16
-  return min 4096 aligned
-
 def codeHints (code : List Slot) : List Nat := Id.run do
   let mut out : List Nat := []
   for s in code do
@@ -685,6 +690,36 @@ def codeHints (code : List Slot) : List Nat := Id.run do
       if h != 0 && !out.contains h then out := out ++ [h]
   return out
 
+private def calleeMatchesName (n nm : String) : Bool :=
+  plainCallName n == nm || plainCallName n == "old_" ++ nm
+
+private def reachableReqs (root : Req) (allReqs : List Req) : List Req := Id.run do
+  if allReqs.isEmpty then return [root]
+  let mut queue : List Req := [root]
+  let mut seen : List String := [root.name]
+  let mut qi := 0
+  while qi < queue.length && queue.length < 16 do
+    let some cur := queue[qi]? | break
+    qi := qi + 1
+    let callNames := cur.callees ++ cur.strangers
+    let usedCalls := cur.code.filterMap fun s => match s with | .call g | .tail g => some g | _ => none
+    for g in usedCalls.eraseDups do
+      if let some nm := (callNames[g]?).map plainCallName then
+        if !seen.any (fun s => calleeMatchesName s nm) then
+          if let some target := allReqs.find? fun q => calleeMatchesName q.name nm then
+            if queue.length < 16 then
+              seen := seen ++ [target.name]
+              queue := queue ++ [target]
+  return queue
+
+def allCodeHints (root : Req) (allReqs : List Req) : List Nat := Id.run do
+  let mut out : List Nat := []
+  for q in reachableReqs root allReqs do
+    for h in codeHints q.code do
+      if out.length ≥ 24 then return out
+      if !out.contains h then out := out ++ [h]
+  return out
+
 def searchLink (r : Req) (allReqs : List Req) (isOwn : Bool) (knownDepth : Option Nat := none) : Option LinkSearch.Hit :=
   let rootDepth := match knownDepth with
     | some d => min 4096 (max 256 d)
@@ -695,6 +730,7 @@ def searchLink (r : Req) (allReqs : List Req) (isOwn : Bool) (knownDepth : Optio
     | .null c => (j, .null c)
     | .upto k => (j, .upto k)
     | .cases k ls => (j, .cases k ls)
+  let arithKinds := (r.code.flatMap fun s => match s with | .word w => LinkSearch.insnArithKinds w | _ => []).eraseDups
   let spec : LinkSearch.Spec :=
     { name := r.name
       args := r.args
@@ -702,8 +738,10 @@ def searchLink (r : Req) (allReqs : List Req) (isOwn : Bool) (knownDepth : Optio
       locs := locsOf r.args
       hasFl := hasFl
       rootDepth := rootDepth
-      hints := codeHints r.code
-      isOwn := isOwn }
+      hints := allCodeHints r allReqs
+      isOwn := isOwn
+      arithKinds := arithKinds
+      nullFnArgs := r.nullFnArgs }
   let linker : LinkSearch.Linker := fun extraBufs regs floats canary extraDepth =>
     (linkFn r rootDepth extraDepth allReqs (!isOwn) extraBufs regs floats canary).map fun (lk, start) =>
       let codeWords := lk.fnCode.flatMap (·.2)
@@ -871,12 +909,16 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
     let e := { e with sure := e.sure && !murky }
     let guessed := if murky then dimmed else guessed
     if e.why != "" then
+      if e.why == "a call through a null pointer" then
+        if let some h := searchLink r [] false (some l.o.u.sig.depth) then
+          return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none⟩
       let what := if e.n ≥ 2 ^ 63 then e.why else
         let (i, d) := nearest c e.a
         s!"{e.why} is asked to {if e.st then "write" else "read"} {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"}"
       return ⟨head ++ s!"{hx (4 * e.pc)}\tcontract\t{if e.sure then "input" else "unknown"}\t\t{what} with {countText allA argc c}{if e.sure then "; seen in a run of the model, no theorem" else if murky then dimmed else ""}{sizeText r}{mark}{pac}", "", "", "", some (c, seed)⟩
     let (i, d) := nearest c e.a
-    let wit := linkWitness r l c seed
+    let badNullFn := r.nullFnArgs.any fun j => natOf (c.as.getD j default) != 0
+    let wit := if badNullFn then none else linkWitness r l c seed
     let t := (wit.map (·.1)).getD ""
     if t == "" then
       if let some h := searchLink r [] false (some l.o.u.sig.depth) then
@@ -891,7 +933,8 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
     let guessed := if murky then dimmed else guessed
     let size := l.o.u.size
     let away := p.away size
-    let wit := if away && seen.deep.isNone then linkWitness r l c seed else none
+    let badNullFn := r.nullFnArgs.any fun j => natOf (c.as.getD j default) != 0
+    let wit := if away && seen.deep.isNone && !badNullFn then linkWitness r l c seed else none
     let pc := wit.map fun (_, addr, _) => (addr - 0x10000#64).toNat / 4
     let t := (wit.map (·.1)).getD ""
     if away && t == "" then
@@ -1032,6 +1075,12 @@ def study1 (r : Req) (l : OLifted) : Verdict × List String :=
         let (t, more) := All.tell r.name l r.args r.globs r.edges r.strays v.lean
         if t != "" then return ({ v with lean := v.lean ++ t }, acc ++ more)
     if v.lean == "" then return (v, acc)
+    if t == "" && r.strangers.isEmpty && more.any (fun row => match row.splitOn "\t" with
+      | _ :: _ :: k :: st :: _ => ["div0", "min_div", "shift", "frame", "unwritten"].contains k && st == "unknown"
+      | _ => false) then
+      if let some h := searchLink r [] false (some l.o.u.sig.depth) then
+        let wrow := s!"{r.name}\t{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}"
+        return ({ v with leaves := h.lean }, acc ++ more ++ [wrow])
     return ({ v with lean := v.lean ++ t, more := if v.more == "" then "" else v.more ++ t }, acc ++ more) : R (Verdict × List String)).run 0x1234567).1
 
 def stopText (r : Req) (e : A64Run.Stop) : String :=
@@ -1087,12 +1136,18 @@ def runAll (argv : List String) (lines : List String) (mine : String → Bool �
       if !r.odd.isEmpty then rows := rows ++ s!"{r.name}\t\toutside\tunknown\t\tnot lifted: {oddsText r.odd}\n"
       else
         match planO (askOf r []) with
-        | .error e => rows := rows ++ s!"{r.name}\t\toutside\tunknown\t\tnot lifted: {stopText r e}\n"
+        | .error e =>
+          match searchLink r [] false with
+          | some h =>
+            rows := rows ++ s!"{r.name}\t{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}\n"
+            IO.FS.writeFile (out ++ "/" ++ r.name ++ ".lean") (paperOf h.lean)
+          | none =>
+            rows := rows ++ s!"{r.name}\t\toutside\tunknown\t\tnot lifted: {stopText r e}\n"
         | .ok l =>
           let (v, acc) := study1 r l
           rows := rows ++ String.join ((shiftRows r ++ acc).map (· ++ "\n")) ++ v.row ++ "\n"
           if argv.contains "facts" then IO.eprint v.facts
-          for (t, e) in [(v.lean, ".lean"), (v.more, ".more")] do if t != "" then
+          for (t, e) in [(v.lean, ".lean"), (v.more, ".more"), (v.leaves, ".leaves")] do if t != "" then
             IO.FS.writeFile (out ++ "/" ++ r.name ++ e) (paperOf t)
   if let some s := argv.find? (·.startsWith "check") then
     rows ← sealAll out (((s.splitOn "=").getD 1 "60").toNat?.getD 60) 4 rows

@@ -22,6 +22,8 @@ structure Spec where
   rootDepth : Nat := 0
   hints : List Nat := []
   isOwn : Bool := true
+  arithKinds : List BadArith := []
+  nullFnArgs : List Nat := []
 
 structure Hit where
   pc : BitVec 64
@@ -95,7 +97,7 @@ private def fillBytes (pat : Nat) (n : Nat) (isText : Bool) : List (BitVec 8) :=
       (List.range body).map b ++ [0#8]
   else
     (List.range n).map fun i =>
-      match pat % 8 with
+      match pat % 10 with
       | 0 => 0#8
       | 1 => 0x41#8
       | 2 => 0x81#8
@@ -103,7 +105,9 @@ private def fillBytes (pat : Nat) (n : Nat) (isText : Bool) : List (BitVec 8) :=
       | 4 => 0x39#8
       | 5 => BitVec.ofNat 8 (i % 256)
       | 6 => if i % 2 == 0 then 0x01#8 else 0x80#8
-      | _ => BitVec.ofNat 8 ((i * 37 + 13) % 256)
+      | 7 => BitVec.ofNat 8 ((i * 37 + 13) % 256)
+      | 8 => if i % 4 == 3 then 0x80#8 else 0#8
+      | _ => if i % 8 == 7 then 0x80#8 else 0#8
 
 private def setBytesAt (buf : List (BitVec 8)) (off : Nat) (patch : List (BitVec 8)) : List (BitVec 8) :=
   buf.zipIdx.map fun (b, i) =>
@@ -178,12 +182,13 @@ private structure Trial where
   deriving Repr
 
 private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat → Bool)
-    (textLens : Nat → Nat) (pat : Nat) (flVal : BitVec 64) : Option Trial := do
+    (textLens : Nat → Nat) (pat : Nat) (flVal : BitVec 64) (exactPat : Bool := false) : Option Trial := do
   let argc := spec.args.length
   let mut vals : Array Nat := Array.replicate argc 0
   for (a, j) in spec.args.zipIdx do
     if a.size == 0 && !a.fl then
-      vals := vals.set! j (maskVal a.wd (scalars j))
+      let v := if spec.nullFnArgs.contains j then 0 else maskVal a.wd (scalars j)
+      vals := vals.set! j v
   -- Resolve pointer counts, addresses, and buffers.
   let mut ptrAddr : Array (BitVec 64) := Array.replicate argc 0#64
   let mut ptrLen : Array Nat := Array.replicate argc 0
@@ -231,7 +236,7 @@ private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat �
       else
         let addr := bufAddr nextBufIdx
         nextBufIdx := nextBufIdx + 1
-        let mut buf := fillBytes (pat + j) nBytes a.text
+        let mut buf := fillBytes (if exactPat then pat else pat + j) nBytes a.text
         -- Populate struct pointer fields if present.
         if !a.fields.isEmpty then
           for fs in a.fields do
@@ -247,7 +252,7 @@ private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat �
             let fAddr := bufAddr nextBufIdx
             nextBufIdx := nextBufIdx + 1
             if fBytes > 0 then
-              extraBufs := extraBufs ++ [(fAddr, fillBytes (pat + nextBufIdx) fBytes false)]
+              extraBufs := extraBufs ++ [(fAddr, fillBytes (if exactPat then pat else pat + nextBufIdx) fBytes false)]
             buf := setBytesAt buf fs.off (leBytes64 fAddr)
         if nBytes > 0 then
           extraBufs := extraBufs ++ [(addr, buf)]
@@ -278,12 +283,16 @@ private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat �
         parts := parts ++ [s!"a{j} -> {ptrLen[j]!} bytes"]
     else
       if loc ≥ 8 then failure
-      let v := BitVec.ofNat 64 (vals[j]?.getD 0)
-      regs := regs.set! loc v
-      parts := parts ++ [s!"a{j} = {v.toNat}"]
+      if spec.nullFnArgs.contains j then
+        regs := regs.set! loc 0#64
+        parts := parts ++ [s!"a{j} = null"]
+      else
+        let v := BitVec.ofNat 64 (vals[j]?.getD 0)
+        regs := regs.set! loc v
+        parts := parts ++ [s!"a{j} = {v.toNat}"]
   return ⟨extraBufs, regs.toList, floats.toList, ", ".intercalate parts⟩
 
-private def insnArithKinds (w : BitVec 32) : List BadArith :=
+def insnArithKinds (w : BitVec 32) : List BadArith :=
   match decode w with
   | some (.udiv ..) => [.div0]
   | some (.sdiv ..) => [.div0, .minus]
@@ -295,12 +304,24 @@ private def arithCandidates (fnCode : List (BitVec 64 × List (BitVec 32))) : Li
     ws.zipIdx.flatMap fun (w, i) =>
       (insnArithKinds w).map fun kind => (b + BitVec.ofNat 64 (4 * i), kind)
 
+private def nullCallPc? (fnCode : List (BitVec 64 × List (BitVec 32))) (prev : Option State) (u : State) : Option (BitVec 64) := do
+  if u.pc != 0#64 then failure
+  let p ← prev
+  let w ← fnCode.findSome? fun (b, ws) =>
+    if p.pc.toNat ≥ b.toNat && p.pc.toNat < b.toNat + 4 * ws.length && (p.pc.toNat - b.toNat) % 4 == 0 then
+      ws[(p.pc.toNat - b.toNat) / 4]?
+    else none
+  match decode w with
+  | some (.blr rn) | some (.br rn) =>
+    if p.readGpr rn .x == 0#64 then some p.pc else none
+  | _ => none
+
 private inductive RunOutcome where
-  | stopped (steps : Nat) (u : State)
+  | stopped (steps : Nat) (u : State) (prev : Option State)
   | fuelOut (firstArith : Option (Nat × BadArith × BitVec 64))
 
 private def runSearch (cands : List (BitVec 64 × BadArith)) (fuel : Nat) (s : State) : RunOutcome × Option (Nat × BadArith × BitVec 64) :=
-  let rec go (left steps : Nat) (cur : State) (firstArith : Option (Nat × BadArith × BitVec 64)) : RunOutcome × Option (Nat × BadArith × BitVec 64) :=
+  let rec go (left steps : Nat) (cur : State) (prev : Option State) (firstArith : Option (Nat × BadArith × BitVec 64)) : RunOutcome × Option (Nat × BadArith × BitVec 64) :=
     match left with
     | 0 => (.fuelOut firstArith, firstArith)
     | k + 1 =>
@@ -309,9 +330,9 @@ private def runSearch (cands : List (BitVec 64 × BadArith)) (fuel : Nat) (s : S
         else cands.findSome? fun (pc, b) =>
           if cur.pc == pc && arithHit b cur then some (steps, b, pc) else none
       match next1 cur with
-      | some nxt => go k (steps + 1) nxt firstArith
-      | none => (.stopped steps cur, firstArith)
-  go fuel 0 s none
+      | some nxt => go k (steps + 1) nxt (some cur) firstArith
+      | none => (.stopped steps cur prev, firstArith)
+  go fuel 0 s none none
 
 private def badKind : BadArith → String
   | .div0 => "div0"
@@ -339,7 +360,7 @@ private def genTrials (spec : Spec) : List Trial := Id.run do
     match spec.forms.lookup j with | some (.null _) => true | _ => false
   let freeScalars := (List.range argc).filter fun j =>
     match spec.args[j]? with
-    | some a => a.size == 0 && !a.fl && !a.live && !isLenArg spec j && !isEndTarget spec j
+    | some a => a.size == 0 && !a.fl && !a.live && !isLenArg spec j && !isEndTarget spec j && !spec.nullFnArgs.contains j
     | none => false
   let caseInfo := caseArgOf spec
   let scs := scalarChoices spec.hints
@@ -377,6 +398,39 @@ private def genTrials (spec : Spec) : List Trial := Id.run do
           (fun _ => n)
           1
           0#64
+        out := pushIf t out
+  -- Targeted arithmetic pass (INT_MIN / -1, division by zero, shift past width).
+  if !spec.arithKinds.isEmpty then
+    if spec.arithKinds.contains .minus then
+      for (n, sv, pat) in [(4, 0xffffffff, 8), (4, 0xffffffffffffffff, 9),
+          (4, 0x80000000, 3), (4, 0x8000000000000000, 3), (4, 0, 8)] do
+        let t := buildTrial spec
+          (fun j => if isLenArg spec j then n else sv)
+          (fun _ => false)
+          (fun _ => max 1 n)
+          pat
+          0#64
+          (exactPat := true)
+        out := pushIf t out
+    if spec.arithKinds.contains .div0 then
+      for (n, sv, pat) in [(4, 0, 0), (4, 1, 0)] do
+        let t := buildTrial spec
+          (fun j => if isLenArg spec j then n else sv)
+          (fun _ => false)
+          (fun _ => max 1 n)
+          pat
+          0#64
+          (exactPat := true)
+        out := pushIf t out
+    if spec.arithKinds.contains .shift then
+      for (n, sv, pat) in [(16, 32, 1), (16, 64, 2)] do
+        let t := buildTrial spec
+          (fun j => if isLenArg spec j then n else sv)
+          (fun _ => false)
+          (fun _ => max 1 n)
+          pat
+          0#64
+          (exactPat := true)
         out := pushIf t out
   -- Pass 3: cases arguments (every branch representative in order).
   if let some (idxArg, ranges) := caseInfo then
@@ -499,7 +553,7 @@ def search (spec : Spec) (linker : Linker) (isFault : FaultCheck) : Option Hit :
   let mut failCount := 0
   let mut fuelOuts := 0
   for tr in trials do
-    if fuelOuts ≥ 3 && firstArith.isNone then break
+    if fuelOuts ≥ 6 && firstArith.isNone then break
     match linker tr.bufs tr.regs tr.floats canaryOf 0 with
     | none =>
       failCount := failCount + 1
@@ -512,13 +566,19 @@ def search (spec : Spec) (linker : Linker) (isFault : FaultCheck) : Option Hit :
         checkedArith := true
       let (out, arithOpt) := runSearch cands fuel lk.fastState
       match out with
-      | .stopped steps u =>
+      | .stopped steps u prev =>
         if isFault lk.fnCode u then
           let exactFuel := min fuel (steps + 1)
           if (stopState exactFuel lk.state).isSome then
             let thm := s!"theorem {spec.name}.leaves (u : Unsaid) : ∃ i t, i < {exactFuel} ∧ runN i ({spec.name}.start u) = some t ∧ t.pc = {hexBv u.pc.toNat 64} ∧ next1 t = none :=\n  A64Safe.stops_run {exactFuel} _ _ (by kernel_rfl)"
             let detail := s!"stop in linked run with {tr.detail}"
             return some ⟨u.pc, "outside", detail, lk.render thm, lk.tags⟩
+        else if let some callPc := nullCallPc? lk.fnCode prev u then
+          let exactFuel := min fuel (steps + 1)
+          if stopsAt exactFuel lk.state == some 0#64 then
+            let thm := s!"theorem {spec.name}.leaves (u : Unsaid) : ∃ i t, i < {exactFuel} ∧ runN i ({spec.name}.start u) = some t ∧ t.pc = 0x0#64 ∧ next1 t = none :=\n  A64Safe.stops_run {exactFuel} _ _ (by kernel_rfl)"
+            let detail := s!"null function pointer call in linked run with {tr.detail}"
+            return some ⟨callPc, "null", detail, lk.render thm, lk.tags⟩
       | .fuelOut _ =>
         fuelOuts := fuelOuts + 1
       if firstArith.isNone then

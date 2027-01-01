@@ -139,7 +139,9 @@ def step (wide : List String) (done : List Done) (r : Req) (allReqs : List Req :
     let (v, more) := pickText wide r.name (study1 (filledIn r') l)
     let v := if vague then { v with lean := v.lean.replace "  out_vc\n" "  give_vc\n" } else v
     if !settledIn r.name v.lean then
-      let witOpt := if calls.isEmpty then none else v.hit.bind fun (c, seed) => linkWitness r' l c seed allReqs true
+      let witOpt := if calls.isEmpty then none else v.hit.bind fun (c, seed) =>
+        if r'.nullFnArgs.any fun j => A64Safe.OutRow.natOf (c.as.getD j default) != 0 then none
+        else linkWitness r' l c seed allReqs true
       match witOpt with
       | some (wt, _, wtags) =>
         let whyTxt := ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ")
@@ -154,9 +156,16 @@ def step (wide : List String) (done : List Done) (r : Req) (allReqs : List Req :
           fail ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ") true (if ready.isEmpty then [] else (v.row :: more).map (soften (ready.any fun (_, d, _) => (d.deal.map (·.spans.any (·.wr))).getD false)))
     else
     let held := if r.forms.isEmpty then some v.lean else nullText r' l v.lean
-    if held.isNone then fail "no proof for the runs with a null pointer" else
+    if held.isNone then
+      match searchLink r' allReqs true (some l.o.u.sig.depth) with
+      | some h =>
+        ({ name := r.name, deal := none, why := "no proof for the runs with a null pointer", globs := [], depth := 0, text := "", deps := [], assumes := [], rows := [searchRow r' h] }, some (paper h.lean), false)
+      | none => fail "no proof for the runs with a null pointer"
+    else
     let v := { v with lean := held.getD "" }
-    let missingOwn := calls.any fun (_, n) => done.any fun d => d.name == keyOf n && d.deal.isNone
+    let missingOwn := calls.any fun (g, n) =>
+      (done.any fun d => d.name == keyOf n && d.deal.isNone) ||
+      (!ready.any (fun (g', _, _) => g' == g) && allReqs.any (fun q => q.name == keyOf n))
     let missHit := if missingOwn then searchLink r' allReqs true (some l.o.u.sig.depth) else none
     match missHit with
     | some h =>

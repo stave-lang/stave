@@ -136,8 +136,9 @@ def lines_of(program, d):
     ranged, veiled, words = regions.ranged(args), 'out' in regions.keys(args), None
     if ranged or veiled:
         words = slots(program, d)
-    first = (l := regions.region(args)) and spoken(program, d, l, answer(program, d), *words) if ranged else request(program, d)
-    second = (l := regions.veil(args)) and spoken(program, d, l, answer(program, d), *words) if veiled else None
+    null_fns = [f'&n:{j}' for j, t in enumerate(args) if isinstance(t, dict) and 'fn' in t and t.get('null')]
+    first = (l := regions.region(args)) and spoken(program, d, l, answer(program, d), *words, null_fns) if ranged else request(program, d)
+    second = (l := regions.veil(args)) and spoken(program, d, l, answer(program, d), *words, null_fns) if veiled else None
     return first and '\n'.join(['region ' * ranged + first, *(['veil ' + second] if second else [])])
 
 
@@ -152,7 +153,8 @@ def request(program, d):
         return None
     said = args
     args, more = shaped or ([argument(t) for t in args], [])
-    return spoken(program, d, args, answer(program, d), words, calls, [*known.pointers(said), *more])
+    null_fns = [f'&n:{j}' for j, t in enumerate(said) if isinstance(t, dict) and 'fn' in t and t.get('null')]
+    return spoken(program, d, args, answer(program, d), words, calls, [*known.pointers(said), *more, *null_fns])
 
 
 def refused(log):
@@ -199,13 +201,13 @@ class Outside:
 
     def study(self, n, line):
         old, late, bad = safety.old_name(n), False, []
-        for end in ('.lean', '.more', '_more.lean', '_a.lean', '_b.lean', '.veil', '_veil.lean', '_last.lean', '_last1.lean', '_last2.lean'):
+        for end in ('.lean', '.more', '_more.lean', '.leaves', '_leaves.lean', '_a.lean', '_b.lean', '.veil', '_veil.lean', '_last.lean', '_last1.lean', '_last2.lean'):
             self.told.pop(os.path.join(self.work, old + end), None)
             if os.path.exists(os.path.join(self.work, old + end)):
                 os.remove(os.path.join(self.work, old + end))
         folder = os.path.join(self.work, old + '.d')
         os.makedirs(folder, exist_ok=True)
-        for end in ('.lean', '.more', '.last', '.veil'):
+        for end in ('.lean', '.more', '.leaves', '.last', '.veil'):
             if os.path.exists(os.path.join(folder, old + end)):
                 os.remove(os.path.join(folder, old + end))
         self.asked[old] = line
@@ -244,6 +246,8 @@ class Outside:
     def check(self, folder, old, theorem):
         why, late = 'no theorem', False
         tries = [('.lean', '.lean', False), ('.more', '_more.lean', False)]
+        if theorem.endswith('.leaves'):
+            tries = [('.leaves', '_leaves.lean', False)] + tries
         if theorem.endswith('.unread'):
             tries = [('.veil', '_veil.lean', False)]
         if theorem.endswith('.outside'):
