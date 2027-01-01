@@ -3,7 +3,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from threading import Semaphore
 
-import leanrun, objects, outside, safety, verdict
+import leanrun, objects, outside, safety, silent, verdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(HERE, '..', '.lake', 'build', 'bin')
@@ -263,17 +263,80 @@ def requests(a, path):
     return out, jobs
 
 
+def _wit_brk(a, program, path, work, n, d):
+    if a.no_lean or not d:
+        return None
+    said = program.said.get(objects.place(d))
+    if not said:
+        return None
+    obj = program.objects.get(d.path)
+    if obj is None:
+        return None
+    sig = (said[1], said[2])
+    found = silent.find_witness(obj, d, sig, 'brk', allow_malloc_zero=True)
+    if found is None:
+        return None
+    code, segs, ptr_bufs, x0, d0, details, hit = found
+    tag = safety.old_name(n)
+    thm = f'{tag}.brk_witness'
+    src = silent._wit_lean_src(thm, code, segs, ptr_bufs, x0, d0, 'brk', hit)
+    if src is None:
+        return None
+    folder = os.path.join(work, tag)
+    os.makedirs(folder, exist_ok=True)
+    wpath = os.path.join(folder, f'{tag}.wit.lean')
+    with open(wpath, 'w') as f:
+        f.write(src)
+    good, _ = lean(a, wpath)
+    if thm not in good:
+        return None
+    _, _, pc, imm, _, split = hit
+    at = f'+0x{pc - silent.WIT_BASE:x}'
+    ub = kind(imm)
+    where = program.line(d, pc - silent.WIT_BASE)
+    assumes = ['sanitizer', 'addresses']
+    if split is not None:
+        assumes.append('contract:malloc')
+    return [n, path, at, ub, where, 'input', 'theorem', thm, ' '.join(assumes), f'the old code traps at brk #0x{imm:x}; {details}']
+
+
 def rows(a, paths):
-    out, jobs = [], []
+    out, jobs, missed = [], [], []
     for o, j in map(lambda path: requests(a, path), paths):
         out += o
         jobs += j
     with ThreadPoolExecutor(a.jobs) as pool:
-        for (program, path, _, n, d, _, used), got in zip(jobs, pool.map(lambda j: study(a, j[2], j[3], j[5]), jobs)):
+        for (program, path, work, n, d, _, used), got in zip(jobs, pool.map(lambda j: study(a, j[2], j[3], j[5]), jobs)):
+            fn_rows = []
             for at, brk, said, theorem, why, more in got:
                 where = program.line(d, int(at, 16)) if at else ''
                 ub = kind(int(brk[4:])) if brk.startswith('brk:') else brk
-                out.append([n, path, at, ub, where, said, 'theorem' if theorem and said != 'unknown' else '', theorem if said != 'unknown' else '', ' '.join(['sanitizer', *sorted({*used, *more})]) if said == 'proved' else '', why or (SAID if said == 'proved' and at else '')])
+                fn_rows.append([n, path, at, ub, where, said, 'theorem' if theorem and said != 'unknown' else '', theorem if said != 'unknown' else '', ' '.join(['sanitizer', *sorted({*used, *more})]) if said == 'proved' else '', why or (SAID if said == 'proved' and at else '')])
+            if any(r[5] == 'unknown' for r in fn_rows) and not any(r[5] == 'input' for r in fn_rows):
+                missed.append((program, path, work, n, d))
+            out += fn_rows
+    for r in out:
+        if r[5] == 'unknown' and not r[2] and r[3] == 'trap':
+            for path in paths:
+                if path == r[1]:
+                    program, wanted, _, _ = objects.collect([path], [], [], True, a.sigs, None, None)
+                    d = wanted.get(r[0])
+                    if d:
+                        work = os.path.join(a.out, 'lean', os.path.basename(path)[:-2])
+                        missed.append((program, path, work, r[0], d))
+                    break
+    if missed:
+        seen, todo = set(), []
+        for item in missed:
+            k = (item[1], item[3])
+            if k not in seen:
+                seen.add(k)
+                todo.append(item)
+        with ThreadPoolExecutor(a.jobs) as pool:
+            for item, hit in zip(todo, pool.map(lambda x: _wit_brk(a, *x), todo)):
+                if hit is not None:
+                    out = [r for r in out if not (r[1] == item[1] and r[0] == item[3] and r[5] == 'unknown' and (r[2] == hit[2] or not r[2]))]
+                    out.append(hit)
     return out
 
 
