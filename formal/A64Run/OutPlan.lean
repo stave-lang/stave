@@ -275,7 +275,9 @@ def try1 (a : Ask) (zoned merge : Bool) (wants : List Nat) (gap : Option (Nat ×
   let sized := joins.filter fun pc =>
     let r := reachFrom ns [pc] fun q => q != pc && (loops.contains q || joins.contains q)
     r.foldl (fun a b => if b then a + 1 else a) 0 > a.cutMin
-  let cuts := cutsFor ns seen live a.callees wants (loops ++ sized) merge
+  let baseCuts := loops ++ sized
+  let fanout := if a.cutMin < 1000000 then fanoutCuts ns seen joins baseCuts else []
+  let cuts := cutsFor ns seen live a.callees wants (baseCuts ++ fanout) merge
   let jAt (p : Nat) : Nat := reachJ ns seen a.callees wants merge p
   let wr := written ns seen
   let outs := outsOf code

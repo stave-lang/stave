@@ -55,6 +55,30 @@ def known (spec : String) : Bool :=
 #guard ((Deal.parse "g" "a=x;keep=1.9").map (·.keeps)) == some [1, 9]
 #guard (Deal.parse "g" "a=x;keep=1.y").isNone
 
+def diamond22 : List A64Run.Slot :=
+  ((List.range 22).flatMap fun k =>
+    [A64Run.Slot.word (BitVec.ofNat 32 (0x36000040 ||| (k <<< 19))),
+     A64Run.Slot.word 0x91000421#32]) ++
+  [A64Run.Slot.word 0xd65f03c0#32]
+
+def diamondCut : Bool :=
+  let ask : A64Run.OutPlan.Ask := {
+    code := diamond22
+    args := [.x, .x]
+    ret := .x
+    callees := []
+    data := []
+    deals := []
+    edges := []
+    globs := []
+    gmap := []
+  }
+  match A64Run.OutPlan.planO ask with
+  | Except.ok l => l.blocks.length > 1
+  | Except.error _ => false
+
+#guard diamondCut
+
 end A64Safe.KeepTest
 
 #print axioms A64Safe.KeepTest.writer_no
