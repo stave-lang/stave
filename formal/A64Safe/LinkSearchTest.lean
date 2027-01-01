@@ -105,9 +105,12 @@ elab "search_leaves_check " kind:str off:num sub:str line:str : command => do
   if let some why ← checkLean (← getEnv) r.name h.lean then
     throwError why
 
--- Detail string includes all arguments.
+-- Detail string includes all arguments, faulting access, and non-empty buffer fill pattern.
 #guard match searchHit? "fn ls_detail w 2 p4@1 w 0 b8615800 d65f03c0" with
-  | some h => hasSub h.detail "a0 -> 0 bytes" && hasSub h.detail "a1 = 0"
+  | some h => hasSub h.detail "a0 -> 0 bytes" && hasSub h.detail "a1 = 0" && hasSub h.detail "load of 4 bytes at a0 + 0"
+  | none => false
+#guard match searchHit? "fn ls_detail_fill w 2 p4*1 w 0 34000061 b9400800 d65f03c0 b9400000 d65f03c0" [(0, .cases 1 [(0, 0, 1), (1, 4294967295, 2)])] with
+  | some h => hasSub h.detail "load of 4 bytes at a0 + 8" && hasSub h.detail "(fill "
   | none => false
 
 -- Buffer-loaded i32 INT_MIN / -1 caught via targeted arith pass, guarded twin stays clean.
