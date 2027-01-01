@@ -3,7 +3,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from threading import Semaphore
 
-import leanrun, objects, outside, safety, silent, verdict
+import given, leanrun, objects, outside, safety, silent, verdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(HERE, '..', '.lake', 'build', 'bin')
@@ -116,11 +116,15 @@ def start(program, d, line):
     args = program.said[objects.place(d)][1]
     rows, facts, used = [[0, 2 ** 64 - 1] for _ in args], [], set()
     for i, t in enumerate(args):
-        if objects.lifted(t):
-            if objects.KIND[t] == 'w':
-                rows[i][1] = 2 ** 32 - 1
-            continue
-        if isinstance(t, str):
+        if t == 'bool':
+            rows[i] = [0, 1]
+        elif t == 'u8':
+            rows[i] = [0, 255]
+        elif t == 'u16':
+            rows[i] = [0, 65535]
+        elif objects.lifted(t) and objects.KIND[t] == 'w':
+            rows[i][1] = 2 ** 32 - 1
+        if objects.lifted(t) or isinstance(t, str):
             continue
         size = size_of(t)
         low = 0 if t.get('null') else 1
@@ -129,13 +133,33 @@ def start(program, d, line):
         align = t.get('align') or size or 1
         for k in range(1, align.bit_length()):
             facts += [f'f:x:0:{2 ** (64 - k)}*{i}:0:0', f'f:w:0:{2 ** (32 - k)}*{i}:0:0']
-        if isinstance(t.get('len'), int) and t['len'] < len(args) and args[t['len']] in ('u64', 'i64'):
+        if isinstance(t.get('len'), int) and t['len'] < len(args) and args[t['len']] in ('u64', 'i64', 'u32', 'i32'):
             n, most = t['len'], TOP // max(size, 1)
-            if args[n] == 'u64':
+            if args[n] in ('u64', 'u32'):
                 rows[n][1] = min(rows[n][1], most)
                 facts.append(f'f:x:0:1*{i},{size}*{n}:{low}:{TOP}' if i < n else f'f:x:0:{size}*{n},1*{i}:{low}:{TOP}')
-            else:
+            elif args[n] == 'i64':
                 facts.append(f'f:x:{2 ** 63}:1*{n}:0:{2 ** 63 + most}')
+            elif most < 2 ** 31:
+                facts.append(f'f:w:{2 ** 31}:1*{n}:0:{2 ** 31 + most}')
+        if isinstance(t.get('size'), dict):
+            sz_spec = t['size']
+            s_args = sz_spec.get('args', ())
+            mul = sz_spec.get('mul', 1)
+            add = sz_spec.get('add', 0)
+            if len(s_args) == 1 and isinstance(s_args[0], int) and s_args[0] < len(args) and isinstance(mul, int) and mul >= 1 and isinstance(add, int) and add >= 0:
+                n = s_args[0]
+                byte_most = max(0, TOP - add)
+                step_sz = max(size * mul, 1)
+                most = byte_most // step_sz
+                if args[n] in ('u64', 'u32'):
+                    rows[n][1] = min(rows[n][1], most)
+                    if add == 0:
+                        facts.append(f'f:x:0:1*{i},{step_sz}*{n}:{low}:{TOP}' if i < n else f'f:x:0:{step_sz}*{n},1*{i}:{low}:{TOP}')
+                elif args[n] == 'i64':
+                    facts.append(f'f:x:{2 ** 63}:1*{n}:0:{2 ** 63 + most}')
+                elif args[n] == 'i32' and most < 2 ** 31:
+                    facts.append(f'f:w:{2 ** 31}:1*{n}:0:{2 ** 31 + most}')
         if isinstance(t.get('end'), int):
             e = t['end']
             low, high = sorted([(i, 2 ** 64 - 1), (e, 1)])
@@ -273,13 +297,15 @@ def _wit_brk(a, program, path, work, n, d):
     if obj is None:
         return None
     sig = (said[1], said[2])
-    found = silent.find_witness(obj, d, sig, 'brk', allow_malloc_zero=True)
+    externs = getattr(a, 'externs', None)
+    own = {x.name for x in obj.defs}
+    found = silent.find_witness(obj, d, sig, 'brk', allow_malloc_zero=True, externs=externs, own=own, with_callees=True)
     if found is None:
         return None
-    code, segs, ptr_bufs, x0, d0, details, hit = found
+    code, segs, ptr_bufs, x0, d0, details, hit, extra_code = found
     tag = safety.old_name(n)
     thm = f'{tag}.brk_witness'
-    src = silent._wit_lean_src(thm, code, segs, ptr_bufs, x0, d0, 'brk', hit)
+    src = silent._wit_lean_src(thm, code, segs, ptr_bufs, x0, d0, 'brk', hit, extra_code=extra_code)
     if src is None:
         return None
     folder = os.path.join(work, tag)
@@ -290,13 +316,20 @@ def _wit_brk(a, program, path, work, n, d):
     good, _ = lean(a, wpath)
     if thm not in good:
         return None
-    _, _, pc, imm, _, split = hit
-    at = f'+0x{pc - silent.WIT_BASE:x}'
-    ub = kind(imm)
-    where = program.line(d, pc - silent.WIT_BASE)
-    assumes = ['sanitizer', 'addresses']
-    if split is not None:
-        assumes.append('contract:malloc')
+    if len(hit) == 9:
+        _, _, pc, imm, _, split, hit_fn, hit_base, call_events = hit
+        at = f'{hit_fn}+0x{pc - hit_base:x}' if hit_fn and hit_fn != n else f'+0x{pc - hit_base:x}'
+        ub = kind(imm)
+        where = program.line(d, pc - hit_base) if not hit_fn or hit_fn == n else ''
+        assumes = silent._call_assumes(call_events, ('sanitizer', 'addresses'))
+    else:
+        _, _, pc, imm, _, split = hit
+        at = f'+0x{pc - silent.WIT_BASE:x}'
+        ub = kind(imm)
+        where = program.line(d, pc - silent.WIT_BASE)
+        assumes = ['sanitizer', 'addresses']
+        if split is not None:
+            assumes.append('contract:malloc')
     return [n, path, at, ub, where, 'input', 'theorem', thm, ' '.join(assumes), f'the old code traps at brk #0x{imm:x}; {details}']
 
 
@@ -355,7 +388,11 @@ def main():
     ap.add_argument('--lean-limit', type=int, default=300)
     ap.add_argument('--lean-jobs', type=int, default=1, help='how many Lean run at one time')
     ap.add_argument('--lean-memory', type=int, default=3300, help='MB for one Lean')
+    ap.add_argument('--given', nargs='+', action='extend', default=[], metavar='FILE')
     a = ap.parse_args()
+    stated = given.Given()
+    stated.read(a.given)
+    a.externs = silent.said_of({}, stated)
     a.out = os.path.abspath(a.out)
     a.turn = Semaphore(a.lean_jobs)
     os.environ[leanrun.LIMIT] = str(a.block_limit)
