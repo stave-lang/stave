@@ -372,7 +372,7 @@ def rooms(a, table):
                 t[5] += f'; {size} bytes of stack below the entry are mapped [assume stack:{size}]'
 
 
-def safety_step(a, order, refused, where, more, loose={}, second=lambda table: ([], []), third=lambda table: (table, []), heap=lambda table: [], starts=(), under=lambda n: ()):
+def safety_step(a, order, refused, where, more, loose={}, second=lambda table: ([], []), third=lambda table: (table, []), heap=lambda table: [], starts=(), under=lambda n: (), args_of=lambda n: None):
     job = safety.Safety(a, order, os.path.join(BIN, 'a64safe'), library(), run_lean)
     job.search()
     keys = None if a.no_lean else job.check()
@@ -381,12 +381,14 @@ def safety_step(a, order, refused, where, more, loose={}, second=lambda table: (
     failed_safe = {t[0]: t[5] for t in table if t[2] == 'model'}
     rows, bad = more(failed_safe)
     table = safety.merge_outside(table, rows)
+    table = [verdict.forbidden(t, args_of(t[0])) for t in table]
     closed = verdict.closed(table)
     settled, late = second([t for t in table if t[0] not in closed])
     done = {t[0] for t in settled if t[2] == 'all' and t[3] == 'proved'}
     table, slow = third(verdict.without(table, closed | done, settled) + settled)
     rooms(a, table)
     lost = heap(table)
+    table = [verdict.forbidden(t, args_of(t[0])) for t in table]
     table += [[n, '', 'weak', 'hint', '', f'{weak_text(l)} [assume {" ".join("weak:" + x for x in l)}]'] for n, l in loose.items()]
     table += [[n, '', 'border', 'hint', '', text] for n, text in starts]
     verdict.through(table, under)
@@ -633,7 +635,8 @@ def main():
                                  lambda table: extra.settle(a, program, who, table, os.path.join(BIN, 'a64outside'), library(), run_lean),
                                  lambda table: own.settle(a, program, who, table, os.path.join(BIN, 'a64pass'), library(), run_lean),
                                  lambda table: fresh.settle(a, program, who, table, os.path.join(BIN, 'a64ub'), run_lean),
-                                 ((n, text) for n, d in who.items() if d and (text := border.told(program.objects[d.path].debug, d.section, d.value))), under)
+                                 ((n, text) for n, d in who.items() if d and (text := border.told(program.objects[d.path].debug, d.section, d.value))), under,
+                                 lambda n: program.said.get(objects.place(who[n]), (0, None))[1] if who.get(n) else None)
         broken += bad
         more, groups = safety.summary(table, every, sizes)
         cover = cover_table(a, program, wanted, table, where, loose)
