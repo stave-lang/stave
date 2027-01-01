@@ -794,6 +794,37 @@ def hasRoCall : Prog → Bool
   | .ite _ t f => hasRoCall t || hasRoCall f
   | .callP _ g _ k => (decide (roBase ≤ g) && decide (g < 2 ^ 40)) || hasRoCall k
 
+/-- Promote join points to block cuts when the acyclic path count through a cut-free
+    forward region reaches `maxPaths`, preventing exponential diamond blowups. -/
+def fanoutCuts (ns : Array Node) (seen : Array Bool) (joins : List Nat)
+    (baseCuts : List Nat) (maxPaths : Nat := 32) : List Nat := Id.run do
+  let n := ns.size
+  let mut isCut := Array.replicate n false
+  for c in baseCuts do
+    if c < n then isCut := isCut.set! c true
+  let mut isJoin := Array.replicate n false
+  for pc in joins do
+    if pc < n then isJoin := isJoin.set! pc true
+  let mut paths := Array.replicate n 0
+  let mut extra : Array Nat := #[]
+  if n > 0 && seen[0]! then
+    paths := paths.set! 0 1
+  let cap := maxPaths * 2
+  for pc in [0:n] do
+    if !seen[pc]! then continue
+    let mut p := paths[pc]!
+    if isCut[pc]! then
+      p := 1
+    else if isJoin[pc]! && p ≥ maxPaths then
+      isCut := isCut.set! pc true
+      extra := extra.push pc
+      p := 1
+    if p == 0 then continue
+    for s in ns[pc]!.succ.eraseDups do
+      if s > pc && s < n && !isCut[s]! then
+        paths := paths.set! s (min cap (paths[s]! + p))
+  return extra.toList
+
 def attempt (code : List Slot) (args : List Width) (ret : Width) (callees : List Callee) (cutMin : Nat) (zoned : Bool)
     (locs : List Nat) (fret : Bool) (data : List (BitVec 64)) (low : Option Nat := none)
     (blobs : List (List (BitVec 8)) := []) (rmap : List (Nat × Nat × Nat) := []) (gap : Option (Nat × Nat) := none) :
@@ -810,7 +841,9 @@ def attempt (code : List Slot) (args : List Width) (ret : Width) (callees : List
   let sized := joins.filter fun pc =>
     let r := reachFrom ns [pc] fun q => q != pc && (loops.contains q || joins.contains q)
     r.foldl (fun a b => if b then a + 1 else a) 0 > cutMin
-  let cuts := (loops ++ sized).mergeSort
+  let baseCuts := loops ++ sized
+  let fanout := if cutMin < 1000000 then fanoutCuts ns seen joins baseCuts else []
+  let cuts := (baseCuts ++ fanout).mergeSort
   let wr := written ns seen
   let free (r : Nat) : Bool := !wr.contains r && r != (if fret then 64 else 0)
   let keep := ((List.range 31).filter fun r => calleeSaved.contains r || free r) ++
