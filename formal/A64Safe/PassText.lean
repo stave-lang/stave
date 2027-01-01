@@ -173,11 +173,32 @@ def Shape.dealSrc (s : Shape) (D : Deal) (ts : List Tie) : String :=
   s!"def {f}.linked (img : Mem) (entry : BitVec 64){gsBind "g" ng} : Prop :=\n  ∃ callee data : Nat → BitVec 64, entry.toNat % 4 = 0 ∧ Placed img entry {f}.fn.u.code callee data ∧ A64Run.Holds img {f}.fn.u.data data ∧\n    GMapOk {f}.fn {gs} data ∧ {ties}True\n\n" ++
   s!"theorem {f}.aligned \{img : Mem} \{entry : BitVec 64}{(gsBind "g" ng).replace "(" "{" |>.replace ")" "}"} : {f}.linked img entry{gsApp "g" ng} → entry.toNat % 4 = 0 := fun ⟨_, _, h, _⟩ => h\n\n"
 
+def isHapTok (tok : List Char) : Bool :=
+  match tok with
+  | 'h' :: 'a' :: 'p' :: rest =>
+    let d1 := rest.takeWhile Char.isDigit
+    match rest.drop d1.length with
+    | '_' :: more =>
+      let d2 := more.takeWhile Char.isDigit
+      !d1.isEmpty && !d2.isEmpty && d2.length == more.length
+    | _ => false
+  | _ => false
+
+def usesHap (s : String) : Bool := Id.run do
+  let mut cur : List Char := []
+  for c in s.toList do
+    if c.isAlphanum || c == '_' then
+      cur := c :: cur
+    else if !cur.isEmpty then
+      if isHapTok cur.reverse then return true
+      cur := []
+  return !cur.isEmpty && isHapTok cur.reverse
+
 def vcBodyOf (f : String) (said : String) (k : String) : Option (String × String × String) := do
   let (_, rest) ← match said.splitOn s!"theorem {f}.vc{k} " with | [_, r] => some ("", r) | _ => none
   let (hdr, body0) ← match rest.splitOn " := by\n" with | h :: t => some (h, " := by\n".intercalate t) | _ => none
   let body := (body0.splitOn "\n\n").headD ""
-  if (body.splitOn " ").any fun w => (w.trimAsciiStart.toString.replace "(" "").startsWith "hap" then none
+  if usesHap body then none
   let (binds, goal) ← match hdr.splitOn " :\n  " with | [b, g] => some (b, g) | _ => none
   let hTy ← match binds.splitOn " (h : " with
     | [_, hRest] => if hRest.endsWith ")" then some (hRest.dropEnd 1).toString else none
@@ -436,6 +457,13 @@ def regOf (a : OutRow.Arg) (i : Nat) : Option RegionRow.Reg := match a.cnt with
   | .lit n => some ⟨i, a.size, .lit n⟩
   | .arg k => some ⟨i, a.size, .times k⟩
 
+def matchWholeAsk (f givenStr useStr mineStr : String) : Option (String × String × String) :=
+  let forms : List (String × String × String) :=
+    [("All", "", ""), ("All", "_or", ""), ("Ends", "", s!" ({f}.ended{givenStr})"), ("Ends", "_or", s!" ({f}.ended{givenStr})")]
+  forms.find? fun (kind, orS, tail) =>
+    useStr == s!"A64Safe.{kind}.whole_ask{orS} {f}.certified (by kernel_rfl) rfl hi " &&
+    mineStr == s!"{f}.outside{givenStr} k){tail}"
+
 def nullText (r : Req) (l : OLifted) (lean : String) : Option String := do
   let (j, c) ← onlyNull r
   let f := r.name
@@ -458,7 +486,7 @@ def nullText (r : Req) (l : OLifted) (lean : String) : Option String := do
   if All.namesOf binds != given then none else
   let (hi, how) ← cutOnce body "\n  exact "
   let (use, mine) ← cutOnce how "(fun k => "
-  if use != s!"A64Safe.All.whole_ask {f}.certified (by kernel_rfl) rfl hi " || mine != s!"{f}.outside{given} k)" then none else
+  let (kind, orS, endedTail) ← matchWholeAsk f given use mine
   let (b0, b1) ← cutOnce binds s!"(hb{at_} : a{j}.toNat + {len} < 2 ^ 64)"
   let (b1, b2) ← cutOnce b1 s!"(a{j}, {len})"
   let x : RegionRow.Words := ⟨f, ⟨{ r with args := full.map fun a => { a with size := 0, cnt := .none } }, regs, []⟩, l, u.sig.args⟩
@@ -475,7 +503,7 @@ def nullText (r : Req) (l : OLifted) (lean : String) : Option String := do
     s!"theorem {f}.settled {b0}(hb{at_} : a{j}.toNat + {some_} < 2 ^ 64){b1}(a{j}, {some_}){b2} :\n    {ty} := by\n" ++
     s!"  by_cases hz : a{j} = 0#64\n  · have hc : 0 ≤ a{j}.toNat ∧ a{j}.toNat ≤ 0 := by rw [hz]; decide\n  {hi}\n" ++
     s!"    have hv : A64Safe.Covers ({left} : A64Safe.Bufs) M := fun b hb => hB b (List.mem_of_mem_eraseIdx (i := {at_}) hb)\n" ++
-    s!"    exact A64Safe.All.whole_ask {f}.certified (by kernel_rfl) rfl hi fun k => {f}.vacant img base callee data hl hd s hp{as} ha hc{app} M hM (by simpa only [Nat.one_mul] using hv) hs k\n" ++
+    s!"    exact A64Safe.{kind}.whole_ask{orS} {f}.certified (by kernel_rfl) rfl hi (fun k => {f}.vacant img base callee data hl hd s hp{as} ha hc{app} M hM (by simpa only [Nat.one_mul] using hv) hs k){endedTail}\n" ++
     s!"  · rw [if_neg hz] at hb{at_} hB\n    exact {f}.filled{given}\n\n#print axioms {f}.settled\n\n"
 
 

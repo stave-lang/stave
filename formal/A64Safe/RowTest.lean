@@ -104,7 +104,8 @@ row_holds "fn leaves_to x 2 x x 0 b4000041 d61f0020 d65f03c0"
 
 #guard says "fn leaves_to x 2 x x 0 b4000041 d61f0020 d65f03c0" "[assume callee:pointer]"
 
-row_open "fn leaves_to_null x 2 x x 0 d61f0020"
+row_holds "fn leaves_to_null x 2 x x 0 d61f0020"
+#guard says "fn leaves_to_null x 2 x x 0 d61f0020" "leaves_to_null.leaves"
 
 row_holds "fn leaves_after x 1 x 1 !use a9be7bfd 910003fd f9000bf3 aa0003f3 @0 aa1303e1 f9400bf3 a8c27bfd b4000041 d61f0020 d65f03c0"
 

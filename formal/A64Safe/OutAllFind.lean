@@ -54,9 +54,54 @@ structure Task where
   ps : List (List Width)
   pre : Ask
 
+def noteLitsN : Note → List Nat
+  | .shift w _ => [w.bits]
+  | .sdiv w _ _ => [2 ^ (w.bits - 1)]
+  | _ => []
+
+def noteLitsQ : Q → List Nat
+  | .ret _ | .jump _ _ => []
+  | .bind _ _ k | .callT _ _ _ k | .callP _ _ _ _ k | .load _ _ _ _ k | .store _ _ _ _ _ k
+  | .loadN _ _ _ _ k | .storeN _ _ _ _ _ k => noteLitsQ k
+  | .ite _ t f => noteLitsQ t ++ noteLitsQ f
+  | .note _ c k => noteLitsN c ++ noteLitsQ k
+
+def noteLits (b : SBlk) : List Nat :=
+  (b.moves.flatMap fun m => match m with | .note _ c => noteLitsN c | .move _ => []) ++ noteLitsQ b.body
+
+def lslE : E → List Nat
+  | .shi .lsl a k => k :: lslE a
+  | .shi _ a _ | .not a | .low a | .sx a | .bit _ a => lslE a
+  | .bin _ a b | .mulh _ a b => lslE a ++ lslE b
+  | .lit _ | .var _ _ => []
+
+def lslC : Cnd → List Nat
+  | .cmp _ _ a b | .carry _ a b | .addOv _ a b | .subOv _ a b => lslE a ++ lslE b
+  | .bit _ a _ => lslE a
+  | .not c => lslC c
+  | .and a b | .or a b => lslC a ++ lslC b
+  | .tt | .ff => []
+
+def lslR : Rhs → List Nat
+  | .val e => lslE e
+  | .sel c a b => lslC c ++ lslE a ++ lslE b
+
+def lslP : Prog → List Nat
+  | .ret e => lslE e
+  | .bind _ r k => lslR r ++ lslP k
+  | .ite c t f => lslC c ++ lslP t ++ lslP f
+  | .jump _ as => as.flatMap fun p => lslE p.2
+  | .callT _ _ as k | .callP _ _ as k => as.flatMap (fun p => lslE p.2) ++ lslP k
+  | .load _ o k | .loadN _ o k => lslE o ++ lslP k
+  | .store _ _ o v k | .storeN _ _ o v k => lslE o ++ lslE v ++ lslP k
+
 def Task.lits (t : Task) (own : Bool) : List Nat :=
-  let one := (t.bs.map flatOf).flatMap (if own then tests else Find.lits)
-  (one ++ (t.bs.flatMap topsOf).filter (· < 2 ^ 32)).eraseDups
+  let ps := t.bs.map flatOf
+  let one := ps.flatMap (if own then tests else Find.lits)
+  let ks := (ps.flatMap lslP).eraseDups.filter fun k => 1 ≤ k && k ≤ 6
+  let shifted := ((one.filter fun n => 0 < n && n ≤ 1024).eraseDups.flatMap fun n => ks.map fun k => n * 2 ^ k).filter (· < 2 ^ 32) |>.eraseDups.take 16
+  let notes := t.bs.flatMap noteLits
+  (one ++ notes ++ shifted ++ (t.bs.flatMap topsOf).filter (· < 2 ^ 32)).eraseDups
 
 def Task.quests (t : Task) (plan : Find.Plan) : List Q :=
   let lay : Cfg := { M := [], sk := [], term := false, ps := wideOf t.ps plan.cells, invs := [], cs := [], cells := plan.cells, room := plan.room }
