@@ -430,6 +430,9 @@ def ae (A : Abs) : E → Width → AE
     ⟨none, if x.r.2 < 2 ^ w.bits then (2 ^ w.bits - 1 - x.r.2, 2 ^ w.bits - 1 - x.r.1) else full w⟩
   | .low (.var _ i), w => varA M A .w i w
   | .low a, w => let x := ae A a .w; ⟨if w = .w then x.l else none, x.r⟩
+  | .sx (.var _ i), w =>
+    let x := varA M A .w i .w
+    if x.r.2 < 2 ^ 31 then varA M A .w i w else ⟨none, full w⟩
   | .sx a, w => let x := ae A a .w; if x.r.2 < 2 ^ 31 then ⟨none, x.r⟩ else ⟨none, full w⟩
   | .mulh false a b, w =>
     let x := ae A a .x
@@ -670,22 +673,45 @@ theorem ae_on {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) (e : E) : ∀ w, (a
     | _ => exact gen
   | sx a ih =>
     intro w
-    simp only [ae, E.ev]
-    have h1 := (ih .w).2
-    split
-    · rename_i h2
-      refine ⟨fun L e => (by cases e), ?_⟩
-      have e : (a.ev ρ .w).msb = false := by
-        rw [BitVec.msb_eq_false_iff_two_mul_lt]
-        have := h1.2
-        show 2 * _ < 2 ^ 32
-        omega
-      rw [BitVec.signExtend_eq_setWidth_of_msb_false e, BitVec.toNat_setWidth, Nat.mod_eq_of_lt]
-      · exact h1
-      · have := (a.ev ρ .w).isLt
-        have h3 := h1.2
-        cases w <;> simp only [Width.bits] at this ⊢ <;> omega
-    · exact ⟨fun L e => (by cases e), full_lt (BitVec.isLt _)⟩
+    have gen : AE.on ρ w (let x := ae M A a .w; if x.r.2 < 2 ^ 31 then ⟨none, x.r⟩ else ⟨none, full w⟩) ((a.ev ρ .w).signExtend w.bits) := by
+      have h1 := (ih .w).2
+      dsimp only
+      split
+      · rename_i h2
+        refine ⟨fun L e => (by cases e), ?_⟩
+        have e : (a.ev ρ .w).msb = false := by
+          rw [BitVec.msb_eq_false_iff_two_mul_lt]
+          have := h1.2
+          show 2 * _ < 2 ^ 32
+          omega
+        rw [BitVec.signExtend_eq_setWidth_of_msb_false e, BitVec.toNat_setWidth, Nat.mod_eq_of_lt]
+        · exact h1
+        · have := (a.ev ρ .w).isLt
+          have h3 := h1.2
+          cases w <;> simp only [Width.bits] at this ⊢ <;> omega
+      · exact ⟨fun L e => (by cases e), full_lt (BitVec.isLt _)⟩
+    cases a with
+    | var k i =>
+      show (if (varA M A .w i .w).r.2 < 2 ^ 31 then varA M A .w i w else ⟨none, full w⟩).on ρ w (((E.var k i).ev ρ .w).signExtend w.bits)
+      have h1 := (varA_on M h .w i .w).2
+      have h2 : (E.var k i).ev ρ .w = (E.var .w i).ev ρ .w := (ev_var_w ρ k i).trans (ev_var_w ρ .w i).symm
+      rw [h2]
+      split
+      · rename_i h3
+        have e : ((E.var .w i).ev ρ .w).msb = false := by
+          rw [BitVec.msb_eq_false_iff_two_mul_lt]
+          have := h1.2
+          show 2 * _ < 2 ^ 32
+          omega
+        rw [BitVec.signExtend_eq_setWidth_of_msb_false e]
+        have h4 : ((E.var .w i).ev ρ .w).setWidth w.bits = (E.var .w i).ev ρ w := by
+          cases w with
+          | w => exact BitVec.setWidth_eq _
+          | x => rw [ev_var_wx, ev_var_w]
+        rw [h4]
+        exact varA_on M h .w i w
+      · exact ⟨fun L e => (by cases e), full_lt (BitVec.isLt _)⟩
+    | _ => exact gen
   | mulh s a b iha ihb =>
     intro w
     cases s

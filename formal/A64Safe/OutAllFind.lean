@@ -223,6 +223,12 @@ def roomOf (args : List OutRow.Arg) (globs : List Nat) : List Rng :=
     | _ => r) (0, ceil w)
   (args.zipIdx.map fun (a, j) => up j a.wd) ++ globs.map fun n => (0, 2 ^ 64 - 1 - n)
 
+def preOf (args : List OutRow.Arg) (globs : List Nat) : Ask :=
+  let rs := roomOf args globs
+  let nz := (args.zipIdx.filterMap fun (a, j) => if a.live && a.wd == .x then some j else none) ++
+    (args.filterMap fun a => if a.text && 0 < a.size then match a.cnt with | .arg b => some b | _ => none else none)
+  ⟨rs.zipIdx.map fun (r, j) => if nz.contains j then (max r.1 1, r.2) else r, []⟩
+
 structure Cert where
   bs : List SBlk
   cfg : Cfg
@@ -274,7 +280,7 @@ def certify (o : OFn) (bs : List Blk) (args : List OutRow.Arg) (globs : List Nat
   | some ms =>
     if !marksOk o ms || ms.map SBlk.strip != bs then .error "the marked blocks are not the blocks of the model" else
     let ps := (o.u.sig.args ++ globs.map fun _ => Width.x) :: (o.u.heads.drop 1).map A64Run.Head.params
-    let t : Task := ⟨ms, ps, ⟨roomOf args globs, []⟩⟩
+    let t : Task := ⟨ms, ps, preOf args globs⟩
     let f := find t
     if let some c := if ended || !lucky then none else luck o t edges f then .ok c else
     if !(Find.whole f || ended && f.cfg.sk.isEmpty && f.left.isEmpty) then .ok { bs := ms, cfg := f.cfg, pre := t.pre, left := f.left, term := f.cfg.term, size := o.u.size } else
@@ -313,19 +319,31 @@ def text (f : String) (args : List OutRow.Arg) (globs : List Nat) (c : Cert) (sr
       let vs := "[" ++ ", ".intercalate (args.zipIdx.map fun (a, j) => s!"{wS a.wd} a{j}") ++ "]"
       let vs := if glob then s!"({vs} ++ {ls (fun m => s!"g{m}") (List.range globs.length)}.map Val.x)" else vs
       let all := args.map (·.wd) ++ globs.map fun _ => Width.x
-      let into := all.zipIdx.foldr (fun (w, j) t => s!"(A64Safe.All.{if w == .w then "in_w" else "in_x"} (by have := {name j}.isLt; omega) {t})") "rfl"
-      let or_ := if backs c.bs then "" else "Or"
-      let two (t : String) := s!"A64Safe.Safe{or_} {f}.fn {f}.marked s {vs} M {t} ∧ A64Safe.All.Kept{or_} {f}.fn {f}.marked {f}.areas {vs} M {t}"
-      let kind := if c.tried then "Excl" else if c.term then "All" else "Ends"
-      some <| s!"def {f}.marked : List A64Safe.SBlk :=\n  [{",\n   ".intercalate (c.bs.map sblkS)}]\n\n" ++
-        s!"def {f}.areas : A64Safe.Asm := {asmSrc c.asm}\n\n" ++
-        s!"def {f}.care : A64Safe.Cfg :=\n  {cfgSrc c.cfg}\n\n" ++
-        s!"theorem {f}.certified : A64Safe.{kind}.certOf {f}.fn {f}.marked {f}.areas {f}.care {askSrc c.pre} = true := by kernel_rfl\n\n" ++
-        (if c.tried then Excl.tried f vs binds said else "") ++
-        s!"theorem {f}.settled {binds}{if c.tried then " (hx : ExclEnds s)" else ""} :\n    {if strange then s!"∃ ans, Heard {f}.fn.u base s ans ∧ {two "ans"}" else two "[]"} := by\n" ++
-        s!"  have hi : A64Safe.meets {vs} {askSrc c.pre} = true := A64Safe.All.meets_of {into}\n" ++
-        s!"  exact A64Safe.{kind}.whole_{if strange then "ask" else "plain"}{if backs c.bs then "" else "_or"}{if glob then "_g" else ""} {f}.certified (by kernel_rfl) rfl hi {if c.tried then s!"hx fun n hn k => {f}.tried{namesOf binds} n hn k" else s!"(fun k => {f}.outside{namesOf binds} k)"}{if c.term then "" else s!" ({f}.ended{namesOf binds})"}\n\n" ++
-        s!"#print axioms {f}.settled\n\n"
+      let pf (j : Nat) : Option String :=
+        if (c.pre.rs.getD j (0, 0)).1 == 0 then some s!"by have := {name j}.isLt; omega"
+        else if (args[j]?.map fun a => a.live && a.wd == .x).getD false && (binds.splitOn s!"(hnn{j} :").length == 2 then
+          some s!"by have h0 : {name j}.toNat ≠ 0 := fun e => hnn{j} (BitVec.eq_of_toNat_eq e); have := {name j}.isLt; omega"
+        else match args.zipIdx.find? fun (a, i) => a.text && 0 < a.size && a.cnt == .arg j && (binds.splitOn s!"(hzp{i} :").length == 2 with
+          | some (_, i) => some s!"by have := hzp{i}; have := {name j}.isLt; omega"
+          | none => none
+      let into? := all.zipIdx.foldr (fun (w, j) acc => match acc, pf j with
+        | some t, some p => some s!"(A64Safe.All.{if w == .w then "in_w" else "in_x"} ({p}) {t})"
+        | _, _ => none) (some "rfl")
+      match into? with
+      | none => none
+      | some into =>
+        let or_ := if backs c.bs then "" else "Or"
+        let two (t : String) := s!"A64Safe.Safe{or_} {f}.fn {f}.marked s {vs} M {t} ∧ A64Safe.All.Kept{or_} {f}.fn {f}.marked {f}.areas {vs} M {t}"
+        let kind := if c.tried then "Excl" else if c.term then "All" else "Ends"
+        some <| s!"def {f}.marked : List A64Safe.SBlk :=\n  [{",\n   ".intercalate (c.bs.map sblkS)}]\n\n" ++
+          s!"def {f}.areas : A64Safe.Asm := {asmSrc c.asm}\n\n" ++
+          s!"def {f}.care : A64Safe.Cfg :=\n  {cfgSrc c.cfg}\n\n" ++
+          s!"theorem {f}.certified : A64Safe.{kind}.certOf {f}.fn {f}.marked {f}.areas {f}.care {askSrc c.pre} = true := by kernel_rfl\n\n" ++
+          (if c.tried then Excl.tried f vs binds said else "") ++
+          s!"theorem {f}.settled {binds}{if c.tried then " (hx : ExclEnds s)" else ""} :\n    {if strange then s!"∃ ans, Heard {f}.fn.u base s ans ∧ {two "ans"}" else two "[]"} := by\n" ++
+          s!"  have hi : A64Safe.meets {vs} {askSrc c.pre} = true := A64Safe.All.meets_of {into}\n" ++
+          s!"  exact A64Safe.{kind}.whole_{if strange then "ask" else "plain"}{if backs c.bs then "" else "_or"}{if glob then "_g" else ""} {f}.certified (by kernel_rfl) rfl hi {if c.tried then s!"hx fun n hn k => {f}.tried{namesOf binds} n hn k" else s!"(fun k => {f}.outside{namesOf binds} k)"}{if c.term then "" else s!" ({f}.ended{namesOf binds})"}\n\n" ++
+          s!"#print axioms {f}.settled\n\n"
     | _ => none
   | _ => none
 

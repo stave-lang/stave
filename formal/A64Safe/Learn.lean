@@ -189,7 +189,12 @@ theorem neF_on (ha : a.on ρ w x) (hb : b.on ρ w y) (h : x ≠ y) : AllOn (sig 
 
 def sgn (w : Width) (s : Nat) (a b : AE) : List Fact :=
   if a.r.2 < half w then order w s a ⟨b.l, (b.r.1, min b.r.2 (half w - 1))⟩
+  else if half w ≤ a.r.1 ∧ half w ≤ b.r.1 then order w s a b
   else if b.r.2 = 0 ∧ s = 1 then mk w a.l (max a.r.1 (half w)) a.r.2
+  else if b.r.1 = 2 ^ w.bits - 1 ∧ b.r.2 = 2 ^ w.bits - 1 then mk w a.l (max a.r.1 (half w)) (min a.r.2 (2 ^ w.bits - 1 - s))
+  else if a.r.1 = 2 ^ w.bits - 1 ∧ a.r.2 = 2 ^ w.bits - 1 ∧ s = 1 then mk w b.l b.r.1 (min b.r.2 (half w - 1))
+  else if a.r.1 = half w ∧ a.r.2 = half w ∧ s = 1 then trim w b a
+  else if b.r.1 = half w ∧ b.r.2 = half w ∧ s = 1 then [absurd_]
   else []
 
 theorem half_cases (w : Width) : (w.bits = 32 ∧ 2 ^ w.bits = 4294967296 ∧ half w = 2147483648) ∨
@@ -207,19 +212,33 @@ theorem sgn_on (s : Nat) (ha : a.on ρ w x) (hb : b.on ρ w y) (h : x.toInt + s 
   unfold sgn
   have h1 := toInt_half x
   have h2 := toInt_half y
+  have ha1 := ha.2.1
+  have hb1 := hb.2.1
   have h3 := ha.2.2
   have h4 := hb.2.2
   have h5 := y.isLt
   have h6 := x.isLt
+  have hh : half w * 2 = 2 ^ w.bits := by
+    rcases half_cases w with ⟨_, e, f⟩ | ⟨_, e, f⟩ <;> rw [e, f]
+  have hpos : 0 < half w := by cases w <;> decide
   split
   · rename_i hc
-    refine order_on s ha (b := ⟨b.l, (b.r.1, min b.r.2 (half w - 1))⟩) (y := y) ⟨hb.1, hb.2.1, ?_⟩ (by omega)
+    refine order_on s ha (b := ⟨b.l, (b.r.1, min b.r.2 (half w - 1))⟩) (y := y) ⟨hb.1, hb1, ?_⟩ (by omega)
     show _ ≤ min _ _
     omega
   · split
-    · rename_i hc
-      exact mk_on (lin_nat ha) (by have := ha.2.1; omega) h3
-    · intro f hf; cases hf
+    · exact order_on s ha hb (by omega)
+    · split
+      · exact mk_on (lin_nat ha) (by omega) h3
+      · split
+        · exact mk_on (lin_nat ha) (by omega) (by omega)
+        · split
+          · exact mk_on (lin_nat hb) hb1 (by omega)
+          · split
+            · exact trim_on hb ha (by intro e; subst e; omega)
+            · split
+              · exfalso; omega
+              · intro f hf; cases hf
 
 variable (M : List Nat) (A : Abs)
 
@@ -360,10 +379,10 @@ def orders (M : List Nat) (A : Abs) : Cnd → Bool → List (Bool × Width × Li
     | .ult, false => put false b a
     | .ule, true => put false a b
     | .ule, false => put true b a
-    | .slt, true => if (ae M A a w).r.2 < half w then put true a b else []
-    | .slt, false => if (ae M A b w).r.2 < half w then put false b a else []
-    | .sle, true => if (ae M A a w).r.2 < half w then put false a b else []
-    | .sle, false => if (ae M A b w).r.2 < half w then put true b a else []
+    | .slt, true => if (ae M A a w).r.2 < half w ∨ (half w ≤ (ae M A a w).r.1 ∧ half w ≤ (ae M A b w).r.1) then put true a b else []
+    | .slt, false => if (ae M A b w).r.2 < half w ∨ (half w ≤ (ae M A b w).r.1 ∧ half w ≤ (ae M A a w).r.1) then put false b a else []
+    | .sle, true => if (ae M A a w).r.2 < half w ∨ (half w ≤ (ae M A a w).r.1 ∧ half w ≤ (ae M A b w).r.1) then put false a b else []
+    | .sle, false => if (ae M A b w).r.2 < half w ∨ (half w ≤ (ae M A b w).r.1 ∧ half w ≤ (ae M A a w).r.1) then put true b a else []
     | .eq, true | .ne, false => put false a b ++ put false b a
     | _, _ => []
   | .not c, t => orders M A c (!t)
@@ -378,6 +397,12 @@ theorem signed_up {x y : BitVec w.bits} (h : x.toNat < half w) : (x.slt y = true
   have h1 := toInt_half x
   have h2 := toInt_half y
   have h3 := y.isLt
+  simp only [BitVec.slt, BitVec.sle, decide_eq_true_eq]
+  omega
+
+theorem signed_neg {x y : BitVec w.bits} (hx : half w ≤ x.toNat) (hy : half w ≤ y.toNat) : (x.slt y = true → x.toNat < y.toNat) ∧ (x.sle y = true → x.toNat ≤ y.toNat) := by
+  have h1 := toInt_half x
+  have h2 := toInt_half y
   simp only [BitVec.slt, BitVec.sle, decide_eq_true_eq]
   omega
 
@@ -405,19 +430,22 @@ theorem orders_on {m : Mem} (h : A.on ρ m) (c : Cnd) : ∀ t, c.ev ρ = t → �
         simp only [BitVec.slt, BitVec.sle, decide_eq_true_eq, decide_eq_false_iff_not] at h ⊢; omega
       have not_le {x y : BitVec w.bits} (h : x.sle y = false) : y.slt x = true := by
         simp only [BitVec.slt, BitVec.sle, decide_eq_true_eq, decide_eq_false_iff_not] at h ⊢; omega
-      have ha := (ae_on M h a w).2.2
-      have hb := (ae_on M h b w).2.2
+      have ha := (ae_on M h a w).2
+      have hb := (ae_on M h b w).2
+      have sup {x y : BitVec w.bits} (h1 : x.toNat < half w ∨ (half w ≤ x.toNat ∧ half w ≤ y.toNat)) :
+          (x.slt y = true → x.toNat < y.toNat) ∧ (x.sle y = true → x.toNat ≤ y.toNat) :=
+        h1.elim signed_up fun h2 => signed_neg h2.1 h2.2
       rcases ho with rfl | rfl <;> cases t <;> simp only [orders] at hp <;> simp only [Cnd.ev, evCmp] at ht <;> split at hp <;>
         first
           | (cases hp; done)
           | rename_i hc
-      · have := (signed_up (Nat.lt_of_le_of_lt hb hc)).2 (not_lt ht)
+      · have := (sup (hc.imp (Nat.lt_of_le_of_lt hb.2) fun ⟨h1, h2⟩ => ⟨Nat.le_trans h1 hb.1, Nat.le_trans h2 ha.1⟩)).2 (not_lt ht)
         exact put _ w _ _ this (fun hs => by cases hs) p hp
-      · have := (signed_up (Nat.lt_of_le_of_lt ha hc)).1 ht
+      · have := (sup (hc.imp (Nat.lt_of_le_of_lt ha.2) fun ⟨h1, h2⟩ => ⟨Nat.le_trans h1 ha.1, Nat.le_trans h2 hb.1⟩)).1 ht
         exact put _ w _ _ (Nat.le_of_lt this) (fun _ => this) p hp
-      · have := (signed_up (Nat.lt_of_le_of_lt hb hc)).1 (not_le ht)
+      · have := (sup (hc.imp (Nat.lt_of_le_of_lt hb.2) fun ⟨h1, h2⟩ => ⟨Nat.le_trans h1 hb.1, Nat.le_trans h2 ha.1⟩)).1 (not_le ht)
         exact put _ w _ _ (Nat.le_of_lt this) (fun _ => this) p hp
-      · have := (signed_up (Nat.lt_of_le_of_lt ha hc)).2 ht
+      · have := (sup (hc.imp (Nat.lt_of_le_of_lt ha.2) fun ⟨h1, h2⟩ => ⟨Nat.le_trans h1 ha.1, Nat.le_trans h2 hb.1⟩)).2 ht
         exact put _ w _ _ this (fun hs => by cases hs) p hp
     by_cases he : (o = .eq ∧ t = true) ∨ (o = .ne ∧ t = false)
     · have e : a.ev ρ w = b.ev ρ w := by
@@ -1429,7 +1457,16 @@ theorem apiece_on {n : Nat} {x y v : BitVec w.bits} (ha : a.on ρ w x) (hb : b.o
   · cases hp
 
 def less (M : List Nat) (A : Abs) (n : Nat) (w : Width) : Rhs → List (Width × Lin × Lin)
-  | .val (.bin .udiv x (.lit C)) => if 2 ≤ C ∧ C < 2 ^ w.bits then tie n w (ae M A x w) else []
+  | .val (.bin .udiv x y) =>
+    let b := ae M A y w
+    if 2 ≤ b.r.1 then tie n w (ae M A x w) else []
+  | .val (.bin .sdiv x y) =>
+    let a := ae M A x w
+    let b := ae M A y w
+    if a.r.2 < half w ∧ 2 ≤ b.r.1 ∧ b.r.2 < half w then tie n w a else []
+  | .val (.bin .shr x y) =>
+    let b := ae M A y w
+    if 1 ≤ b.r.1 ∧ b.r.2 < w.bits then tie n w (ae M A x w) else []
   | .val (.bin .and x y) =>
     let a := ae M A x w
     let b := ae M A y w
@@ -1439,6 +1476,9 @@ def less (M : List Nat) (A : Abs) (n : Nat) (w : Width) : Rhs → List (Width ×
   | .val (.mulh false x (.lit _)) => if w = .x then tie n w (ae M A x w) else []
   | .val (.shi .lsr x s) =>
     if 1 ≤ s then tie n w (ae M A x w) ++ (if w = .x then share M A n x s else []) ++ under A n w (ae M A x w) else []
+  | .val (.shi .asr x s) =>
+    let a := ae M A x w
+    if 1 ≤ s ∧ a.r.2 < half w then tie n w a else []
   | .val (.bin .sub a (.bin .mul (.var k i) b)) => match defOf A i with
     | some (w', .bin .udiv a' b') =>
       let y := ae M A b w
@@ -1465,16 +1505,67 @@ theorem less_on {m : Mem} {n : Nat} (h : A.on ρ m) (r : Rhs) (e : ρ n = Val.mk
   have down : ∀ {x y : Nat}, y ≤ x → (x = 0 ∨ y < x) → (y = 0 ∨ y < x) := by omega
   unfold less
   split
-  · rename_i x C
+  · rename_i x y
+    dsimp only
     split
     · rename_i hc
       have h1 := ae_on M h x w
+      have h2 := ae_on M h y w
       refine tie_on h1 hn ?_
-      show ((x.ev ρ w) / BitVec.ofNat w.bits C).toNat = 0 ∨ ((x.ev ρ w) / BitVec.ofNat w.bits C).toNat < _
-      rw [BitVec.toNat_udiv, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hc.2]
-      rcases Nat.eq_zero_or_pos (x.ev ρ w).toNat with h2 | h2
-      · exact .inl (by rw [h2, Nat.zero_div])
-      · exact .inr (Nat.div_lt_self h2 hc.1)
+      show ((x.ev ρ w) / (y.ev ρ w)).toNat = 0 ∨ ((x.ev ρ w) / (y.ev ρ w)).toNat < _
+      rw [BitVec.toNat_udiv]
+      have hy : 1 < (y.ev ρ w).toNat := Nat.lt_of_lt_of_le (by decide) (Nat.le_trans hc h2.2.1)
+      rcases Nat.eq_zero_or_pos (x.ev ρ w).toNat with h3 | h3
+      · exact .inl (by rw [h3, Nat.zero_div])
+      · exact .inr (Nat.div_lt_self h3 hy)
+    · exact none_
+  · rename_i x y
+    dsimp only
+    split
+    · rename_i hc
+      have h1 := ae_on M h x w
+      have h2 := ae_on M h y w
+      refine tie_on h1 hn ?_
+      have hx : (x.ev ρ w).toNat < half w := Nat.lt_of_le_of_lt h1.2.2 hc.1
+      have hy : 1 < (y.ev ρ w).toNat := Nat.lt_of_lt_of_le (by decide) (Nat.le_trans hc.2.1 h2.2.1)
+      have hy' : (y.ev ρ w).toNat < half w := Nat.lt_of_le_of_lt h2.2.2 hc.2.2
+      have ex : (x.ev ρ w).toInt = (x.ev ρ w).toNat := by
+        rcases toInt_half (x.ev ρ w) with ⟨_, e⟩ | ⟨h3, _⟩
+        · exact e
+        · omega
+      have ey : (y.ev ρ w).toInt = (y.ev ρ w).toNat := by
+        rcases toInt_half (y.ev ρ w) with ⟨_, e⟩ | ⟨h3, _⟩
+        · exact e
+        · omega
+      have hdiv : (A64Run.sdiv (x.ev ρ w) (y.ev ρ w)).toNat = (x.ev ρ w).toNat / (y.ev ρ w).toNat := by
+        unfold A64Run.sdiv
+        rw [ex, ey]
+        split
+        · rename_i hy0
+          rw [beq_iff_eq] at hy0
+          omega
+        · rw [← Int.ofNat_tdiv, BitVec.ofInt_natCast, BitVec.toNat_ofNat]
+          exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (x.ev ρ w).isLt)
+      show (A64Run.sdiv (x.ev ρ w) (y.ev ρ w)).toNat = 0 ∨ (A64Run.sdiv (x.ev ρ w) (y.ev ρ w)).toNat < (x.ev ρ w).toNat
+      rw [hdiv]
+      rcases Nat.eq_zero_or_pos (x.ev ρ w).toNat with h3 | h3
+      · exact .inl (by rw [h3, Nat.zero_div])
+      · exact .inr (Nat.div_lt_self h3 hy)
+    · exact none_
+  · rename_i x y
+    dsimp only
+    split
+    · rename_i hc
+      have h1 := ae_on M h x w
+      have h2 := ae_on M h y w
+      refine tie_on h1 hn ?_
+      show ((x.ev ρ w) >>> ((y.ev ρ w).toNat % w.bits)).toNat = 0 ∨ ((x.ev ρ w) >>> ((y.ev ρ w).toNat % w.bits)).toNat < (x.ev ρ w).toNat
+      have hy1 : 1 ≤ (y.ev ρ w).toNat := Nat.le_trans hc.1 h2.2.1
+      have hy2 : (y.ev ρ w).toNat < w.bits := Nat.lt_of_le_of_lt h2.2.2 hc.2
+      rw [Nat.mod_eq_of_lt hy2, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+      rcases Nat.eq_zero_or_pos (x.ev ρ w).toNat with h3 | h3
+      · exact .inl (by rw [h3, Nat.zero_div])
+      · exact .inr (Nat.div_lt_self h3 (Nat.one_lt_two_pow (by omega)))
     · exact none_
   · rename_i x y
     have h1 := ae_on M h x w
@@ -1548,6 +1639,23 @@ theorem less_on {m : Mem} {n : Nat} (h : A.on ρ m) (r : Rhs) (e : ρ n = Val.mk
         show ((x.ev ρ w) >>> s).toNat ≤ _
         rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
         exact Nat.div_le_self _ _
+    · exact none_
+  · rename_i x s
+    dsimp only
+    split
+    · rename_i hc
+      have h1 := ae_on M h x w
+      refine tie_on h1 hn ?_
+      have e : (x.ev ρ w).msb = false := by
+        rw [BitVec.msb_eq_false_iff_two_mul_lt]
+        have h2 := h1.2.2
+        have h3 := hc.2
+        rcases half_cases w with ⟨_, e1, f1⟩ | ⟨_, e1, f1⟩ <;> rw [e1] <;> rw [f1] at h3 <;> omega
+      show ((x.ev ρ w).sshiftRight s).toNat = 0 ∨ ((x.ev ρ w).sshiftRight s).toNat < (x.ev ρ w).toNat
+      rw [BitVec.sshiftRight_eq_of_msb_false e, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+      rcases Nat.eq_zero_or_pos (x.ev ρ w).toNat with h2 | h2
+      · exact .inl (by rw [h2, Nat.zero_div])
+      · exact .inr (Nat.div_lt_self h2 (Nat.one_lt_two_pow (by omega)))
     · exact none_
   · rename_i a k i b
     split
