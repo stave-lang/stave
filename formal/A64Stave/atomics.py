@@ -102,7 +102,12 @@ def pointed(debug, t):
 
 
 def grown(debug, name):
-    dies = getattr(debug, 'dies', {}) if debug else {}
+    if not debug:
+        return 1
+    aligns = getattr(debug, 'aligns', None)
+    if aligns is not None:
+        return aligns.get(name, 1)
+    dies = getattr(debug, 'dies', {})
     said = {most(debug, at) for at, d in dies.items() if d['tag'] in (*STRUCT, 0x16) and debug.get(d, NAMED) == name and (d['tag'] == 0x16 or d['kids'])}
     return min(said) if said else 1
 

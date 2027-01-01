@@ -32,6 +32,7 @@ SEEN = set('read write null freed freed_twice unwritten heap_unwritten div0 min_
 RESULT = 'result'
 TRUTH = {'end': 'falls', 'endless': 'end'}
 SIZE = {'u8': 1, 'i8': 1, 'bool': 1, 'void': 1, 'u16': 2, 'i16': 2, 'u32': 4, 'i32': 4, 'f32': 4, 'u64': 8, 'i64': 8, 'f64': 8}
+OPS = {'==': lambda a, b: a == b, '!=': lambda a, b: a != b, '<': lambda a, b: a < b, '<=': lambda a, b: a <= b, '>': lambda a, b: a > b, '>=': lambda a, b: a >= b}
 
 
 def named(row):
@@ -143,7 +144,7 @@ def breaks(args, detail):
             if v in ('null', '0'):
                 if not t.get('null'):
                     return f'argument {k} is null, the signature forbids it'
-                known += 1
+            known += 1
             continue
         if t.get('any'):
             known += 1
@@ -151,7 +152,8 @@ def breaks(args, detail):
         el = t.get('ptr')
         unit = 8 if isinstance(el, dict) else SIZE.get(el)
         want = None
-        whole = not any(x in t for x in ('zero', 'end', 'cases', 'link', 'any', 'end_of', 'fields')) and not isinstance(el, dict)
+        is_struct = 'fields' in t or 'link' in t
+        whole = not any(x in t for x in ('zero', 'end', 'link', 'any', 'end_of', 'fields')) and not isinstance(el, dict)
         if 'len' in t:
             want = vals.get(t['len'])
         elif 'size' in t:
@@ -161,18 +163,72 @@ def breaks(args, detail):
                 for x in l:
                     want *= x
                 want += t['size'].get('add', 0)
-        elif whole:
+        elif 'cases' in t and isinstance(t['cases'], list):
+            for c in t['cases']:
+                if not isinstance(c, dict) or not isinstance(c.get('count'), int):
+                    break
+                if 'arg' not in c:
+                    want = c['count']
+                    break
+                av = vals.get(c['arg'])
+                op = OPS.get(c.get('op'))
+                if av is None or op is None or not isinstance(c.get('to'), int):
+                    break
+                if op(av, c['to']):
+                    want = c['count']
+                    break
+        elif whole or is_struct:
             want = t.get('count', 1)
         if v == 'null' or how == '=' and v == '0':
             if not (t.get('null') or t.get('any')):
                 return f'argument {k} is null, the signature forbids it'
-            if ('len' in t or 'size' in t) and want is not None and want > 0:
+            if ('len' in t or 'size' in t or 'cases' in t) and want is not None and want > 0:
                 return f'argument {k} is null with a length above 0'
             known += 1
-        elif how == '->' and v.isdigit() and want is not None and unit:
-            if int(v) != max(0, want) * unit:
-                return f'argument {k} has {v} bytes, the signature says {max(0, want) * unit}'
-            known += whole
+        elif how == '->' and v == 'object':
+            known += 1
+        elif how == '->' and v.isdigit() and unit:
+            nbytes = int(v)
+            if t.get('zero'):
+                if nbytes < unit:
+                    return f'argument {k} has {v} bytes, the signature says at least {unit}'
+                known += 1
+            elif 'end' in t:
+                if nbytes % unit != 0:
+                    return f'argument {k} has {v} bytes, not a multiple of {unit}'
+                known += 1
+            elif 'end_of' in t:
+                known += 1
+            elif is_struct:
+                if want is not None:
+                    need = max(0, want) * unit
+                    if nbytes < need:
+                        return f'argument {k} has {v} bytes, the signature says {need}'
+                    known += 1
+            elif want is not None:
+                need = max(0, want) * unit
+                if nbytes != need:
+                    return f'argument {k} has {v} bytes, the signature says {need}'
+                known += whole
+        elif how == '=' and v.isdigit() and v != '0':
+            if 'end' in t and isinstance(t['end'], int):
+                end_s = said.get(t['end'])
+                if end_s and end_s[0] == '=' and end_s[1].isdigit() and end_s[1] != '0':
+                    diff = int(end_s[1]) - int(v)
+                    if diff < 0:
+                        return f'argument {t["end"]} is before argument {k}'
+                    if unit and diff % unit != 0:
+                        return f'argument {k} has {diff} bytes, not a multiple of {unit}'
+                    known += 1
+            elif 'end_of' in t and isinstance(t['end_of'], int):
+                start_s = said.get(t['end_of'])
+                if start_s:
+                    if start_s[1] == 'null' or start_s == ('=', '0'):
+                        return f'argument {k} is non-null while argument {t["end_of"]} is null'
+                    if start_s[0] == '=' and start_s[1].isdigit() and start_s[1] != '0':
+                        if int(v) < int(start_s[1]):
+                            return f'argument {k} is before argument {t["end_of"]}'
+                        known += 1
     return '' if known == len(args) else None
 
 

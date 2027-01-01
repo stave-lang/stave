@@ -234,10 +234,12 @@ class Safety:
         print(f'{path}: Lean {time.time() - t:.0f} s, exit {code}, {len(names)} functions', file=sys.stderr)
         left = []
         for n in names:
-            old = old_name(n)
+            raw_old = 'old_' + n.replace('.', '_')
             asked = re.findall(r'(?m)^#print axioms (\S+)$', self.text(n))
-            have = sorted(x.partition('.')[2] for x in good if x.partition('.')[0] == old)
-            bad = errors.get(old, '')
+            # a64safe emits untruncated leanName identifiers; match against the emitted prefix.
+            prefix = asked[0].partition('.')[0] if asked else raw_old
+            have = sorted(x.partition('.')[2] for x in good if x.partition('.')[0] == prefix)
+            bad = errors.get(prefix, '')
             d = dict(key=keys[n], name=n, theorems=have, error=bad)
             if not bad and '' not in errors and all(x in good for x in asked):
                 self.checked.put(d)
