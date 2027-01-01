@@ -707,7 +707,7 @@ theorem ae_on {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) (e : E) : ∀ w, (a
         have h4 : ((E.var .w i).ev ρ .w).setWidth w.bits = (E.var .w i).ev ρ w := by
           cases w with
           | w => exact BitVec.setWidth_eq _
-          | x => rw [ev_var_wx, ev_var_w]
+          | x => rw [ev_var_wx, ev_var_w]; rfl
         rw [h4]
         exact varA_on M h .w i w
       · exact ⟨fun L e => (by cases e), full_lt (BitVec.isLt _)⟩
