@@ -911,22 +911,22 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
     if e.why != "" then
       if e.why == "a call through a null pointer" then
         if let some h := searchLink r [] false (some l.o.u.sig.depth) then
-          return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none⟩
+          return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none, ""⟩
       let what := if e.n ≥ 2 ^ 63 then e.why else
         let (i, d) := nearest c e.a
         s!"{e.why} is asked to {if e.st then "write" else "read"} {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"}"
-      return ⟨head ++ s!"{hx (4 * e.pc)}\tcontract\t{if e.sure then "input" else "unknown"}\t\t{what} with {countText allA argc c}{if e.sure then "; seen in a run of the model, no theorem" else if murky then dimmed else ""}{sizeText r}{mark}{pac}", "", "", "", some (c, seed)⟩
+      return ⟨head ++ s!"{hx (4 * e.pc)}\tcontract\t{if e.sure then "input" else "unknown"}\t\t{what} with {countText allA argc c}{if e.sure then "; seen in a run of the model, no theorem" else if murky then dimmed else ""}{sizeText r}{mark}{pac}", "", "", "", some (c, seed), ""⟩
     let (i, d) := nearest c e.a
     let badNullFn := r.nullFnArgs.any fun j => natOf (c.as.getD j default) != 0
     let wit := if badNullFn then none else linkWitness r l c seed
     let t := (wit.map (·.1)).getD ""
     if t == "" then
       if let some h := searchLink r [] false (some l.o.u.sig.depth) then
-        return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none⟩
+        return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none, ""⟩
     let witPc := match wit with | some (_, pc, _) => hx (pc - 0x10000#64).toNat | none => hx (4 * e.pc)
     let witPac := match wit with | some (_, _, ts) => searchTags r ts | none => pac
     let none_ := if t != "" then "" else if !sure then guessed else if e.sure then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
-    return ⟨head ++ s!"{witPc}\toutside\t{if t != "" || sure && e.sure then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{if e.st then "store" else "load"} of {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"} with {countText allA argc c}{none_}{sizeText r}{if t != "" then "" else mark}{witPac}", "", "", t, some (c, seed)⟩
+    return ⟨head ++ s!"{witPc}\toutside\t{if t != "" || sure && e.sure then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{if e.st then "store" else "load"} of {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"} with {countText allA argc c}{none_}{sizeText r}{if t != "" then "" else mark}{witPac}", "", "", t, some (c, seed), ""⟩
   if let some (c, p, seed) := seen.slip then
     let murky ← dim r l c seed
     let sure := sure && !murky && !seen.slipMade
@@ -939,39 +939,39 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
     let t := (wit.map (·.1)).getD ""
     if away && t == "" then
       if let some h := searchLink r [] false (some l.o.u.sig.depth) then
-        return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none⟩
+        return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none, ""⟩
     let witPac := match wit with | some (_, _, ts) => searchTags r ts | none => pac
     let none_ := if t != "" then "" else if !sure then guessed else if loose.isEmpty then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
     let vague := if t != "" then "" else beside l loose away
     let what := if away then s!"{if p.st then "store" else "load"} of {p.n} bytes at byte {p.off.toInt} of the function's own frame area, which has {size}" else s!"read of bytes {p.off.toNat} to {p.off.toNat + p.n - 1} of the own frame area, never written"
-    return ⟨head ++ s!"{match pc with | some k => hx (4 * k) | none => ""}\t{if away then "outside" else "unwritten"}\t{if ((sure && vague == "") || t != "") && loose.isEmpty then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{what}; arguments {countText allA argc c}{if vague == "" then none_ else vague}{sizeText r}{if t != "" then "" else mark}{witPac}", "", "", t, none⟩
+    return ⟨head ++ s!"{match pc with | some k => hx (4 * k) | none => ""}\t{if away then "outside" else "unwritten"}\t{if ((sure && vague == "") || t != "") && loose.isEmpty then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{what}; arguments {countText allA argc c}{if vague == "" then none_ else vague}{sizeText r}{if t != "" then "" else mark}{witPac}", "", "", t, none, ""⟩
   if let some _ := seen.deep then
     if let some h := searchLink r [] false (some l.o.u.sig.depth) then
-      return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none⟩
-    return ⟨head ++ s!"\toutside\tunknown\t\tloads a pointer from memory and accesses through it{mark}{pac}", "", "", "", none⟩
-  if r.args.any fun a => a.size > 0 && a.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer argument without a length{pac}", "", "", "", none⟩
-  if r.args.any fun a => a.fields.any fun fs => fs.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer field without a length{pac}", "", "", "", none⟩
+      return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none, ""⟩
+    return ⟨head ++ s!"\toutside\tunknown\t\tloads a pointer from memory and accesses through it{mark}{pac}", "", "", "", none, ""⟩
+  if r.args.any fun a => a.size > 0 && a.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer argument without a length{pac}", "", "", "", none, ""⟩
+  if r.args.any fun a => a.fields.any fun fs => fs.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer field without a length{pac}", "", "", "", none, ""⟩
   if let some (p, c) := if r.tabs.isEmpty && r.words.isEmpty then Lent.lend l r.args r.globs else none then
     let n := l.blocks.length
     let s : Study := ⟨l, allA, Array.replicate n #[], Array.replicate n #[], Array.replicate n [], [], marksOf l.o.u.code⟩
     if let some t := Lent.rewrite r.name r.args r.globs ((Paper.mk r.name s r.globs r.gmap [] []).src r.strangers) p c then
-      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", "", "", t, none⟩
+      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", "", "", t, none, ""⟩
   if let some (q, c, rs) := ends then
     let n := l.blocks.length
     let s : Study := ⟨l, allA, Array.replicate n #[], Array.replicate n #[], Array.replicate n [], [], marksOf l.o.u.code⟩
     if let some t := Ends.rewrite r.name r.args r.globs ((Paper.mk r.name s r.globs r.gmap [] []).src r.strangers) q c rs then
-      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", "", "", t, none⟩
+      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", "", "", t, none, ""⟩
   let (s, wide, weak) ← study l allA seen
   let said := String.join ((List.range l.blocks.length).map fun h =>
     let ps := (l.names.toArray[h]!).toArray
     s!"{r.name} {hx (4 * (l.o.u.heads.toArray[h]!).pc)} ({", ".intercalate ps.toList}): {if h == 0 then "" else factsTx ps s.facts[h]! argc r.globs.length}\n")
   if !weak.isEmpty then
     if let some h := searchLink r [] false (some l.o.u.sig.depth) then
-      return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none⟩
-    return ⟨head ++ s!"{", ".intercalate (weak.map fun p => hx (4 * p))}\toutside\tunknown\t\tno relation found that keeps the access inside; {seen.runs} runs stay inside{mark}{pac}", "", said, "", none⟩
+      return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none, ""⟩
+    return ⟨head ++ s!"{", ".intercalate (weak.map fun p => hx (4 * p))}\toutside\tunknown\t\tno relation found that keeps the access inside; {seen.runs} runs stay inside{mark}{pac}", "", said, "", none, ""⟩
   let t := (Paper.mk r.name s r.globs r.gmap (r.tabs.map (·.1)) r.words).src r.strangers
   let t' := (Paper.mk r.name wide r.globs r.gmap (r.tabs.map (·.1)) r.words).src r.strangers
-  return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", if t' == t then "" else t', said, t, none⟩
+  return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", if t' == t then "" else t', said, t, none, ""⟩
 
 inductive Told where
   | yes

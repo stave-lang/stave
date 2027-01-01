@@ -457,12 +457,12 @@ def regOf (a : OutRow.Arg) (i : Nat) : Option RegionRow.Reg := match a.cnt with
   | .lit n => some ⟨i, a.size, .lit n⟩
   | .arg k => some ⟨i, a.size, .times k⟩
 
-def matchWholeAsk (f given use mine : String) : Option (String × String × String) :=
+def matchWholeAsk (f givenStr useStr mineStr : String) : Option (String × String × String) :=
   let forms : List (String × String × String) :=
-    [("All", "", ""), ("All", "_or", ""), ("Ends", "", s!" ({f}.ended{given})"), ("Ends", "_or", s!" ({f}.ended{given})")]
+    [("All", "", ""), ("All", "_or", ""), ("Ends", "", s!" ({f}.ended{givenStr})"), ("Ends", "_or", s!" ({f}.ended{givenStr})")]
   forms.find? fun (kind, orS, tail) =>
-    use == s!"A64Safe.{kind}.whole_ask{orS} {f}.certified (by kernel_rfl) rfl hi " &&
-    mine == s!"{f}.outside{given} k){tail}"
+    useStr == s!"A64Safe.{kind}.whole_ask{orS} {f}.certified (by kernel_rfl) rfl hi " &&
+    mineStr == s!"{f}.outside{givenStr} k){tail}"
 
 def nullText (r : Req) (l : OLifted) (lean : String) : Option String := do
   let (j, c) ← onlyNull r

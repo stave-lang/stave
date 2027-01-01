@@ -294,20 +294,35 @@ private theorem checkMapped_stkOk {lo hi : Nat} {s : State} (hs : stkOk lo hi s.
   | succ n ih =>
     unfold checkMapped
     rw [Bool.and_eq_true]
-    refine ⟨hs addr h1 (by omega), ih (addr + 1#64) ?_ ?_⟩
-    · rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
-    · rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
+    refine ⟨hs addr h1 (by omega), ?_⟩
+    cases n with
+    | zero => rfl
+    | succ m =>
+      exact ih (addr + 1#64) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega)
+
+private theorem maskWidth_odd {wd : Width} {v : BitVec 64} (h : v.toNat % 2 = 1) :
+    (State.maskWidth wd v).toNat % 2 = 1 := by
+  cases wd
+  · show (v.setWidth 32).toNat % 2 = 1
+    rw [BitVec.toNat_setWidth, Nat.mod_mod_of_dvd _ (by decide)]
+    exact h
+  · exact h
 
 private theorem sub_odd (wd : Width) (a b : BitVec 64) (ha : a.toNat % 2 = 1) (hb : b.toNat % 2 = 0) :
     (evalAddSub .sub wd a b).1.toNat % 2 = 1 := by
-  have := a.isLt; have := b.isLt
-  cases wd <;> simp only [evalAddSub, addWithCarry, BitVec.toNat_setWidth, BitVec.toNat_ofNat, BitVec.toNat_not] <;> omega
+  have hltA := a.isLt
+  have hltB := b.isLt
+  cases wd <;>
+    simp only [evalAddSub, addWithCarry, BitVec.toNat_setWidth, BitVec.toNat_ofNat, BitVec.toNat_not, ite_true] <;>
+    repeat (rw [Nat.mod_mod_of_dvd _ (by decide)])
+  · omega
+  · omega
 
 private theorem readGpr_odd {s : State} {r : Reg} (wd : Width) (hr : r.toNat < 31) (h : (gpr s r.toNat).toNat % 2 = 1) :
     (s.readGpr r wd).toNat % 2 = 1 := by
-  unfold gpr at h; rw [dif_pos hr] at h
-  unfold State.readGpr; rw [dif_pos hr]
-  cases wd <;> simp only [State.maskWidth, BitVec.toNat_setWidth] <;> omega
+  unfold gpr at h; rw [dite_eq_left hr] at h
+  unfold State.readGpr; rw [dite_eq_left hr]
+  exact maskWidth_odd h
 
 private theorem readGpr_ne_zero {s : State} {r : Reg} (wd : Width) (hr : r.toNat < 31) (h : (gpr s r.toNat).toNat % 2 = 1) :
     (s.readGpr r wd == 0#64) = false := by
@@ -318,15 +333,13 @@ private theorem readGpr_ne_zero {s : State} {r : Reg} (wd : Width) (hr : r.toNat
 private theorem writeGpr_self {s : State} {r : Reg} (wd : Width) (hr : r.toNat < 31) (v : BitVec 64) :
     gpr (s.writeGpr r wd v) r.toNat = State.maskWidth wd v := by
   unfold gpr State.writeGpr
-  rw [if_pos hr, dif_pos hr]
+  rw [ite_eq_left hr, dite_eq_left hr]
   simp only [ite_true]
 
 private theorem writeGpr_other {s : State} {rd : Reg} {r : Nat} (wd : Width) (h : r ≠ rd.toNat) (v : BitVec 64) :
     gpr (s.writeGpr rd wd v) r = gpr s r := by
   unfold gpr State.writeGpr
-  split
-  · by_cases hr : r < 31 <;> simp [hr, h]
-  · rfl
+  by_cases hrd : rd.toNat < 31 <;> by_cases hr : r < 31 <;> simp [hrd, hr, h]
 
 private theorem evalPairAddr_pre_sp (s : State) (imm7 : BitVec 7) (h : isAligned s.sp 16 = true) :
     evalPairAddr s .x (.preIdx Reg.sp imm7) = .ok (s.sp + (imm7.signExtend 64 <<< 3), some (Reg.sp, s.sp + (imm7.signExtend 64 <<< 3))) := by
@@ -338,9 +351,267 @@ private theorem evalPairAddr_off_sp (s : State) (imm7 : BitVec 7) (h : isAligned
 
 private theorem mov_reg_exec (s : State) (w : BitVec 32) (wd : Width) (rd rm : Reg) :
     execInstr s w (.logicReg .orr wd rd Reg.zr rm .lsl 0#6) = .next (advance (s.writeGpr rd wd (s.readGpr rm wd))) := by
-  cases wd <;> simp [execInstr, evalLogic, LogicOp.setsFlags, applyShift, State.readGpr, Reg.zr, State.maskWidth, BitVec.setWidth_setWidth_of_le]
+  cases wd <;> simp [execInstr, evalLogic, LogicOp.setsFlags, applyShift, State.readGpr, Reg.zr, State.maskWidth] <;> split <;> simp [BitVec.setWidth_setWidth_of_le]
+
+private theorem writeMem_x_imgOk {lo : Nat} (hlo : 0x100000 + 4 * stackWords.length ≤ lo)
+    {s : State} (hi : imgOk s.mem) {addr : BitVec 64} (h1 : lo ≤ addr.toNat) (h2 : addr.toNat + 8 ≤ 2 ^ 64) (v : BitVec 64) :
+    imgOk (writeMem s .x addr v).mem :=
+  writeU64_imgOk hlo hi h1 h2 v
+
+private theorem writeMem_x_stkOk {lo hi : Nat} {s : State} (hs : stkOk lo hi s.mem) (addr : BitVec 64) (v : BitVec 64) :
+    stkOk lo hi (writeMem s .x addr v).mem :=
+  writeU64_stkOk hs addr v
+
+private theorem stp_x_exec {s : State} {r1 r2 : Reg} {addr : PairAddrMode} {eff : BitVec 64} {wb : Option (Reg × BitVec 64)}
+    (h : evalPairAddr s .x addr = .ok (eff, wb)) (h1 : wbHasAlias r1 wb = false) (h2 : wbHasAlias r2 wb = false)
+    (m1 : checkMapped s eff 8 = true) (m2 : checkMapped s (eff + 8#64) 8 = true)
+    (raw : BitVec 32) : execInstr s raw (.stp .x r1 r2 addr) =
+      .next (advance (writeMem (writeMem (applyWb s wb) .x eff (s.readGpr r1 .x)) .x (eff + 8#64) (s.readGpr r2 .x))) :=
+  stp_exec h h1 h2 m1 m2 raw
+
+private theorem writeMem_x_sp (s : State) (addr v : BitVec 64) : (writeMem s .x addr v).sp = s.sp := by
+  unfold writeMem State.writeU64 State.writeU32 State.writeByte; rfl
+
+private theorem writeMem_x_pc (s : State) (addr v : BitVec 64) : (writeMem s .x addr v).pc = s.pc := by
+  unfold writeMem State.writeU64 State.writeU32 State.writeByte; rfl
+
+private theorem writeMem_x_gprs (s : State) (addr v : BitVec 64) : (writeMem s .x addr v).gprs = s.gprs := by
+  unfold writeMem State.writeU64 State.writeU32 State.writeByte; rfl
+
+private theorem writeGpr_pc (s : State) (r : Reg) (wd : Width) (v : BitVec 64) : (s.writeGpr r wd v).pc = s.pc := by
+  unfold State.writeGpr; split <;> rfl
+
+private theorem writeGpr_sp (s : State) (r : Reg) (wd : Width) (v : BitVec 64) : (s.writeGpr r wd v).sp = s.sp := by
+  unfold State.writeGpr; split <;> rfl
+
+private theorem writeGpr_mem (s : State) (r : Reg) (wd : Width) (v : BitVec 64) : (s.writeGpr r wd v).mem = s.mem := by
+  unfold State.writeGpr; split <;> rfl
+
+private theorem writeGprSp_eq_writeGpr (s : State) (r : Reg) (hr : r.toNat < 31) (wd : Width) (v : BitVec 64) :
+    s.writeGprSp r wd v = s.writeGpr r wd v := by
+  unfold State.writeGprSp State.writeGpr
+  rw [ite_eq_left hr, ite_eq_left hr]
+
+private theorem setPc_pc (s : State) (p : BitVec 64) : (s.setPc p).pc = p := rfl
+private theorem setPc_sp (s : State) (p : BitVec 64) : (s.setPc p).sp = s.sp := rfl
+private theorem setPc_mem (s : State) (p : BitVec 64) : (s.setPc p).mem = s.mem := rfl
+private theorem setPc_gprs (s : State) (p : BitVec 64) : (s.setPc p).gprs = s.gprs := rfl
+
+private theorem advance_pc (s : State) : (advance s).pc = s.pc + 4#64 := rfl
+private theorem advance_sp (s : State) : (advance s).sp = s.sp := rfl
+private theorem advance_mem (s : State) : (advance s).mem = s.mem := rfl
+private theorem advance_gprs (s : State) : (advance s).gprs = s.gprs := rfl
+
+private theorem gpr_advance (s : State) (r : Nat) : gpr (advance s) r = gpr s r := rfl
+private theorem gpr_setPc (s : State) (p : BitVec 64) (r : Nat) : gpr (s.setPc p) r = gpr s r := rfl
+
+private theorem applyWb_sp_some (s : State) (v : BitVec 64) : (applyWb s (some (Reg.sp, v))).sp = v := by
+  unfold applyWb State.writeGprSp Reg.sp State.maskWidth
+  simp
+
+private theorem applyWb_sp_pc (s : State) (v : BitVec 64) : (applyWb s (some (Reg.sp, v))).pc = s.pc := by
+  unfold applyWb State.writeGprSp Reg.sp
+  simp
+
+private theorem applyWb_sp_gprs (s : State) (v : BitVec 64) : (applyWb s (some (Reg.sp, v))).gprs = s.gprs := by
+  unfold applyWb State.writeGprSp Reg.sp
+  simp
+
+private theorem applyWb_sp_mem (s : State) (v : BitVec 64) : (applyWb s (some (Reg.sp, v))).mem = s.mem := by
+  unfold applyWb State.writeGprSp Reg.sp
+  simp
 
 private theorem hlo_ok : 0x100000 + 4 * stackWords.length ≤ 0x7f7effe0 := by decide
+
+private theorem step0_ok (s0 : State)
+    (hpc0 : s0.pc = pcOf 0x100000#64 0)
+    (himg0 : imgOk s0.mem)
+    (hstk0 : stkOk 0x7f7effe0 0x7fff0000 s0.mem)
+    (hodd0 : (gpr s0 0).toNat % 2 = 1)
+    (hsp16 : s0.sp.toNat % 16 = 0)
+    (hlo0 : 0x7f7effe0 + 32 ≤ s0.sp.toNat)
+    (hhi0 : s0.sp.toNat ≤ 0x7fff0000) :
+    ∃ s1, runN 1 s0 = some s1 ∧
+      s1.pc = pcOf 0x100000#64 1 ∧
+      s1.sp = s0.sp - 0x20#64 ∧
+      imgOk s1.mem ∧
+      stkOk 0x7f7effe0 0x7fff0000 s1.mem ∧
+      (gpr s1 0).toNat % 2 = 1 := by
+  have hrw0 : s0.readU32 s0.pc = some 0xa9be7bfd#32 := by rw [hpc0]; exact himg0 0 0xa9be7bfd#32 rfl
+  have ha0 : s0.pc.toNat % 4 = 0 := by rw [hpc0]; exact pc_aligned (by decide) 0
+  have hdec0 : decode 0xa9be7bfd#32 = some (.stp .x 29#5 30#5 (.preIdx Reg.sp 0x7c#7)) := by kernel_rfl
+  have heff0 : s0.sp + (0x7c#7).signExtend 64 <<< 3 = s0.sp - 0x20#64 := by
+    have himm : (0x7c#7).signExtend 64 <<< 3 = -(0x20#64) := by decide
+    rw [himm, ← BitVec.sub_eq_add_neg]
+  have hal0 : isAligned s0.sp 16 = true := by unfold isAligned; rw [beq_iff_eq]; omega
+  have heva0 : evalPairAddr s0 .x (.preIdx Reg.sp 0x7c#7) = .ok (s0.sp - 0x20#64, some (Reg.sp, s0.sp - 0x20#64)) := by
+    rw [evalPairAddr_pre_sp s0 0x7c#7 hal0, heff0]
+  have hefn0 : (s0.sp - 0x20#64).toNat = s0.sp.toNat - 0x20 := by rw [BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
+  have hm1 : checkMapped s0 (s0.sp - 0x20#64) 8 = true := checkMapped_stkOk hstk0 _ 8 (by omega) (by omega) (by decide)
+  have hm2 : checkMapped s0 ((s0.sp - 0x20#64) + 8#64) 8 = true :=
+    checkMapped_stkOk hstk0 _ 8 (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by decide)
+  have h1 := one ((next1_word ha0 hrw0 hdec0).trans (stp_x_exec heva0 rfl rfl hm1 hm2 _))
+  refine ⟨_, h1, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [advance_pc, writeMem_x_pc, writeMem_x_pc, applyWb_sp_pc, hpc0, pc_next]
+  · rw [advance_sp, writeMem_x_sp, writeMem_x_sp, applyWb_sp_some]
+  · rw [advance_mem]
+    have hmem0 : imgOk (applyWb s0 (some (Reg.sp, s0.sp - 0x20#64))).mem := by rw [applyWb_sp_mem]; exact himg0
+    exact writeMem_x_imgOk hlo_ok (writeMem_x_imgOk hlo_ok hmem0 (by omega) (by omega) _) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) _
+  · rw [advance_mem]
+    have hmem0 : stkOk 0x7f7effe0 0x7fff0000 (applyWb s0 (some (Reg.sp, s0.sp - 0x20#64))).mem := by rw [applyWb_sp_mem]; exact hstk0
+    exact writeMem_x_stkOk (writeMem_x_stkOk hmem0 _ _) _ _
+  · rw [gpr_advance]; unfold gpr; rw [writeMem_x_gprs, writeMem_x_gprs, applyWb_sp_gprs]; exact hodd0
+
+private theorem step1_ok (s1 : State) (sp0 : BitVec 64)
+    (hpc1 : s1.pc = pcOf 0x100000#64 1)
+    (hsp1 : s1.sp = sp0 - 0x20#64)
+    (himg1 : imgOk s1.mem)
+    (hstk1 : stkOk 0x7f7effe0 0x7fff0000 s1.mem)
+    (hodd1 : (gpr s1 0).toNat % 2 = 1)
+    (hsp16 : sp0.toNat % 16 = 0)
+    (hlo0 : 0x7f7effe0 + 32 ≤ sp0.toNat)
+    (hhi0 : sp0.toNat ≤ 0x7fff0000) :
+    ∃ s2, runN 1 s1 = some s2 ∧
+      s2.pc = pcOf 0x100000#64 2 ∧
+      s2.sp = sp0 - 0x20#64 ∧
+      imgOk s2.mem ∧
+      stkOk 0x7f7effe0 0x7fff0000 s2.mem ∧
+      (gpr s2 0).toNat % 2 = 1 := by
+  have hrw1 : s1.readU32 s1.pc = some 0xa9014ff4#32 := by rw [hpc1]; exact himg1 1 0xa9014ff4#32 rfl
+  have ha1 : s1.pc.toNat % 4 = 0 := by rw [hpc1]; exact pc_aligned (by decide) 1
+  have hdec1 : decode 0xa9014ff4#32 = some (.stp .x 20#5 19#5 (.off Reg.sp 0x2#7)) := by kernel_rfl
+  have hspn1 : s1.sp.toNat = sp0.toNat - 0x20 := by rw [hsp1, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
+  have heff1 : s1.sp + (0x2#7).signExtend 64 <<< 3 = sp0 - 0x10#64 := by
+    have himm : (0x2#7).signExtend 64 <<< 3 = 0x10#64 := by decide
+    rw [himm, hsp1, BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg, BitVec.add_assoc, show (-(0x20#64) + 0x10#64 : BitVec 64) = -(0x10#64) by decide]
+  have hal1 : isAligned s1.sp 16 = true := by unfold isAligned; rw [beq_iff_eq]; omega
+  have heva1 : evalPairAddr s1 .x (.off Reg.sp 0x2#7) = .ok (sp0 - 0x10#64, none) := by
+    rw [evalPairAddr_off_sp s1 0x2#7 hal1, heff1]
+  have hefn1 : (sp0 - 0x10#64).toNat = sp0.toNat - 0x10 := by rw [BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
+  have hm1 : checkMapped s1 (sp0 - 0x10#64) 8 = true := checkMapped_stkOk hstk1 _ 8 (by omega) (by omega) (by decide)
+  have hm2 : checkMapped s1 ((sp0 - 0x10#64) + 8#64) 8 = true :=
+    checkMapped_stkOk hstk1 _ 8 (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by decide)
+  have h2 := one ((next1_word ha1 hrw1 hdec1).trans (stp_x_exec heva1 rfl rfl hm1 hm2 _))
+  refine ⟨_, h2, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [advance_pc, writeMem_x_pc, writeMem_x_pc]; change (applyWb s1 none).pc + 4#64 = _; exact hpc1 ▸ pc_next 0x100000#64 1
+  · rw [advance_sp, writeMem_x_sp, writeMem_x_sp]; exact hsp1
+  · rw [advance_mem]
+    exact writeMem_x_imgOk hlo_ok (writeMem_x_imgOk hlo_ok himg1 (by omega) (by omega) _) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) _
+  · rw [advance_mem]
+    exact writeMem_x_stkOk (writeMem_x_stkOk hstk1 _ _) _ _
+  · rw [gpr_advance]; unfold gpr; rw [writeMem_x_gprs, writeMem_x_gprs]; exact hodd1
+
+private theorem step2_to_8_ok (s2 : State) (sp0 : BitVec 64)
+    (hpc2 : s2.pc = pcOf 0x100000#64 2)
+    (hsp2 : s2.sp = sp0 - 0x20#64)
+    (himg2 : imgOk s2.mem)
+    (hstk2 : stkOk 0x7f7effe0 0x7fff0000 s2.mem)
+    (hodd2 : (gpr s2 0).toNat % 2 = 1) :
+    ∃ s9, runN 7 s2 = some s9 ∧
+      s9.pc = pcOf 0x100000#64 0 ∧
+      s9.sp = sp0 - 0x20#64 ∧
+      imgOk s9.mem ∧
+      stkOk 0x7f7effe0 0x7fff0000 s9.mem ∧
+      (gpr s9 0).toNat % 2 = 1 := by
+  -- 2: mov x29, sp (add x29, sp, #0)
+  have hrw2 : s2.readU32 s2.pc = some 0x910003fd#32 := by rw [hpc2]; exact himg2 2 0x910003fd#32 rfl
+  have ha2 : s2.pc.toNat % 4 = 0 := by rw [hpc2]; exact pc_aligned (by decide) 2
+  have hdec2 : decode 0x910003fd#32 = some (.addSubImm .add .x 29#5 31#5 0x0#12 false) := by kernel_rfl
+  let s3 : State := advance (s2.writeGpr 29#5 .x (evalAddSub .add .x (s2.readGprSp 31#5 .x) ((0x0#12 : BitVec 12).setWidth 64)).1)
+  have hrun2 : runN 1 s2 = some s3 := one ((next1_word ha2 hrw2 hdec2).trans (by simp only [execInstr, evalAddSub, AddSubOp.setsFlags, Bool.false_eq_true, ite_false, writeGprSp_eq_writeGpr s2 29#5 (by decide)]; rfl))
+  have hpc3 : s3.pc = pcOf 0x100000#64 3 := by dsimp only [s3]; rw [advance_pc, writeGpr_pc, hpc2, pc_next]
+  have hsp3 : s3.sp = sp0 - 0x20#64 := by dsimp only [s3]; rw [advance_sp, writeGpr_sp, hsp2]
+  have himg3 : imgOk s3.mem := by dsimp only [s3]; rw [advance_mem, writeGpr_mem]; exact himg2
+  have hstk3 : stkOk 0x7f7effe0 0x7fff0000 s3.mem := by dsimp only [s3]; rw [advance_mem, writeGpr_mem]; exact hstk2
+  have hodd_3_0 : (gpr s3 0).toNat % 2 = 1 := by
+    dsimp only [s3]; rw [gpr_advance, writeGpr_other (rd := 29#5) .x (by decide) _]; exact hodd2
+  -- 3: mov w19, w0
+  have hrw3 : s3.readU32 s3.pc = some 0x2a0003f3#32 := by rw [hpc3]; exact himg3 3 0x2a0003f3#32 rfl
+  have ha3 : s3.pc.toNat % 4 = 0 := by rw [hpc3]; exact pc_aligned (by decide) 3
+  have hdec3 : decode 0x2a0003f3#32 = some (.logicReg .orr .w 19#5 Reg.zr 0#5 .lsl 0#6) := by kernel_rfl
+  let s4 : State := advance (s3.writeGpr 19#5 .w (s3.readGpr 0#5 .w))
+  have hrun3 : runN 1 s3 = some s4 := one ((next1_word ha3 hrw3 hdec3).trans (mov_reg_exec s3 _ .w 19#5 0#5))
+  have hpc4 : s4.pc = pcOf 0x100000#64 4 := by dsimp only [s4]; rw [advance_pc, writeGpr_pc, hpc3, pc_next]
+  have hsp4 : s4.sp = sp0 - 0x20#64 := by dsimp only [s4]; rw [advance_sp, writeGpr_sp, hsp3]
+  have himg4 : imgOk s4.mem := by dsimp only [s4]; rw [advance_mem, writeGpr_mem]; exact himg3
+  have hstk4 : stkOk 0x7f7effe0 0x7fff0000 s4.mem := by dsimp only [s4]; rw [advance_mem, writeGpr_mem]; exact hstk3
+  have hodd_4_19 : (gpr s4 19).toNat % 2 = 1 := by
+    dsimp only [s4]; rw [gpr_advance]
+    have hself := writeGpr_self (s := s3) (r := 19#5) .w (by decide) (s3.readGpr 0#5 .w)
+    change gpr (s3.writeGpr 19#5 .w (s3.readGpr 0#5 .w)) 19 = _ at hself
+    rw [hself]
+    exact maskWidth_odd (readGpr_odd .w (by decide) hodd_3_0)
+  -- 4: mov x0, x1
+  have hrw4 : s4.readU32 s4.pc = some 0xaa0103e0#32 := by rw [hpc4]; exact himg4 4 0xaa0103e0#32 rfl
+  have ha4 : s4.pc.toNat % 4 = 0 := by rw [hpc4]; exact pc_aligned (by decide) 4
+  have hdec4 : decode 0xaa0103e0#32 = some (.logicReg .orr .x 0#5 Reg.zr 1#5 .lsl 0#6) := by kernel_rfl
+  let s5 : State := advance (s4.writeGpr 0#5 .x (s4.readGpr 1#5 .x))
+  have hrun4 : runN 1 s4 = some s5 := one ((next1_word ha4 hrw4 hdec4).trans (mov_reg_exec s4 _ .x 0#5 1#5))
+  have hpc5 : s5.pc = pcOf 0x100000#64 5 := by dsimp only [s5]; rw [advance_pc, writeGpr_pc, hpc4, pc_next]
+  have hsp5 : s5.sp = sp0 - 0x20#64 := by dsimp only [s5]; rw [advance_sp, writeGpr_sp, hsp4]
+  have himg5 : imgOk s5.mem := by dsimp only [s5]; rw [advance_mem, writeGpr_mem]; exact himg4
+  have hstk5 : stkOk 0x7f7effe0 0x7fff0000 s5.mem := by dsimp only [s5]; rw [advance_mem, writeGpr_mem]; exact hstk4
+  have hodd_5_19 : (gpr s5 19).toNat % 2 = 1 := by
+    dsimp only [s5]; rw [gpr_advance, writeGpr_other (rd := 0#5) .x (by decide) _]; exact hodd_4_19
+  -- 5: cbz w19, +16 (not taken)
+  have hrw5 : s5.readU32 s5.pc = some 0x34000093#32 := by rw [hpc5]; exact himg5 5 0x34000093#32 rfl
+  have ha5 : s5.pc.toNat % 4 = 0 := by rw [hpc5]; exact pc_aligned (by decide) 5
+  have hdec5 : decode 0x34000093#32 = some (.cbz .w 19#5 0x4#19) := by kernel_rfl
+  let s6 : State := advance s5
+  have hnz5 : (s5.readGpr 19#5 .w == 0#64) = false := readGpr_ne_zero .w (by decide) hodd_5_19
+  have hrun5 : runN 1 s5 = some s6 := one ((next1_word ha5 hrw5 hdec5).trans (by simp only [execInstr, hnz5, Bool.false_eq_true, ite_false]; rfl))
+  have hpc6 : s6.pc = pcOf 0x100000#64 6 := by dsimp only [s6]; rw [advance_pc, hpc5, pc_next]
+  have hsp6 : s6.sp = sp0 - 0x20#64 := hsp5
+  have himg6 : imgOk s6.mem := himg5
+  have hstk6 : stkOk 0x7f7effe0 0x7fff0000 s6.mem := hstk5
+  have hodd_6_19 : (gpr s6 19).toNat % 2 = 1 := hodd_5_19
+  -- 6: add x1, x0, x0, lsl #1
+  have hrw6 : s6.readU32 s6.pc = some 0x8b000401#32 := by rw [hpc6]; exact himg6 6 0x8b000401#32 rfl
+  have ha6 : s6.pc.toNat % 4 = 0 := by rw [hpc6]; exact pc_aligned (by decide) 6
+  have hdec6 : decode 0x8b000401#32 = some (.addSubReg .add .x 1#5 0#5 0#5 .lsl 1#6) := by kernel_rfl
+  let s7 : State := advance (s6.writeGpr 1#5 .x (evalAddSub .add .x (s6.readGpr 0#5 .x) (applyShift .x .lsl (s6.readGpr 0#5 .x) 1)).1)
+  have hrun6 : runN 1 s6 = some s7 := one ((next1_word ha6 hrw6 hdec6).trans rfl)
+  have hpc7 : s7.pc = pcOf 0x100000#64 7 := by dsimp only [s7]; rw [advance_pc, writeGpr_pc, hpc6, pc_next]
+  have hsp7 : s7.sp = sp0 - 0x20#64 := by dsimp only [s7]; rw [advance_sp, writeGpr_sp, hsp6]
+  have himg7 : imgOk s7.mem := by dsimp only [s7]; rw [advance_mem, writeGpr_mem]; exact himg6
+  have hstk7 : stkOk 0x7f7effe0 0x7fff0000 s7.mem := by dsimp only [s7]; rw [advance_mem, writeGpr_mem]; exact hstk6
+  have hodd_7_19 : (gpr s7 19).toNat % 2 = 1 := by
+    dsimp only [s7]; rw [gpr_advance, writeGpr_other (rd := 1#5) .x (by decide) _]; exact hodd_6_19
+  -- 7: sub w0, w19, #2
+  have hrw7 : s7.readU32 s7.pc = some 0x51000a60#32 := by rw [hpc7]; exact himg7 7 0x51000a60#32 rfl
+  have ha7 : s7.pc.toNat % 4 = 0 := by rw [hpc7]; exact pc_aligned (by decide) 7
+  have hdec7 : decode 0x51000a60#32 = some (.addSubImm .sub .w 0#5 19#5 0x2#12 false) := by kernel_rfl
+  let s8 : State := advance (s7.writeGpr 0#5 .w (evalAddSub .sub .w (s7.readGprSp 19#5 .w) ((0x2#12 : BitVec 12).setWidth 64)).1)
+  have hrun7 : runN 1 s7 = some s8 := one ((next1_word ha7 hrw7 hdec7).trans (by simp only [execInstr, evalAddSub, AddSubOp.setsFlags, Bool.false_eq_true, ite_false, writeGprSp_eq_writeGpr s7 0#5 (by decide)]; rfl))
+  have hpc8 : s8.pc = pcOf 0x100000#64 8 := by dsimp only [s8]; rw [advance_pc, writeGpr_pc, hpc7, pc_next]
+  have hsp8 : s8.sp = sp0 - 0x20#64 := by dsimp only [s8]; rw [advance_sp, writeGpr_sp, hsp7]
+  have himg8 : imgOk s8.mem := by dsimp only [s8]; rw [advance_mem, writeGpr_mem]; exact himg7
+  have hstk8 : stkOk 0x7f7effe0 0x7fff0000 s8.mem := by dsimp only [s8]; rw [advance_mem, writeGpr_mem]; exact hstk7
+  have hodd_8_0 : (gpr s8 0).toNat % 2 = 1 := by
+    dsimp only [s8]; rw [gpr_advance]
+    have hself := writeGpr_self (s := s7) (r := 0#5) .w (by decide) (evalAddSub .sub .w (s7.readGprSp 19#5 .w) ((0x2#12 : BitVec 12).setWidth 64)).1
+    change gpr (s7.writeGpr 0#5 .w (evalAddSub .sub .w (s7.readGprSp 19#5 .w) ((0x2#12 : BitVec 12).setWidth 64)).1) 0 = _ at hself
+    rw [hself]
+    exact maskWidth_odd (sub_odd .w (s7.readGpr 19#5 .w) 0x2#64 (readGpr_odd .w (by decide) hodd_7_19) (by decide))
+  -- 8: bl -32
+  have hrw8 : s8.readU32 s8.pc = some 0x97fffff8#32 := by rw [hpc8]; exact himg8 8 0x97fffff8#32 rfl
+  have ha8 : s8.pc.toNat % 4 = 0 := by rw [hpc8]; exact pc_aligned (by decide) 8
+  have hdec8 : decode 0x97fffff8#32 = some (.bl 0x3fffff8#26) := by kernel_rfl
+  let s9 : State := (s8.writeGpr Reg.lr .x (s8.pc + 4#64)).setPc (s8.pc + ((0x3fffff8#26 : BitVec 26).signExtend 64 <<< 2))
+  have hrun8 : runN 1 s8 = some s9 := one ((next1_word ha8 hrw8 hdec8).trans rfl)
+  have hpc9 : s9.pc = pcOf 0x100000#64 0 := by dsimp only [s9]; rw [setPc_pc, hpc8]; decide
+  have hsp9 : s9.sp = sp0 - 0x20#64 := by dsimp only [s9]; rw [setPc_sp, writeGpr_sp, hsp8]
+  have himg9 : imgOk s9.mem := by dsimp only [s9]; rw [setPc_mem, writeGpr_mem]; exact himg8
+  have hstk9 : stkOk 0x7f7effe0 0x7fff0000 s9.mem := by dsimp only [s9]; rw [setPc_mem, writeGpr_mem]; exact hstk8
+  have hodd_9_0 : (gpr s9 0).toNat % 2 = 1 := by
+    dsimp only [s9]; rw [gpr_setPc, writeGpr_other (rd := Reg.lr) .x (by decide) _]; exact hodd_8_0
+  have hr2 : runN 2 s2 = some s4 := by rw [show 2 = 1 + 1 by omega, runN_add, hrun2]; exact hrun3
+  have hr3 : runN 3 s2 = some s5 := by rw [show 3 = 2 + 1 by omega, runN_add, hr2]; exact hrun4
+  have hr4 : runN 4 s2 = some s6 := by rw [show 4 = 3 + 1 by omega, runN_add, hr3]; exact hrun5
+  have hr5 : runN 5 s2 = some s7 := by rw [show 5 = 4 + 1 by omega, runN_add, hr4]; exact hrun6
+  have hr6 : runN 6 s2 = some s8 := by rw [show 6 = 5 + 1 by omega, runN_add, hr5]; exact hrun7
+  have hr7 : runN 7 s2 = some s9 := by rw [show 7 = 6 + 1 by omega, runN_add, hr6]; exact hrun8
+  exact ⟨s9, hr7, hpc9, hsp9, himg9, hstk9, hodd_9_0⟩
 
 private theorem step_iter (s0 : State)
     (hpc0 : s0.pc = pcOf 0x100000#64 0)
@@ -356,146 +627,14 @@ private theorem step_iter (s0 : State)
       imgOk s'.mem ∧
       stkOk 0x7f7effe0 0x7fff0000 s'.mem ∧
       (gpr s' 0).toNat % 2 = 1 := by
-  have hsp0 : s0.sp = s0.sp - 0x0#64 := by simp
-  have hrw0 : s0.readU32 s0.pc = some 0xa9be7bfd#32 := by rw [hpc0]; exact himg0 0 0xa9be7bfd#32 (by rfl)
-  have ha0 : s0.pc.toNat % 4 = 0 := by rw [hpc0]; exact pc_aligned (by decide) 0
-  have hdec0 : decode 0xa9be7bfd#32 = some (.stp .x 29#5 30#5 (.preIdx Reg.sp 0x7c#7)) := by kernel_rfl
-  have hspn0 : s0.sp.toNat = s0.sp.toNat - 0x0 := by rw [hsp0, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
-  have heff0 : s0.sp + (0x7c#7).signExtend 64 <<< 3 = s0.sp - 0x20#64 := by
-    have himm : (0x7c#7).signExtend 64 <<< 3 = BitVec.ofNat 64 (2 ^ 64 - 0x20) := by rfl
-    rw [himm, hsp0]; apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
-  have hal0 : isAligned s0.sp 16 = true := by unfold isAligned; rw [beq_iff_eq]; omega
-  have heva0 : evalPairAddr s0 .x (.preIdx Reg.sp 0x7c#7) = .ok (s0.sp - 0x20#64, some (Reg.sp, s0.sp - 0x20#64)) := by
-    rw [evalPairAddr_pre_sp s0 0x7c#7 hal0, heff0]
-  have hefn0 : (s0.sp - 0x20#64).toNat = s0.sp.toNat - 0x20 := by rw [BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
-  have hm1_0 : checkMapped s0 (s0.sp - 0x20#64) 8 = true := checkMapped_stkOk hstk0 _ 8 (by omega) (by omega) (by decide)
-  have hm2_0 : checkMapped s0 ((s0.sp - 0x20#64) + 8#64) 8 = true := checkMapped_stkOk hstk0 _ 8 (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by decide)
-  let s1 : State := advance (writeMem (writeMem (applyWb s0 (some (Reg.sp, s0.sp - 0x20#64))) .x (s0.sp - 0x20#64) (s0.readGpr 29#5 .x)) .x ((s0.sp - 0x20#64) + 8#64) (s0.readGpr 30#5 .x))
-  have hrun0 : runN 1 s0 = some s1 := one ((next1_word ha0 hrw0 hdec0).trans (stp_exec heva0 rfl rfl hm1_0 hm2_0 _))
-  have hpc1 : s1.pc = pcOf 0x100000#64 1 := by show s0.pc + 4#64 = _; rw [hpc0, pc_next]
-  have hsp1 : s1.sp = s0.sp - 0x20#64 := rfl
-  have himg1 : imgOk s1.mem := writeU64_imgOk hlo_ok (writeU64_imgOk hlo_ok himg0 (by omega) (by omega) _) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) _
-  have hstk1 : stkOk 0x7f7effe0 0x7fff0000 s1.mem := writeU64_stkOk (writeU64_stkOk hstk0 _ _) _ _
-  have hodd_1_0 : (gpr s1 0).toNat % 2 = 1 := hodd0
-  have hrw1 : s1.readU32 s1.pc = some 0xa9014ff4#32 := by rw [hpc1]; exact himg1 1 0xa9014ff4#32 (by rfl)
-  have ha1 : s1.pc.toNat % 4 = 0 := by rw [hpc1]; exact pc_aligned (by decide) 1
-  have hdec1 : decode 0xa9014ff4#32 = some (.stp .x 20#5 19#5 (.off Reg.sp 0x2#7)) := by kernel_rfl
-  have hspn1 : s1.sp.toNat = s0.sp.toNat - 0x20 := by rw [hsp1, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
-  have heff1 : s1.sp + (0x2#7).signExtend 64 <<< 3 = s0.sp - 0x10#64 := by
-    have himm : (0x2#7).signExtend 64 <<< 3 = 0x10#64 := by rfl
-    rw [himm, hsp1]; apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
-  have hal1 : isAligned s1.sp 16 = true := by unfold isAligned; rw [beq_iff_eq]; omega
-  have heva1 : evalPairAddr s1 .x (.off Reg.sp 0x2#7) = .ok (s0.sp - 0x10#64, none) := by
-    rw [evalPairAddr_off_sp s1 0x2#7 hal1, heff1]
-  have hefn1 : (s0.sp - 0x10#64).toNat = s0.sp.toNat - 0x10 := by rw [BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
-  have hm1_1 : checkMapped s1 (s0.sp - 0x10#64) 8 = true := checkMapped_stkOk hstk1 _ 8 (by omega) (by omega) (by decide)
-  have hm2_1 : checkMapped s1 ((s0.sp - 0x10#64) + 8#64) 8 = true := checkMapped_stkOk hstk1 _ 8 (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by decide)
-  let s2 : State := advance (writeMem (writeMem s1 .x (s0.sp - 0x10#64) (s1.readGpr 20#5 .x)) .x ((s0.sp - 0x10#64) + 8#64) (s1.readGpr 19#5 .x))
-  have hrun1 : runN 1 s1 = some s2 := one ((next1_word ha1 hrw1 hdec1).trans (stp_exec heva1 rfl rfl hm1_1 hm2_1 _))
-  have hpc2 : s2.pc = pcOf 0x100000#64 2 := by show s1.pc + 4#64 = _; rw [hpc1, pc_next]
-  have hsp2 : s2.sp = s0.sp - 0x20#64 := hsp1
-  have himg2 : imgOk s2.mem := writeU64_imgOk hlo_ok (writeU64_imgOk hlo_ok himg1 (by omega) (by omega) _) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) (by rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega) _
-  have hstk2 : stkOk 0x7f7effe0 0x7fff0000 s2.mem := writeU64_stkOk (writeU64_stkOk hstk1 _ _) _ _
-  have hodd_2_0 : (gpr s2 0).toNat % 2 = 1 := hodd_1_0
-  have hrw2 : s2.readU32 s2.pc = some 0x910003fd#32 := by rw [hpc2]; exact himg2 2 0x910003fd#32 (by rfl)
-  have ha2 : s2.pc.toNat % 4 = 0 := by rw [hpc2]; exact pc_aligned (by decide) 2
-  have hdec2 : decode 0x910003fd#32 = some (.addSubImm .add .x 29#5 31#5 0x0#12 false) := by kernel_rfl
-  let s3 : State := advance (s2.writeGprSp 29#5 .x (evalAddSub .add .x (s2.readGprSp 31#5 .x) (0x0#12 : BitVec 12).setWidth 64).1)
-  have hrun2 : runN 1 s2 = some s3 := one ((next1_word ha2 hrw2 hdec2).trans (by rfl))
-  have hpc3 : s3.pc = pcOf 0x100000#64 3 := by show s2.pc + 4#64 = _; rw [hpc2, pc_next]
-  have hsp3 : s3.sp = s0.sp - 0x20#64 := by
-    show (if (29#5 : Reg).toNat < 31 then _ else _).sp = _; rw [if_pos (by decide)]; exact hsp2
-  have himg3 : imgOk s3.mem := by show imgOk (if (29#5 : Reg).toNat < 31 then _ else _).mem; rw [if_pos (by decide)]; exact himg2
-  have hstk3 : stkOk 0x7f7effe0 0x7fff0000 s3.mem := by show stkOk _ _ (if (29#5 : Reg).toNat < 31 then _ else _).mem; rw [if_pos (by decide)]; exact hstk2
-  have hodd_3_0 : (gpr s3 0).toNat % 2 = 1 := by
-    have hge : gpr s3 0 = gpr s2 0 := by
-      show gpr (s2.writeGprSp 29#5 .x _) 0 = _
-      rw [show s2.writeGprSp 29#5 .x _ = s2.writeGpr 29#5 .x _ by unfold State.writeGprSp State.writeGpr; rw [if_pos (by decide), if_pos (by decide)]]
-      exact writeGpr_other .x (by decide) _
-    rw [hge]; exact hodd_2_0
-  have hrw3 : s3.readU32 s3.pc = some 0x2a0003f3#32 := by rw [hpc3]; exact himg3 3 0x2a0003f3#32 (by rfl)
-  have ha3 : s3.pc.toNat % 4 = 0 := by rw [hpc3]; exact pc_aligned (by decide) 3
-  have hdec3 : decode 0x2a0003f3#32 = some (.logicReg .orr .w 19#5 Reg.zr 0#5 .lsl 0#6) := by kernel_rfl
-  let s4 : State := advance (s3.writeGpr 19#5 .w (s3.readGpr 0#5 .w))
-  have hrun3 : runN 1 s3 = some s4 := one ((next1_word ha3 hrw3 hdec3).trans (mov_reg_exec s3 _ .w 19#5 0#5))
-  have hpc4 : s4.pc = pcOf 0x100000#64 4 := by show (s3.writeGpr 19#5 .w _).pc + 4#64 = _; rw [(by unfold State.writeGpr; rw [if_pos (by decide)] : (s3.writeGpr 19#5 .w _).pc = s3.pc), hpc3, pc_next]
-  have hsp4 : s4.sp = s0.sp - 0x20#64 := by show (s3.writeGpr 19#5 .w _).sp = _; unfold State.writeGpr; rw [if_pos (by decide)]; exact hsp3
-  have himg4 : imgOk s4.mem := by show imgOk (s3.writeGpr 19#5 .w _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact himg3
-  have hstk4 : stkOk 0x7f7effe0 0x7fff0000 s4.mem := by show stkOk _ _ (s3.writeGpr 19#5 .w _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact hstk3
-  have hodd_4_0 : (gpr s4 0).toNat % 2 = 1 := by rw [show gpr s4 0 = gpr s3 0 from writeGpr_other .w (by decide) _]; exact hodd_3_0
-  have hodd_4_19 : (gpr s4 19).toNat % 2 = 1 := by
-    have hge : gpr s4 19 = State.maskWidth .w (s3.readGpr 0#5 .w) := writeGpr_self .w (by decide) _
-    rw [hge]; have := readGpr_odd .w (by decide) hodd_3_0
-    simp only [State.maskWidth, BitVec.toNat_setWidth]; omega
-  have hrw4 : s4.readU32 s4.pc = some 0xaa0103e0#32 := by rw [hpc4]; exact himg4 4 0xaa0103e0#32 (by rfl)
-  have ha4 : s4.pc.toNat % 4 = 0 := by rw [hpc4]; exact pc_aligned (by decide) 4
-  have hdec4 : decode 0xaa0103e0#32 = some (.logicReg .orr .x 0#5 Reg.zr 1#5 .lsl 0#6) := by kernel_rfl
-  let s5 : State := advance (s4.writeGpr 0#5 .x (s4.readGpr 1#5 .x))
-  have hrun4 : runN 1 s4 = some s5 := one ((next1_word ha4 hrw4 hdec4).trans (mov_reg_exec s4 _ .x 0#5 1#5))
-  have hpc5 : s5.pc = pcOf 0x100000#64 5 := by show (s4.writeGpr 0#5 .x _).pc + 4#64 = _; rw [(by unfold State.writeGpr; rw [if_pos (by decide)] : (s4.writeGpr 0#5 .x _).pc = s4.pc), hpc4, pc_next]
-  have hsp5 : s5.sp = s0.sp - 0x20#64 := by show (s4.writeGpr 0#5 .x _).sp = _; unfold State.writeGpr; rw [if_pos (by decide)]; exact hsp4
-  have himg5 : imgOk s5.mem := by show imgOk (s4.writeGpr 0#5 .x _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact himg4
-  have hstk5 : stkOk 0x7f7effe0 0x7fff0000 s5.mem := by show stkOk _ _ (s4.writeGpr 0#5 .x _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact hstk4
-  have hodd_5_19 : (gpr s5 19).toNat % 2 = 1 := by rw [show gpr s5 19 = gpr s4 19 from writeGpr_other .x (by decide) _]; exact hodd_4_19
-  have hrw5 : s5.readU32 s5.pc = some 0x34000093#32 := by rw [hpc5]; exact himg5 5 0x34000093#32 (by rfl)
-  have ha5 : s5.pc.toNat % 4 = 0 := by rw [hpc5]; exact pc_aligned (by decide) 5
-  have hdec5 : decode 0x34000093#32 = some (.cbz .w 19#5 0x4#19) := by kernel_rfl
-  let s6 : State := advance s5
-  have hnz5 : (s5.readGpr 19#5 .w == 0#64) = false := readGpr_ne_zero .w (by decide) hodd_5_19
-  have hrun5 : runN 1 s5 = some s6 := one ((next1_word ha5 hrw5 hdec5).trans (by simp only [execInstr, hnz5, Bool.false_eq_true, ite_false]))
-  have hpc6 : s6.pc = pcOf 0x100000#64 6 := by show s5.pc + 4#64 = _; rw [hpc5, pc_next]
-  have hsp6 : s6.sp = s0.sp - 0x20#64 := hsp5
-  have himg6 : imgOk s6.mem := himg5
-  have hstk6 : stkOk 0x7f7effe0 0x7fff0000 s6.mem := hstk5
-  have hodd_6_19 : (gpr s6 19).toNat % 2 = 1 := hodd_5_19
-  have hrw6 : s6.readU32 s6.pc = some 0x8b000401#32 := by rw [hpc6]; exact himg6 6 0x8b000401#32 (by rfl)
-  have ha6 : s6.pc.toNat % 4 = 0 := by rw [hpc6]; exact pc_aligned (by decide) 6
-  have hdec6 : decode 0x8b000401#32 = some (.addSubReg .add .x 1#5 0#5 0#5 .lsl 1#6) := by kernel_rfl
-  let s7 : State := advance (s6.writeGpr 1#5 .x (evalAddSub .add .x (s6.readGpr 0#5 .x) (applyShift .x .lsl (s6.readGpr 0#5 .x) 1)).1)
-  have hrun6 : runN 1 s6 = some s7 := one ((next1_word ha6 hrw6 hdec6).trans (by rfl))
-  have hpc7 : s7.pc = pcOf 0x100000#64 7 := by show (s6.writeGpr 1#5 .x _).pc + 4#64 = _; rw [(by unfold State.writeGpr; rw [if_pos (by decide)] : (s6.writeGpr 1#5 .x _).pc = s6.pc), hpc6, pc_next]
-  have hsp7 : s7.sp = s0.sp - 0x20#64 := by show (s6.writeGpr 1#5 .x _).sp = _; unfold State.writeGpr; rw [if_pos (by decide)]; exact hsp6
-  have himg7 : imgOk s7.mem := by show imgOk (s6.writeGpr 1#5 .x _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact himg6
-  have hstk7 : stkOk 0x7f7effe0 0x7fff0000 s7.mem := by show stkOk _ _ (s6.writeGpr 1#5 .x _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact hstk6
-  have hodd_7_19 : (gpr s7 19).toNat % 2 = 1 := by rw [show gpr s7 19 = gpr s6 19 from writeGpr_other .x (by decide) _]; exact hodd_6_19
-  have hrw7 : s7.readU32 s7.pc = some 0x51000a60#32 := by rw [hpc7]; exact himg7 7 0x51000a60#32 (by rfl)
-  have ha7 : s7.pc.toNat % 4 = 0 := by rw [hpc7]; exact pc_aligned (by decide) 7
-  have hdec7 : decode 0x51000a60#32 = some (.addSubImm .sub .w 0#5 19#5 0x2#12 false) := by kernel_rfl
-  let s8 : State := advance (s7.writeGprSp 0#5 .w (evalAddSub .sub .w (s7.readGprSp 19#5 .w) (0x2#12 : BitVec 12).setWidth 64).1)
-  have hrun7 : runN 1 s7 = some s8 := one ((next1_word ha7 hrw7 hdec7).trans (by rfl))
-  have hpc8 : s8.pc = pcOf 0x100000#64 8 := by show s7.pc + 4#64 = _; rw [hpc7, pc_next]
-  have hsp8 : s8.sp = s0.sp - 0x20#64 := by
-    show (if (0#5 : Reg).toNat < 31 then _ else _).sp = _; rw [if_pos (by decide)]; exact hsp7
-  have himg8 : imgOk s8.mem := by show imgOk (if (0#5 : Reg).toNat < 31 then _ else _).mem; rw [if_pos (by decide)]; exact himg7
-  have hstk8 : stkOk 0x7f7effe0 0x7fff0000 s8.mem := by show stkOk _ _ (if (0#5 : Reg).toNat < 31 then _ else _).mem; rw [if_pos (by decide)]; exact hstk7
-  have hodd_8_0 : (gpr s8 0).toNat % 2 = 1 := by
-    have hge : gpr s8 0 = State.maskWidth .w (evalAddSub .sub .w (s7.readGpr 19#5 .w) 0x2#64).1 := by
-      show gpr (s7.writeGprSp 0#5 .w _) 0 = _
-      rw [show s7.writeGprSp 0#5 .w _ = s7.writeGpr 0#5 .w _ by unfold State.writeGprSp State.writeGpr; rw [if_pos (by decide), if_pos (by decide)]]
-      rw [writeGpr_self .w (by decide) _]; rfl
-    rw [hge]
-    have hbase := sub_odd .w (s7.readGpr 19#5 .w) 0x2#64 (readGpr_odd .w (by decide) hodd_7_19) (by decide)
-    simp only [State.maskWidth, BitVec.toNat_setWidth]; omega
-  have hrw8 : s8.readU32 s8.pc = some 0x97fffff8#32 := by rw [hpc8]; exact himg8 8 0x97fffff8#32 (by rfl)
-  have ha8 : s8.pc.toNat % 4 = 0 := by rw [hpc8]; exact pc_aligned (by decide) 8
-  have hdec8 : decode 0x97fffff8#32 = some (.bl 0x3fffff8#26) := by kernel_rfl
-  let s9 : State := (s8.writeGpr Reg.lr .x (s8.pc + 4#64)).setPc (s8.pc + ((0x3fffff8#26 : BitVec 26).signExtend 64 <<< 2))
-  have hrun8 : runN 1 s8 = some s9 := one ((next1_word ha8 hrw8 hdec8).trans rfl)
-  have hpc9 : s9.pc = pcOf 0x100000#64 0 := by show s8.pc + _ = _; rw [hpc8]; rfl
-  have hsp9 : s9.sp = s0.sp - 0x20#64 := by show (s8.writeGpr Reg.lr .x _).sp = _; unfold State.writeGpr; rw [if_pos (by decide)]; exact hsp8
-  have himg9 : imgOk s9.mem := by show imgOk (s8.writeGpr Reg.lr .x _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact himg8
-  have hstk9 : stkOk 0x7f7effe0 0x7fff0000 s9.mem := by show stkOk _ _ (s8.writeGpr Reg.lr .x _).mem; unfold State.writeGpr; rw [if_pos (by decide)]; exact hstk8
-  have hodd_9_0 : (gpr s9 0).toNat % 2 = 1 := by rw [show gpr s9 0 = gpr s8 0 from writeGpr_other .x (by decide) _]; exact hodd_8_0
-  have hrun_to_1 : runN 1 s0 = some s1 := hrun0
-  have hrun_to_2 : runN 2 s0 = some s2 := by rw [show 2 = 1 + 1 by omega, runN_add, hrun_to_1]; exact hrun1
-  have hrun_to_3 : runN 3 s0 = some s3 := by rw [show 3 = 2 + 1 by omega, runN_add, hrun_to_2]; exact hrun2
-  have hrun_to_4 : runN 4 s0 = some s4 := by rw [show 4 = 3 + 1 by omega, runN_add, hrun_to_3]; exact hrun3
-  have hrun_to_5 : runN 5 s0 = some s5 := by rw [show 5 = 4 + 1 by omega, runN_add, hrun_to_4]; exact hrun4
-  have hrun_to_6 : runN 6 s0 = some s6 := by rw [show 6 = 5 + 1 by omega, runN_add, hrun_to_5]; exact hrun5
-  have hrun_to_7 : runN 7 s0 = some s7 := by rw [show 7 = 6 + 1 by omega, runN_add, hrun_to_6]; exact hrun6
-  have hrun_to_8 : runN 8 s0 = some s8 := by rw [show 8 = 7 + 1 by omega, runN_add, hrun_to_7]; exact hrun7
-  have hrun_to_9 : runN 9 s0 = some s9 := by rw [show 9 = 8 + 1 by omega, runN_add, hrun_to_8]; exact hrun8
-  exact ⟨s9, hrun_to_9, hpc9, hsp9, himg9, hstk9, hodd_9_0⟩
+  obtain ⟨s1, hr1, hpc1, hsp1, himg1, hstk1, hodd1⟩ := step0_ok s0 hpc0 himg0 hstk0 hodd0 hsp16 hlo0 hhi0
+  obtain ⟨s2, hr2, hpc2, hsp2, himg2, hstk2, hodd2⟩ := step1_ok s1 s0.sp hpc1 hsp1 himg1 hstk1 hodd1 hsp16 hlo0 hhi0
+  obtain ⟨s9, hr9, hpc9, hsp9, himg9, hstk9, hodd9⟩ := step2_to_8_ok s2 s0.sp hpc2 hsp2 himg2 hstk2 hodd2
+  refine ⟨s9, ?_, hpc9, hsp9, himg9, hstk9, hodd9⟩
+  rw [show 9 = 1 + (1 + 7) by omega, runN_add, hr1]
+  dsimp only [Option.bind]
+  rw [runN_add, hr2]
+  exact hr9
 
 private theorem rec_iter (n : Nat) :
     ∀ (s : State),
@@ -533,7 +672,7 @@ theorem stack_witness : ∀ (s0 : State),
       s'.pc = 0x100000#64 := by
   intro s0 hpc hsp himg hstk hodd
   obtain ⟨s', hr, hpc', hsp'⟩ := rec_iter 262145 s0 (by rw [hpc]; rfl) himg hstk hodd (by rw [hsp]; decide) (by rw [hsp]; decide) (by rw [hsp]; decide)
-  exact ⟨s', hr, by rw [hsp', hsp]; rfl, hpc'⟩
+  exact ⟨s', hr, by rw [hsp', hsp]; decide, hpc'⟩
 
 end A64Safe.Ub.WitnessTest
 
