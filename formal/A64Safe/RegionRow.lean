@@ -461,6 +461,31 @@ def endText (x : Words) : String :=
   let l := x.w.regs.filterMap fun g => match g.s with | .upto k => some s!"a{g.j} ends where a{k} points, whole elements, fewer than 2^63 bytes" | _ => none
   if l.isEmpty then "" else "; " ++ "; ".intercalate l ++ " [assume len:ptrdiff]"
 
+def reqOfWish (w : Wish) (line : String) : Option Req :=
+  let r := w.r
+  if !r.odd.isEmpty then none else
+  let forms : List (Nat × ArgForm) := w.regs.filterMap fun g => match g.s with
+    | .upto k => some (g.j, .upto k)
+    | .cases k l => some (g.j, .cases k l)
+    | _ => none
+  if forms.isEmpty then none else
+  let args := r.args.zipIdx.map fun (a, i) =>
+    match w.regs.find? (·.j == i) with
+    | some g => match g.s with
+      | .lit n => { a with size := g.z, cnt := .lit n }
+      | .times k => { a with size := g.z, cnt := .arg k }
+      | .upto _ | .cases .. => { a with size := g.z, cnt := .none }
+    | none => a
+  some { r with args := args, forms := forms, line := line }
+
+def searchFallback (x : Words) (line : String) (more : List String) (fallback : List String) : List String × String :=
+  match (reqOfWish x.w line).bind fun r => OutRow.searchLink r [] false (some x.l.o.u.sig.depth) with
+  | some h =>
+    let r := x.w.r
+    let row := s!"{r.name}\t{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}"
+    (more ++ [row], lead ++ h.lean)
+  | none => (more ++ fallback, "")
+
 def regions (line : String) : List String × String :=
   let f := nameOf line
   let open_ (kind why : String) : String := s!"{f}\t\t{kind}\tunknown\t\t{why}"
@@ -470,21 +495,22 @@ def regions (line : String) : List String × String :=
     let r := x.w.r
     let far := r.strays.map fun pc => s!"{f}\t{All.hexAt (4 * pc)}\tcrosses\tunknown\t\t{Border.oddText}"
     let more := shiftRows r ++ far
-    if !r.strangers.isEmpty || x.l.o.free then (more ++ [open_ "outside" "a buffer whose length is an end pointer or a table of cases, in a function that calls something"], "") else
-    if !r.globs.isEmpty || !r.tabs.isEmpty then (more ++ [open_ "outside" "a buffer whose length is an end pointer or a table of cases, in a function that uses data of the program"], "") else
-    if !(x.l.blocks.all plainB) then (more ++ [open_ "outside" "a buffer whose length is an end pointer or a table of cases, beside an own array"], "") else
+    let fail (why : String) := searchFallback x line more [open_ "outside" why]
+    if !r.strangers.isEmpty || x.l.o.free then fail "a buffer whose length is an end pointer or a table of cases, in a function that calls something" else
+    if !r.globs.isEmpty || !r.tabs.isEmpty then fail "a buffer whose length is an end pointer or a table of cases, in a function that uses data of the program" else
+    if !(x.l.blocks.all plainB) then fail "a buffer whose length is an end pointer or a table of cases, beside an own array" else
     let ps := piecesOf x.w x.ws
     let whole (rims : Bool) (ps : List Piece) : Option (List (Piece × Lent.Plan × Cfg)) := ps.mapM fun q => (seek x.l x.ws x.l.blocks rims q).map fun (z, c) => ({ q with z := z }, c)
     match whole false ps <|> (brims x.w x.ws).findSome? (whole false) <|> whole true ps with
-    | none => (more ++ [open_ "outside" "no relation found that keeps the access inside"], "")
+    | none => fail "no relation found that keeps the access inside"
     | some qs =>
       match qs.mapM fun (q, c) => (certify x.l.o x.l.blocks x.ws r.edges q).map fun k => (q, c, k) with
-      | .error e => (more ++ [open_ "outside" "the accesses stay inside, the rest is open", open_ "end" e], "")
+      | .error e => searchFallback x line more [open_ "outside" "the accesses stay inside, the rest is open", open_ "end" e]
       | .ok ks =>
         match ks.find? fun (_, _, k) => !(k.term && k.left.isEmpty) with
-        | some (_, _, k) => (more ++ open_ "outside" "the accesses stay inside, the rest is open" :: All.rows f (.ok k), "")
+        | some (_, _, k) => searchFallback x line more (open_ "outside" "the accesses stay inside, the rest is open" :: All.rows f (.ok k))
         | none =>
-          if ks.any fun (_, _, k) => !k.asm.cross.isEmpty || !k.asm.near.isEmpty || !k.lost.isEmpty || !k.astray.isEmpty || !k.loan.isEmpty then (more ++ [open_ "outside" "an index into an own array, beside a buffer with an end pointer"], "") else
+          if ks.any fun (_, _, k) => !k.asm.cross.isEmpty || !k.asm.near.isEmpty || !k.lost.isEmpty || !k.astray.isEmpty || !k.loan.isEmpty then fail "an index into an own array, beside a buffer with an end pointer" else
           let ptrs := ", ".intercalate (x.w.regs.map fun g => s!"a{g.j}")
           (more ++ [s!"{f}\t\toutside\topen\t{f}.regions\tno access outside the buffers{once}; assumes of {ptrs}: mapped for the whole length, not past the end of the address space, apart from the function's frame and code{endText x}{cpuNote x.l}",
             s!"{f}\t\twhole\topen\t{f}.settled\tevery run ends, no division by 0, no smallest number divided by -1, every shift amount below its width, accesses to the own frame area stay inside and read only what was written, under the assumptions of the row outside{once}"],
