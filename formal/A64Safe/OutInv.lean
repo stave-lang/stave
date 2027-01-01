@@ -1061,6 +1061,10 @@ def guess (args : List Arg) (k : Nat) (ss : Array (Cx × Array Val)) : List Fact
           if g % ka != 0 then
             let d := low (zip x z fun a n => (g : Int) * n - (ka : Int) * a)
             if d ≥ 0 && d ≤ 8 then out := out ++ [.le ⟨one' a ka, d.toNat⟩ ⟨one' n g, 0⟩]
+      for g in mults do
+        if !sizes.contains g then
+          let d := low (zip x z fun a n => (g : Int) * n - a)
+          if d ≥ 0 && d ≤ 64 then out := out ++ [.le ⟨one' a, d.toNat⟩ ⟨one' n g, 0⟩]
     let lo := low x
     if lo ≥ 1 && lo ≤ 64 then out := out ++ [.le ⟨[], lo.toNat⟩ ⟨one' a, 0⟩]
     let hi := high x
