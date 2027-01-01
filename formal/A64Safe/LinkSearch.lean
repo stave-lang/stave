@@ -184,11 +184,77 @@ private def scalarChoices (hints : List Nat) : List Nat :=
 private def floatChoices : List (BitVec 64) :=
   [0#64, 0x3ff0000000000000#64, 0x4000000000000000#64, 0xbff0000000000000#64]
 
+private def patDesc (pat : Nat) (isText : Bool) : String :=
+  if isText then
+    match pat % 8 with
+    | 0 => "text 0x61"
+    | 1 => "text 0x39"
+    | 2 => "text 0x81"
+    | 3 => "text 0xff"
+    | 4 => "text -9.."
+    | 5 => "text ascii"
+    | 6 => "text 1/.."
+    | _ => "text 0x80"
+  else
+    match pat % 10 with
+    | 0 => "0x00"
+    | 1 => "0x41"
+    | 2 => "0x81"
+    | 3 => "0xff"
+    | 4 => "0x39"
+    | 5 => "ramp"
+    | 6 => "0x01/0x80"
+    | 7 => "mix"
+    | 8 => "0x80@4"
+    | _ => "0x80@8"
+
+private def insnAccess (u : State) : String :=
+  match u.readU32 u.pc with
+  | none => "fetch"
+  | some w =>
+    let wn := w.toNat
+    if (wn &&& 0x3a000000) == 0x28000000 then
+      let opc := (wn >>> 30) &&& 3
+      let isLoad := ((wn >>> 22) &&& 1) == 1
+      let isSimd := ((wn >>> 26) &&& 1) == 1
+      let elem := if isSimd then 4 <<< opc else if opc == 2 then 8 else 4
+      s!"{if isLoad then "load" else "store"} of {2 * elem} bytes"
+    else if (wn &&& 0x3a000000) == 0x38000000 then
+      let sz := (wn >>> 30) &&& 3
+      let isSimd := ((wn >>> 26) &&& 1) == 1
+      let opc := (wn >>> 22) &&& 3
+      let bytes := if isSimd && opc >= 2 then 16 else 1 <<< sz
+      let isLoad := if isSimd then (opc &&& 1) == 1 else opc != 0
+      s!"{if isLoad then "load" else "store"} of {bytes} bytes"
+    else if (wn &&& 0x3f000000) == 0x08000000 || (wn &&& 0x3b200c00) == 0x38200000 then
+      let sz := (wn >>> 30) &&& 3
+      s!"access of {1 <<< sz} bytes"
+    else
+      "access"
+
+private def addrDesc (addr : BitVec 64) (bufMeta : List (BitVec 64 × Nat × String)) : String :=
+  match bufMeta.find? fun (base, _, _) => addr.toNat ≥ base.toNat && addr.toNat < base.toNat + 0x100000 with
+  | some (base, _, label) => s!"{label} + {addr.toNat - base.toNat}"
+  | none =>
+    if addr.toNat < 4096 then s!"null + {addr.toNat}"
+    else hexBv addr.toNat 64
+
+private def faultDesc (u : State) (bufMeta : List (BitVec 64 × Nat × String)) : String :=
+  match A64Run.step u with
+  | .fault (.memUnmapped addr) _ => s!"{insnAccess u} at {addrDesc addr bufMeta}"
+  | .fault (.memAlign addr) _ => s!"unaligned {insnAccess u} at {addrDesc addr bufMeta}"
+  | .trap (.brk imm) _ => s!"brk #{imm.toNat}"
+  | .fault (.udf imm) _ => s!"udf #{imm.toNat}"
+  | .fault .spAlign _ => "unaligned sp"
+  | .fault .pcAlign _ => "unaligned pc"
+  | _ => "fault"
+
 private structure Trial where
   bufs : List (BitVec 64 × List (BitVec 8))
   regs : List (BitVec 64)
   floats : List (BitVec 64)
   detail : String
+  bufMeta : List (BitVec 64 × Nat × String) := []
   deriving Repr
 
 private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat → Bool)
@@ -206,7 +272,9 @@ private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat �
   let mut ptrAddr : Array (BitVec 64) := Array.replicate argc 0#64
   let mut ptrLen : Array Nat := Array.replicate argc 0
   let mut ptrNull : Array Bool := Array.replicate argc false
+  let mut ptrPat : Array String := Array.replicate argc ""
   let mut extraBufs : List (BitVec 64 × List (BitVec 8)) := []
+  let mut bufMeta : List (BitVec 64 × Nat × String) := []
   let mut nextBufIdx := 0
   let mut totalBytes := 0
   for (a, j) in spec.args.zipIdx do
@@ -249,7 +317,10 @@ private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat �
       else
         let addr := bufAddr nextBufIdx
         nextBufIdx := nextBufIdx + 1
-        let mut buf := fillBytes (if exactPat then pat else pat + j) nBytes a.text
+        let bufPat := if exactPat then pat else pat + j
+        let mut buf := fillBytes bufPat nBytes a.text
+        ptrPat := ptrPat.set! j (patDesc bufPat a.text)
+        bufMeta := bufMeta ++ [(addr, nBytes, s!"a{j}")]
         -- Populate struct pointer fields if present.
         if !a.fields.isEmpty then
           for fs in a.fields do
@@ -264,6 +335,7 @@ private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat �
             if totalBytes > maxTotalBytes then failure
             let fAddr := bufAddr nextBufIdx
             nextBufIdx := nextBufIdx + 1
+            bufMeta := bufMeta ++ [(fAddr, fBytes, s!"f{j}+{fs.off}")]
             if fBytes > 0 then
               extraBufs := extraBufs ++ [(fAddr, fillBytes (if exactPat then pat else pat + nextBufIdx) fBytes false)]
             buf := setBytesAt buf fs.off (leBytes64 fAddr)
@@ -292,6 +364,8 @@ private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat �
       regs := regs.set! loc addr
       if ptrNull[j]! then
         parts := parts ++ [s!"a{j} = null"]
+      else if ptrLen[j]! > 0 then
+        parts := parts ++ [s!"a{j} -> {ptrLen[j]!} bytes (fill {ptrPat[j]!})"]
       else
         parts := parts ++ [s!"a{j} -> {ptrLen[j]!} bytes"]
     else
@@ -303,7 +377,7 @@ private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat �
         let v := BitVec.ofNat 64 (vals[j]?.getD 0)
         regs := regs.set! loc v
         parts := parts ++ [s!"a{j} = {v.toNat}"]
-  return ⟨extraBufs, regs.toList, floats.toList, ", ".intercalate parts⟩
+  return ⟨extraBufs, regs.toList, floats.toList, ", ".intercalate parts, bufMeta⟩
 
 def insnArithKinds (w : BitVec 32) : List BadArith :=
   match decode w with
@@ -622,7 +696,7 @@ def search (spec : Spec) (linker : Linker) (isFault : FaultCheck) : Option Hit :
               | .trap (.brk _) _ | .fault (.udf _) _ => "brk"
               | _ => "outside"
             let thm := s!"theorem {spec.name}.leaves (u : Unsaid) : ∃ i t, i < {exactFuel} ∧ runN i ({spec.name}.start u) = some t ∧ t.pc = {hexBv u.pc.toNat 64} ∧ next1 t = none :=\n  A64Safe.stops_run {exactFuel} _ _ (by kernel_rfl)"
-            let detail := s!"stop in linked run with {tr.detail}"
+            let detail := s!"stop in linked run ({faultDesc u tr.bufMeta}) with {tr.detail}"
             return some ⟨u.pc, kind, detail, lk.render thm, lk.tags⟩
         else if let some callPc := nullCallPc? lk.fnCode prev u then
           let exactFuel := min fuel (steps + 1)
