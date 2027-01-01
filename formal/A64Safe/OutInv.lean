@@ -158,6 +158,7 @@ structure Mach where
   vague : Option Nat := none
   hard : Array (BitVec 64 × Nat) := #[]
   written : Std.HashMap UInt64 Prov := {}
+  stackWritten : Std.HashMap Nat Prov := {}
 
 def Mach.say (q : Mach) (e : Ev) : Mach :=
   if q.blocks.any fun (p, s) => s > 0 && (e.a - p).toNat + e.n ≤ s then q else { q with tr := q.tr.push e }
@@ -267,6 +268,9 @@ where known (i : Nat) : R (Nat × Nat × Bool) := do
   | _ => return (i, 1, false)
 
 def overlaps (a : BitVec 64) (k : Nat) (b : BitVec 64) (n : Nat) : Bool := !clear a k b n
+
+def dropStack (m : Std.HashMap Nat Prov) (off n : Nat) : Std.HashMap Nat Prov :=
+  m.fold (fun acc k pv => if overlaps (BitVec.ofNat 64 off) n (BitVec.ofNat 64 k) 8 then acc else acc.insert k pv) {}
 
 def junk (w : Width) : R Nat := do
   if w == .w && (← below 2) == 0 then return (← below (2 ^ 32)) * 2 ^ 32
@@ -378,7 +382,9 @@ def dealStep (hv : Bool) (pc up : Nat) (D : Deal) (vs : List Got) (pe : List Pro
       match w.1 with
       | .own _ o =>
         let z := q.z
-        q := { q with z := fun x => match l[(x - o).toNat]? with | some b => some b | none => z x }
+        q := { q with
+          z := fun x => match l[(x - o).toNat]? with | some b => some b | none => z x
+          stackWritten := dropStack q.stackWritten o.toNat l.size }
       | .val (.x a) =>
         q := { q with
           w := (List.range l.size).foldl (fun w i => w.insert (UInt64.ofNat (a + BitVec.ofNat 64 i).toNat) (UInt8.ofNat (l[i]!).toNat)) q.w
@@ -391,9 +397,12 @@ def dealStep (hv : Bool) (pc up : Nat) (D : Deal) (vs : List Got) (pe : List Pro
   let az (x : BitVec 64) : BitVec 8 := BitVec.ofNat 8 (mixH (UInt64.ofNat x.toNat) s >>> 9).toNat
   if ws.any fun w => match w with | (.own _ _, _, _) => true | _ => false then
     let z := q.z
-    q := { q with z := fun x => match ws.find? (ownHit x) with
-      | some (.own _ o, _, f) => if Nat.blt (x - o).toNat f then some (az (x + BitVec.ofNat 64 up)) else (z x).map fun _ => az (x + BitVec.ofNat 64 up)
-      | _ => z x }
+    let sw := ws.foldl (fun sw w => match w with | (.own _ o, k, _) => dropStack sw o.toNat k | _ => sw) q.stackWritten
+    q := { q with
+      z := fun x => match ws.find? (ownHit x) with
+        | some (.own _ o, _, f) => if Nat.blt (x - o).toNat f then some (az (x + BitVec.ofNat 64 up)) else (z x).map fun _ => az (x + BitVec.ofNat 64 up)
+        | _ => z x
+      stackWritten := sw }
   if !D.tidy then return (r, rp, { q with seed := s, w := {}, fields := #[], written := {} })
   for w in ws do
     if let (.val (.x a), k, _) := w then
@@ -479,13 +488,18 @@ def goBody (hv : Bool) (rw : Width) : Prog → Nat → Env → ProvEnv → Mach 
       | false, none => pure none
       | true, _ => pure (some (BitVec.ofNat w.bits (← anyVal w.bits q.near)))
     match v with
-    | some v => goBody hv rw k (n + 1) (ρ.set n (Val.mk w v)) (pe.set n .deep) q
+    | some v =>
+      let vp := if w == .x then (q.stackWritten.get? (off.ev ρ .x).toNat).getD .deep else .deep
+      goBody hv rw k (n + 1) (ρ.set n (Val.mk w v)) (pe.set n vp) q
     | none => return (.stuck (some ⟨false, off.ev ρ .x, bytesOf w⟩), q)
   | .store w size off v k, n, ρ, pe, q =>
+    let a := (off.ev ρ .x).toNat
+    let sw := dropStack q.stackWritten a (bytesOf w)
+    let sw := if w == .x then sw.insert a (provE pe v) else sw
     match hv, stW size q.z (off.ev ρ .x) w (v.ev ρ w) with
-    | false, some z => goBody hv rw k n ρ pe { q with z := z }
+    | false, some z => goBody hv rw k n ρ pe { q with z := z, stackWritten := sw }
     | false, none => return (.stuck (if size = 0 then none else some ⟨true, off.ev ρ .x, bytesOf w⟩), q)
-    | true, _ => goBody hv rw k n ρ pe q
+    | true, _ => goBody hv rw k n ρ pe { q with stackWritten := sw }
   | .loadN h off k, n, ρ, pe, q => do
     let v ← match hv, ldN q.z (off.ev ρ .x) h with
       | false, some v => pure (some v)
@@ -495,10 +509,11 @@ def goBody (hv : Bool) (rw : Width) : Prog → Nat → Env → ProvEnv → Mach 
     | some v => goBody hv rw k (n + 1) (ρ.set n (Val.mk .w v)) (pe.set n .deep) q
     | none => return (.stuck (some ⟨false, off.ev ρ .x, nBytes h⟩), q)
   | .storeN h size off v k, n, ρ, pe, q =>
+    let sw := dropStack q.stackWritten (off.ev ρ .x).toNat (nBytes h)
     match hv, stN size q.z (off.ev ρ .x) h (v.ev ρ .w) with
-    | false, some z => goBody hv rw k n ρ pe { q with z := z }
+    | false, some z => goBody hv rw k n ρ pe { q with z := z, stackWritten := sw }
     | false, none => return (.stuck (some ⟨true, off.ev ρ .x, nBytes h⟩), q)
-    | true, _ => goBody hv rw k n ρ pe q
+    | true, _ => goBody hv rw k n ρ pe { q with stackWritten := sw }
 
 def goBlk (hv : Bool) (rw : Width) (b : Blk) (as : List Val) (q : Mach) (ps : List Prov := []) : R (Exit1 × Mach) := do
   let (n, ρ, pe, q) ← goMoves hv b.moves as.length (envOf as) (provOf ps) q
@@ -943,7 +958,7 @@ def guess (args : List Arg) (k : Nat) (ss : Array (Cx × Array Val)) : List Fact
   let ns := (args.zipIdx.filter fun (a, _) => a.size == 0 && !a.fl).map (·.2)
   let cnts := (ends args).eraseDups
   let sizes := (1 :: args.map (·.size)).filter (· > 0) |>.eraseDups
-  let mults : List Nat := (sizes ++ [2, 4, 8]).eraseDups
+  let mults : List Nat := (sizes ++ [2, 4, 8, 16, 32, 64]).eraseDups
   let col (a : Atom) : Array Int := ss.map fun (c, as) => (a.val c as : Int)
   let cols := atoms.map fun a => (a, col a)
   let args' := ns.map fun j => (Atom.arg j, col (.arg j))
@@ -1024,7 +1039,7 @@ def guess (args : List Arg) (k : Nat) (ss : Array (Cx × Array Val)) : List Fact
     let lo := low z
     if lo ≥ 1 && lo ≤ 64 then out := out ++ [.le ⟨[], lo.toNat⟩ ⟨one' n, 0⟩]
     let gs := z.foldl (fun g v => Nat.gcd g (v - z[0]!).natAbs) 0
-    for m in [16, 8, 4, 2] do
+    for m in [64, 32, 16, 8, 4, 2] do
       if gs % m == 0 && gs != 0 then
         out := out ++ [.mod ⟨one' n, 0⟩ m ((z[0]!).toNat % m)]
         break
@@ -1066,9 +1081,9 @@ def guess (args : List Arg) (k : Nat) (ss : Array (Cx × Array Val)) : List Fact
     for (n, z) in ccols do
       for g in sizes do
         let d := low (zip x z fun a n => (g : Int) * n - a)
-        if d ≥ 0 && d ≤ 64 then out := out ++ [.le ⟨one' a, d.toNat⟩ ⟨one' n g, 0⟩]
+        if d ≥ 0 && d ≤ 256 then out := out ++ [.le ⟨one' a, d.toNat⟩ ⟨one' n g, 0⟩]
         let d := low (zip x z fun a n => a - (g : Int) * n)
-        if d ≥ 0 && d ≤ 64 then out := out ++ [.le ⟨one' n g, d.toNat⟩ ⟨one' a, 0⟩]
+        if d ≥ 0 && d ≤ 256 then out := out ++ [.le ⟨one' n g, d.toNat⟩ ⟨one' a, 0⟩]
         for ka in [2, 4, 8] do
           if g % ka != 0 then
             let d := low (zip x z fun a n => (g : Int) * n - (ka : Int) * a)
@@ -1076,14 +1091,14 @@ def guess (args : List Arg) (k : Nat) (ss : Array (Cx × Array Val)) : List Fact
       for g in mults do
         if !sizes.contains g then
           let d := low (zip x z fun a n => (g : Int) * n - a)
-          if d ≥ 0 && d ≤ 64 then out := out ++ [.le ⟨one' a, d.toNat⟩ ⟨one' n g, 0⟩]
+          if d ≥ 0 && d ≤ 256 then out := out ++ [.le ⟨one' a, d.toNat⟩ ⟨one' n g, 0⟩]
     let lo := low x
     if lo ≥ 1 && lo ≤ 64 then out := out ++ [.le ⟨[], lo.toNat⟩ ⟨one' a, 0⟩]
     let hi := high x
     let few := (ss.zip x).filterMap fun ((c, _), v) => if (cnts.all fun j => natOf (c.as[j]?.getD default) ≤ 10) then some v else none
     if hi ≤ 1024 && (cnts.isEmpty || few.any (· == hi)) then out := out ++ [.le ⟨one' a, 0⟩ ⟨[], hi.toNat⟩]
     let gs := x.foldl (fun g v => Nat.gcd g (v - x[0]!).natAbs) 0
-    for m in [16, 8, 4, 2] do
+    for m in [64, 32, 16, 8, 4, 2] do
       if gs % m == 0 && gs != 0 then
         out := out ++ [.mod ⟨one' a, 0⟩ m ((x[0]!).toNat % m)]
         break
@@ -1105,13 +1120,13 @@ def guess (args : List Arg) (k : Nat) (ss : Array (Cx × Array Val)) : List Fact
     for (b, y) in cols do
       if fixed.contains b && (match b with | .par _ => true | _ => false) && (allEq y).isNone then
         let d := low (zip x y fun a b => b - a)
-        if d ≥ 0 && d ≤ 64 then out := out ++ [.le ⟨one' a, d.toNat⟩ ⟨one' b, 0⟩]
+        if d ≥ 0 && d ≤ 256 then out := out ++ [.le ⟨one' a, d.toNat⟩ ⟨one' b, 0⟩]
   for (a, x) in free do
     for (b, y) in free do
       if a != b then
         let ds := zip x y fun a b => b - a
         let d := low ds
-        if d ≥ 0 && (d ≤ 64 || strides ds d) then out := out ++ [.le ⟨one' a, d.toNat⟩ ⟨one' b, 0⟩]
+        if d ≥ 0 && (d ≤ 256 || strides ds d) then out := out ++ [.le ⟨one' a, d.toNat⟩ ⟨one' b, 0⟩]
   for (a, x) in free do
     for (n, z) in args' do
       if !cnts.contains (match n with | .arg j => j | _ => 1000) then

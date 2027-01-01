@@ -231,8 +231,11 @@ class Facts(dwarf.Debug):
                 self.padded.add(section)
             spans[lo, z] = set()
             last = lo + z
-        if last != size:
+        tail = size - last
+        if tail < 0 or tail and (tail >= PAD or tail >= align or kind != NOBITS and any(elf.data(section, last, tail)) or elf.has_reloc_in(section, last, size)):
             return False
+        if tail and not flags & WRITE:
+            self.padded.add(section)
         for v, z, t, n in elf.sec_syms.get(section, ()):
             if z == 0 and n.startswith('$'):
                 continue
@@ -375,13 +378,23 @@ class Closure:
             raise Refused(f'{v.name}: a variable without a known place')
 
 
+CLONE = re.compile(r'^(.+?)(?:\.(?:isra|part|constprop)(?:\.\d+)?)+$')
+
+
 def fits(facts, section, start, size):
     rows, dies = facts.starts.get((section, start), []), facts.places.get((section, start), [])
-    if not rows or any('.' in n for n, _ in rows) or len(dies) != 1:
+    if not rows or len(dies) != 1:
         raise Refused('a function that the compiler made')
     d, path = dies[0], facts.position(section, start)[0]
     name = facts.get(d, 0x03)
-    if name not in {n for n, _ in rows}:
+    names = {n for n, _ in rows}
+    cloned = any('.' in n for n in names)
+    if cloned:
+        if not name or any(not (m := CLONE.fullmatch(n)) or m[1] != name for n in names if '.' in n):
+            raise Refused('a function that the compiler made')
+        if any('.' not in n and n != name for n in names):
+            raise Refused('a function with another name')
+    elif name not in names:
         raise Refused('a function with another name')
     if not facts.get(d, EXTERNAL) or all(b == LOCAL for _, b in rows):
         for k in facts.kids(d):
@@ -390,7 +403,7 @@ def fits(facts, section, start, size):
                 raise Refused('a function whose arguments may be known to the compiler')
     if not path or any(r[1] is not None and r[3] != path for r in facts.rows.get(section, ()) if start <= r[0] < start + size):
         raise Refused('code from another text')
-    return name, path, facts.get(d, DECL_FILE)
+    return name, path, facts.get(d, DECL_FILE), cloned
 
 
 def called(elf, section, start, size):
@@ -410,7 +423,7 @@ def find(elf, section, start, size):
     if facts.dead:
         return {}, ()
     try:
-        name, path, file = fits(facts, section, start, size)
+        name, path, file, cloned = fits(facts, section, start, size)
         text = facts.text_of(path)
         if text is None:
             return {}, ()
@@ -423,6 +436,8 @@ def find(elf, section, start, size):
             raise Refused('code of a function that the text does not name')
         if seen.lent and seen.even:
             raise Refused('two addresses that may be compared')
+        if cloned and sum(len(l) for l in seen.named.values()) != 1:
+            raise Refused('a clone that reads more than one static variable')
     except Refused as e:
         facts.why[section, start] = str(e)
         return {}, ()

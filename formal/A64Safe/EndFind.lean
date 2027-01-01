@@ -206,7 +206,7 @@ def lend (l : OLifted) (args : List OutRow.Arg) (globs : List Nat) : Option Cert
     let rs := rangesOf args globs
     let bs := l.blocks
     let q : Plan := { p := { ws := ws, B := B }, txt := textsOf args, far := writes }
-    if ((quests q bs (layOf ps)).map sizeQ).foldl (· + ·) 0 > 64 then none else
+    if ((quests q bs (layOf ps)).map sizeQ).foldl (· + ·) 0 > 256 then none else
     let one (cut : Nat) : Option (Plan × Cfg) :=
       rounds (seated false { q with p := { q.p with cut := cut } } bs ps rs) bs ps rs 3
     let got := match one 0 with

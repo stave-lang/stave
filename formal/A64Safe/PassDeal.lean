@@ -100,7 +100,12 @@ def Keys.span (K : Keys) : Tm → Tm → Option Size
 
 def Keys.back (K : Keys) (rw : Width) : Ret → Back
   | .num lo hi => match K.size hi with
-    | some s => if lo = hi then .is rw s else .upTo rw s
+    | some s =>
+      if lo = hi then .is rw s
+      else if lo = .lit 0 then .upTo rw s
+      else match K.size lo with
+        | some a => .between rw a s
+        | none => .upTo rw s
     | none => .any
   | .into p lo hi null => match rw, K.baseIx (nthP K.parts p).base, K.span lo hi with
     | .x, some k, some s => if p < K.parts.length then (if null = true then .inside k s else .into k s) else .any
@@ -1163,29 +1168,49 @@ theorem Made.said (hD : Made c rw D) (H : Handed (keysOf c) as vs gs m D G) {M' 
     cases hs : (keysOf c).size hi with
     | none => rfl
     | some s =>
-      rw [hs] at hb
-      have h2 := size_ok H.fit 0 hi hs (by dsimp only at hb; split at hb <;> exact hb)
+      simp only [hs] at hb ⊢
       have h3 : (zx rw r).toNat ≤ hi.val _ := h1.2
-      suffices h5 : r.toNat = (zx rw r).toNat by
-        dsimp only
-        by_cases hq : lo = hi
-        · rw [ite_eq_left hq]
-          show ((of64 rw R).toNat == s.ev m noMem (gots vs) 0) = true
-          rw [beq_iff_eq, h2, hr, h5]
-          exact Nat.le_antisymm h3 (hq ▸ h1.1)
-        · rw [ite_eq_right hq]
+      have h5 : r.toNat = (zx rw r).toNat := by
+        cases rw with
+        | w =>
+          have : (r.setWidth 64).toNat = r.toNat := by
+            have := r.isLt
+            rw [BitVec.toNat_setWidth]
+            exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le this (by decide))
+          exact this.symm
+        | x => rfl
+      by_cases hq : lo = hi
+      · rw [ite_eq_left hq] at hb ⊢
+        have h2 := size_ok H.fit 0 hi hs hb
+        show ((of64 rw R).toNat == s.ev m noMem (gots vs) 0) = true
+        rw [beq_iff_eq, h2, hr, h5]
+        exact Nat.le_antisymm h3 (hq ▸ h1.1)
+      · rw [ite_eq_right hq] at hb ⊢
+        by_cases h0 : lo = .lit 0
+        · rw [ite_eq_left h0] at hb ⊢
+          have h2 := size_ok H.fit 0 hi hs hb
           refine Nat.ble_eq_true_of_le ?_
           show (of64 rw R).toNat ≤ s.ev m noMem (gots vs) 0
           rw [h2, hr, h5]
           exact h3
-      cases rw with
-      | w =>
-        have : (r.setWidth 64).toNat = r.toNat := by
-          have := r.isLt
-          rw [BitVec.toNat_setWidth]
-          exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le this (by decide))
-        exact this.symm
-      | x => rfl
+        · rw [ite_eq_right h0] at hb ⊢
+          cases ha : (keysOf c).size lo with
+          | none =>
+            simp only [ha] at hb ⊢
+            have h2 := size_ok H.fit 0 hi hs hb
+            refine Nat.ble_eq_true_of_le ?_
+            show (of64 rw R).toNat ≤ s.ev m noMem (gots vs) 0
+            rw [h2, hr, h5]
+            exact h3
+          | some a =>
+            simp only [ha] at hb ⊢
+            have hb'' : (a.ok m noMem (gots vs) && s.ok m noMem (gots vs)) = true := hb
+            rw [Bool.and_eq_true] at hb''
+            have h2a := size_ok H.fit 0 lo ha hb''.1
+            have h2s := size_ok H.fit 0 hi hs hb''.2
+            show (Nat.ble (a.ev m noMem (gots vs) 0) (of64 rw R).toNat && Nat.ble (of64 rw R).toNat (s.ev m noMem (gots vs) 0)) = true
+            rw [h2a, h2s, hr, h5, Bool.and_eq_true]
+            exact ⟨Nat.ble_eq_true_of_le h1.1, Nat.ble_eq_true_of_le h3⟩
   | into p lo hi null =>
     unfold Keys.back at hb ⊢
     dsimp only at hb ⊢

@@ -140,7 +140,7 @@ def pieceOf (n : Nat) (as : List Given) (p : Span) : Option (List Piece) :=
     | .lit a, some L =>
       let o := offE e a
       let cs := cutL L
-      if p.when_ = .tt ∧ p.zero = false ∧ 0 < L ∧ L ≤ 1024 ∧ L ≤ z ∧ z < 2 ^ 64 ∧ total cs = L ∧ ebelow n o = true ∧ p.stop = false then
+      if p.when_ = .tt ∧ p.zero = false ∧ 0 < L ∧ L ≤ 4096 ∧ L ≤ z ∧ z < 2 ^ 64 ∧ total cs = L ∧ ebelow n o = true ∧ p.stop = false then
         some [⟨z, o, cs, L, !p.wr || !sureOn as L p.fill, p.wr⟩]
       else none
     | _, _ => none

@@ -299,8 +299,16 @@ theorem lowOk_ok {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) (as : List (Widt
 
 def noteOk (M : List Nat) (A : Abs) : Note → Bool
   | .div w b => decide (1 ≤ (ar M A b w fun r => decide (1 ≤ r.1)).1)
-  | .sdiv w a b => decide ((ae M A b w).r.2 < 2 ^ w.bits - 1) || decide ((ae M A a w).r.2 < 2 ^ (w.bits - 1)) ||
-      decide (2 ^ (w.bits - 1) < (ae M A a w).r.1)
+  | .sdiv w a b =>
+    let ra := ar M A a w fun r => decide (r.2 < 2 ^ (w.bits - 1)) || decide (2 ^ (w.bits - 1) < r.1)
+    let rb := ar M A b w fun r => decide (r.2 < 2 ^ w.bits - 1)
+    decide (rb.2 < 2 ^ w.bits - 1) || decide (ra.2 < 2 ^ (w.bits - 1)) || decide (2 ^ (w.bits - 1) < ra.1) ||
+      (match (ae M A a w).l with
+        | some L => decide (1 ≤ (bnd M A w ((L.sub (.num (2 ^ (w.bits - 1)))).norm w)).1)
+        | none => false) ||
+      (match (ae M A b w).l with
+        | some L => decide (1 ≤ (bnd M A w ((L.sub (.num (2 ^ w.bits - 1))).norm w)).1)
+        | none => false)
   | .shift w b => decide ((ar M A b w fun r => decide (r.2 < w.bits)).2 < w.bits)
   | .cross o lo hi => let r := ar M A o .x fun r => decide (lo ≤ r.1) && decide (r.2 < hi); decide (lo ≤ r.1) && decide (r.2 < hi)
   | .near o lo hi => let r := ar M A o .x fun r => decide (lo ≤ r.1) && decide (r.2 < hi); decide (lo ≤ r.1) && decide (r.2 < hi)
@@ -337,12 +345,30 @@ theorem noteOk_ok {M : List Nat} {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) 
     simp only [Note.ok, bne_iff_ne]
     omega
   | sdiv w a b =>
-    have h1 := (ae_on M h a w).2
-    have h2 := (ae_on M h b w).2.2
-    simp only [noteOk, Bool.or_eq_true, decide_eq_true_eq] at e
+    have ha := ar_has (M := M) h a w fun r => decide (r.2 < 2 ^ (w.bits - 1)) || decide (2 ^ (w.bits - 1) < r.1)
+    have hb := ar_has (M := M) h b w fun r => decide (r.2 < 2 ^ w.bits - 1)
+    have hne {x : E} {k : Nat} (hk : k < 2 ^ w.bits)
+        (hl : (match (ae M A x w).l with | some L => decide (1 ≤ (bnd M A w ((L.sub (.num k)).norm w)).1) | none => false) = true) :
+        (x.ev ρ w).toNat ≠ k := by
+      intro eq
+      split at hl
+      · rename_i L hL
+        rw [decide_eq_true_eq] at hl
+        have hb' := (bnd_has (M := M) (w := w) h ((L.sub (.num k)).norm w)).1
+        rw [nat_norm, Lin.val_sub, Lin.val_num, nat_sub, ← lin_nat (ae_on M h x w) L hL, nat_ofNat, eq,
+          Nat.mod_eq_of_lt hk, Nat.sub_add_cancel (Nat.le_of_lt hk), Nat.mod_self] at hb'
+        omega
+      · cases hl
+    unfold noteOk at e
+    dsimp only at e
+    simp only [Bool.or_eq_true, decide_eq_true_eq] at e
     simp only [Note.ok, Bool.not_eq_true', Bool.and_eq_false_iff, beq_eq_false_iff_ne]
-    have h3 := h1.1; have h4 := h1.2
-    omega
+    rcases e with (((e | e) | e) | e) | e
+    · exact .inr (by have := hb.2; omega)
+    · exact .inl (by have := ha.2; omega)
+    · exact .inl (by have := ha.1; omega)
+    · exact .inl (hne (Nat.pow_lt_pow_right (by decide) (by cases w <;> decide)) e)
+    · exact .inr (hne (Nat.sub_lt (Nat.two_pow_pos _) (by decide)) e)
   | shift w b =>
     have := (ar_has (M := M) h b w fun r => decide (r.2 < w.bits)).2
     rw [noteOk, decide_eq_true_eq] at e
@@ -573,7 +599,7 @@ def go (c : Cfg) (src : Rank) : Abs → Nat → Q → Bool
   | A, n, .loadN pc h size o k =>
     let r := landingN c.M A o h size
     ((decide (r.2 + nBytes h ≤ size) || has c .wild pc) &&
-      (has c .raw pc || decide (size < r.1 + nBytes h) || (decide (size < 2 ^ 20) && filled c.M A (r.1, min r.2 (size - nBytes h)) (nBytes h)))) &&
+      (has c .raw pc || decide (size < r.1 + nBytes h) || (decide (size < 2 ^ 20) && filled c.M A (r.1, min r.2 (size - nBytes h)) (nBytes h)) || reach c.M A o r (nBytes h))) &&
       go c src (A.push n .w (smallE h)) (n + 1) k
   | A, n, .storeN pc h size o _ k =>
     (decide ((landingN c.M A o h size).2 + nBytes h ≤ size) || has c .wild pc) && ebelow n o && go c src (A.writeB c.M (nBytes h) size o) n k
@@ -965,9 +991,15 @@ theorem go_ok {rw : Width} (hC : CallsOk c C) (q : Q) : ∀ (A : Abs) (n : Nat) 
       split
       · rename_i h2
         have h2 : @BitVec.toNat 64 (o.ev ρ .x) + nBytes hf ≤ size := h2
-        rcases e2 with (e2 | e2) | e2
+        rcases e2 with ((e2 | e2) | e2) | e2
         · exact e2
         · omega
+        rotate_left
+        · exfalso
+          obtain ⟨v, h⟩ := ldN_some (m := m) (o := o.ev ρ .x) (h := hf) fun i hi => by
+            refine Eq.mpr (congrArg (fun x => (m x).isSome = true) (at_off (o.ev ρ .x) i)) ?_
+            exact reach_ok hg.here e2 h1 (Nat.le_add_right _ _) (Nat.add_lt_add_left hi _)
+          rw [hv] at h; cases h
         · exfalso
           obtain ⟨v, h⟩ := ldN_some (m := m) (o := o.ev ρ .x) (h := hf) fun i hi => by
             refine Eq.mpr (congrArg (fun x => (m x).isSome = true) (at_off (o.ev ρ .x) i)) ?_

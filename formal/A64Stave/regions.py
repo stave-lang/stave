@@ -5,7 +5,7 @@ WORD = {'f32': 'd', 'bool': 'w'}
 NOTED = {'out', 'overlap'}
 RANGED = {'end', 'end_of', 'cases'}
 BASE = {'ptr', 'type', 'align'}
-COUNTS = {'u32', 'u64'}
+COUNTS = {'u8', 'u16', 'u32', 'u64'}
 OPS = {'==': lambda a, b: a == b, '!=': lambda a, b: a != b, '<': lambda a, b: a < b, '<=': lambda a, b: a <= b, '>': lambda a, b: a > b, '>=': lambda a, b: a >= b}
 TOP = 2 ** 32
 

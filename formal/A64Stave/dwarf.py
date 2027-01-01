@@ -74,7 +74,7 @@ class Debug:
             name = elf.section(i)
             if name.startswith('.debug_') and s[1] != 8 and name not in self.sections:
                 self.sections[name] = self.load(i, s)
-        self.functions, self.rows, self.trouble, self.frames = {}, {}, '', {}
+        self.functions, self.rows, self.trouble, self.frames, self.aligns = {}, {}, '', {}, {}
         self.inlined, self.values, self.known, self.sums, self.folders, self.texts = {}, {}, {t[0] for t in elf.syms if t[0]}, {}, set(), {}
         if '.debug_info' in self.sections:
             try:
@@ -253,7 +253,43 @@ class Debug:
             if where and isinstance(d.get(0x12), int):
                 for at in range(where[1], where[1] + d[0x12], 4):
                     self.inlined[where[0], at] = d[0x59]
+        self._collect_aligns()
         del self.dies
+
+    def _align(self, at, deep=0):
+        for _ in range(32):
+            d = self.dies.get(at)
+            if d is None or deep > 8:
+                return 1
+            a = d.get(0x88)
+            if isinstance(a, int) and not isinstance(a, bool) and a > 0:
+                return a
+            if d['tag'] in (POINTER, REFERENCE, RVALUE):
+                return 8
+            if d['tag'] in (BASE, ENUM):
+                n = self.get(d, SIZE)
+                return n if n in (1, 2, 4, 8, 16) else 1
+            if d['tag'] in (STRUCT, UNION):
+                kids = [self.dies[k] for k in d['kids'] if k in self.dies and self.dies[k]['tag'] == 0x0d]
+                n = max((self._align(k.get(TYPE), deep + 1) for k in kids), default=1)
+                size = self.get(d, SIZE)
+                return n if (
+                    isinstance(size, int) and not isinstance(size, bool) and size % n == 0
+                    and all(isinstance(k.get(0x38, 0), int) and not isinstance(k.get(0x38, 0), bool)
+                            and k.get(0x38, 0) % self._align(k.get(TYPE), deep + 1) == 0 for k in kids)
+                ) else 1
+            at = d.get(TYPE)
+        return 1
+
+    def _collect_aligns(self):
+        # Preserve struct, union, and typedef alignments before dropping self.dies.
+        said = {}
+        for at, d in self.dies.items():
+            if d['tag'] in (STRUCT, UNION, 0x16) and (d['tag'] == 0x16 or d['kids']):
+                name = self.get(d, NAME)
+                if name:
+                    said.setdefault(name, set()).add(self._align(at))
+        self.aligns = {name: min(vals) for name, vals in said.items() if vals}
 
     def get(self, d, a):
         seen = 0

@@ -151,7 +151,7 @@ def gaps (c : Cfg) : Abs → Nat → Q → List Nat
     let r := landingN c.M A o h size
     let n' := nBytes h
     (if r.2 + n' ≤ size then [] else [code .wild pc]) ++
-      (if size < r.1 + n' || (decide (size < 2 ^ 20) && filled c.M A (r.1, min r.2 (size - n')) n') then [] else [code .raw pc]) ++
+      (if size < r.1 + n' || (decide (size < 2 ^ 20) && filled c.M A (r.1, min r.2 (size - n')) n') || reach c.M A o r n' then [] else [code .raw pc]) ++
       gaps c (A.push n .w (smallE h)) (n + 1) k
   | A, n, .storeN pc h size o _ k =>
     let r := landingN c.M A o h size

@@ -41,8 +41,6 @@ class Shapes:
         t = self.args[k]
         if t not in ('u32', 'i32', 'u64', 'i64', 'u8', 'u16'):
             raise Odd('signature with a length argument that is no integer')
-        if t in ('u8', 'u16'):
-            raise Odd('signature with a narrow length argument')
         return 's' if t[0] == 'i' else ''
 
     def length(self, t):
@@ -117,6 +115,10 @@ class Shapes:
             return objects.KIND[t]
         if isinstance(t, str) and t in WORD:
             return WORD[t]
+        if isinstance(t, dict) and 'fn' in t:
+            if t.get('null'):
+                return 'x'
+            raise Odd('signature with a non-null function pointer')
         if not isinstance(t, dict) or 'ptr' not in t:
             raise Odd('signature with a type that is not read')
         only(t)
