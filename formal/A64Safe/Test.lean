@@ -35,6 +35,8 @@ import A64Safe.VarTest
 import A64Safe.OutArithTest
 import A64Safe.LinkSearchTest
 import A64Safe.PassCleanTest
+import A64Safe.CleanInvTest
+import A64Safe.UbWitnessTest
 
 set_option autoImplicit false
 set_option maxRecDepth 100000
