@@ -94,7 +94,9 @@ row_holds "fn store_by_field w 1 p8*2+8:p4*4 0 f9400408 b9000d1f d65f03c0"
 
 #guard says "fn store_past_field w 1 p8*2+8:p4*4 0 f9400408 b900111f d65f03c0" "store of 4 bytes"
 
-row_open "fn field_overwritten w 1 p8*2+8:p4*4 0 f900041f f9400408 b9000d1f d65f03c0"
+row_holds "fn field_overwritten w 1 p8*2+8:p4*4 0 f900041f f9400408 b9000d1f d65f03c0"
+#guard says "fn field_overwritten w 1 p8*2+8:p4*4 0 f900041f f9400408 b9000d1f d65f03c0" "field_overwritten.leaves"
+#guard !says "fn field_overwritten w 1 p8*2+8:p4*4 0 f900041f f9400408 b9000d1f d65f03c0" "field_overwritten.outside"
 
 def picks : String := "fn picks x 2 x w 0 %page:8:0 %addlo:8:8:0 12000021 f8615901 d61f0020 $16 #0:0:0 =0:f,g:.rodata"
 

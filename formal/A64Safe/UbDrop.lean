@@ -458,4 +458,330 @@ theorem floats_used {c : Cfg} {inv : List (Nat × St × FB)} {fuel : Nat} (hc : 
         exact ⟨w, d, u, k, z', hr, by unfold convDst; rw [w5], (fp_at h hf im h1).trans hu, hz⟩
       · cases h4
 
+def dropGprB (rd : Reg) (b : FB) : FB := { b with f := { b.f with nz := b.f.nz.filter (· != rd) } }
+
+def dropVecB (rt : Reg) (b : FB) : FB :=
+  { f := b.f.drop rt
+    pr := match b.pr with | some (n, m, p) => if n == rt || m == rt then none else some (n, m, p) | none => none
+    gt := b.gt.filter fun q => q.1 != rt && q.2.1 != rt
+    df := b.df.filter fun q => q.1 != rt && q.2.1 != rt && q.2.2.1 != rt
+    sg := match b.sg with | some (n, p) => if n == rt then none else some (n, p) | none => none }
+
+def fldrVal (fc : List (Nat × BitVec 64)) (c : Cfg) (A : St) (rn : Reg) (k : Nat) : Option (BitVec 64) :=
+  if lowA c.al A rn k == atR (symR k) then (fc.find? (·.1 == k)).map (·.2) else none
+
+def nextFC (fc : List (Nat × BitVec 64)) (c : Cfg) (i : Nat) (A : St) (q : Nat × St) (b : FB) : FB :=
+  match c.code[i]? with
+  | some (.word w) => stepB A c.code.length i q.1 w b
+  | some (.page rd _) | some (.adrAt rd _) => dropGprB rd b
+  | some (.addLo rd _ _) => if rd == 31#5 then b else dropGprB rd b
+  | some (.memLo .fldr rt rn k) =>
+    let b' := dropVecB rt b
+    match fldrVal fc c A rn k with
+    | some v => { b' with f := { b'.f with vals := (rt, .f64, v) :: b'.f.vals } }
+    | none => b'
+  | _ => {}
+
+def FConstsOk (W : World) (fc : List (Nat × BitVec 64)) : Prop :=
+  ∀ k v, (k, v) ∈ fc → readMem { W.s0 with mem := W.img } .x (W.data k) = some v
+
+theorem pair_same {b : FB} {s t : State} (h : PairOk b s) (hv : t.vregs = s.vregs) (hg : t.gprs = s.gprs) (hf : t.nzcv = s.nzcv) : PairOk b t := by
+  have e (p : FpPrec) (r : Reg) : rdF t p r = rdF s p r := rd_same (by rw [hv]) p
+  exact ⟨fit_same h.f hv hg hf, fun n m p k => by rw [e, e, hf]; exact h.pr n m p k, fun n m p k => by rw [e, e]; exact h.gt n m p k, fun d n m p k => by rw [e, e, e]; exact h.df d n m p k, fun d p k => by rw [e, hf]; exact h.sg d p k⟩
+
+theorem drop_gpr_ok {b : FB} {s t : State} {rd : Reg} (h : PairOk b s) (hv : t.vregs = s.vregs) (hf : t.nzcv = s.nzcv) (hg : ∀ r : Fin 31, r.val ≠ rd.toNat → t.gprs r = s.gprs r) :
+    PairOk (dropGprB rd b) t := by
+  have e (p : FpPrec) (r : Reg) : rdF t p r = rdF s p r := rd_same (by rw [hv]) p
+  refine ⟨⟨fun r p v m => (e p r).trans (h.f.vals r p v m), fun r p lo hi m => by rw [e]; exact h.f.rng r p lo hi m, fun r p k m => by rw [e, hf]; exact h.f.cmp r p k m, fun r p z lo hi m => by rw [e]; exact h.f.abs r p z lo hi m, fun r m => ?_⟩,
+    fun n m p k => by rw [e, e, hf]; exact h.pr n m p k, fun n m p k => by rw [e, e]; exact h.gt n m p k, fun d n m p k => by rw [e, e, e]; exact h.df d n m p k, fun d p k => by rw [e, hf]; exact h.sg d p k⟩
+  obtain ⟨m1, m2⟩ := List.mem_filter.mp m
+  have hne : r.toNat ≠ rd.toNat := fun eq => by simp [BitVec.eq_of_toNat_eq eq] at m2
+  have gr : gpr t r.toNat = gpr s r.toNat := by
+    unfold gpr
+    split
+    · next hl => exact hg ⟨r.toNat, hl⟩ hne
+    · rfl
+  rw [gr]
+  exact h.f.nz r m1
+
+theorem drop_vec_ok {b : FB} {s t : State} {rt : Reg} (h : PairOk b s) (hg : t.gprs = s.gprs) (hf : t.nzcv = s.nzcv) (hv : ∀ r : Fin 32, r.val ≠ rt.toNat → t.vregs r = s.vregs r) :
+    PairOk (dropVecB rt b) t := by
+  have e {r : Reg} (hr : r ≠ rt) (p : FpPrec) : rdF t p r = rdF s p r := rd_same (hv ⟨r.toNat, r.isLt⟩ fun eq => hr (BitVec.eq_of_toNat_eq eq)) p
+  have gr (r : Nat) : gpr t r = gpr s r := gpr_same hg r
+  refine ⟨⟨fun r p v m => ?_, fun r p lo hi m => ?_, fun r p k m => ?_, fun r p z lo hi m => ?_, fun r m => by rw [gr]; exact h.f.nz r m⟩, ?_, ?_, ?_, ?_⟩
+  · obtain ⟨m1, m2⟩ := List.mem_filter.mp m
+    rw [e (by simpa using m2)]
+    exact h.f.vals r p v m1
+  · obtain ⟨m1, m2⟩ := List.mem_filter.mp m
+    rw [e (by simpa using m2)]
+    exact h.f.rng r p lo hi m1
+  · cases hc : b.f.cmp with
+    | none => simp [dropVecB, FA.drop, hc] at m
+    | some q =>
+      obtain ⟨r', p', k'⟩ := q
+      simp [dropVecB, FA.drop, hc] at m
+      obtain ⟨hn, rfl, rfl, rfl⟩ := m
+      rw [e (by simpa using hn), hf]
+      exact h.f.cmp _ _ _ hc
+  · obtain ⟨m1, m2⟩ := List.mem_filter.mp m
+    rw [e (by simpa using m2)]
+    exact h.f.abs r p z lo hi m1
+  · intro n m p k
+    cases hp : b.pr with
+    | none => simp [dropVecB, hp] at k
+    | some q =>
+      obtain ⟨n', m', p'⟩ := q
+      simp [dropVecB, hp] at k
+      obtain ⟨⟨h1, h2⟩, rfl, rfl, rfl⟩ := k
+      rw [e (by simpa using h1), e (by simpa using h2), hf]
+      exact h.pr _ _ _ hp
+  · intro n m p k
+    obtain ⟨m1, m2⟩ := List.mem_filter.mp k
+    rw [Bool.and_eq_true] at m2
+    rw [e (by simpa using m2.1), e (by simpa using m2.2)]
+    exact h.gt _ _ _ m1
+  · intro d n m p k
+    obtain ⟨m1, m2⟩ := List.mem_filter.mp k
+    rw [Bool.and_eq_true, Bool.and_eq_true] at m2
+    rw [e (by simpa using m2.1.1), e (by simpa using m2.1.2), e (by simpa using m2.2)]
+    exact h.df _ _ _ _ m1
+  · intro d p k
+    cases hs : b.sg with
+    | none => simp [dropVecB, hs] at k
+    | some q =>
+      obtain ⟨d', p'⟩ := q
+      simp [dropVecB, hs] at k
+      obtain ⟨h1, rfl, rfl⟩ := k
+      rw [e (by simpa using h1), hf]
+      exact h.sg _ _ hs
+
+theorem fit_sim_c {fc : List (Nat × BitVec 64)} {c : Cfg} {W : World} (h : Starts c W) (hfc : FConstsOk W fc) (hlen : c.code.length < 4294967296) (chk : Nat → St → FB → Bool) :
+    Sim c W W.s0 (fun _ u _ => u) ({} : FB) (nextFC fc c) leB chk PairOk where
+  rel0 := pair_none _
+  le _ _ _ h1 h2 := le_b h1 h2
+  step := by
+    intro t u i A l p a g hg hp hA hn hpl hq hm hB hc hr
+    have e := ghost_id hg
+    subst e
+    have hg := ghost_goes hg
+    have hl := next_len hn
+    have hs := List.getElem?_eq_getElem hl
+    have hat := h.placed _ _ hs
+    have im := goes_img h hg
+    have rd {w : BitVec 32} (h1 : wordAt W.img (pcOf W.base i) = some w) : g.readU32 g.pc = some w := by rw [hp]; exact word_loaded h1 im
+    have ha : g.pc.toNat % 4 = 0 := by rw [hp]; exact pc_aligned h.align _
+    have go_step (hnc : isCall (c.code[i]'hl) = false) (hne : isExit (c.code[i]'hl) = false) : next1 g = some u := by
+      obtain ⟨i', sl, e1, e2, _, e3⟩ := hm
+      have hij := pcOf_inj (List.getElem?_eq_some_iff.mp e2).1 hl hlen (e1.symm.trans hp)
+      subst hij
+      rw [hs] at e2
+      cases e2
+      rcases e3 with ⟨_, _, e3⟩ | ⟨e3, _⟩
+      · exact e3
+      · rw [hnc] at e3; cases e3
+    unfold nextFC
+    rw [hs]
+    cases hw : c.code[i]'hl with
+    | word w =>
+      rw [hw] at hat
+      simp only []
+      have hr4 := rd hat
+      obtain ⟨i', sl, e1, e2, _, e3⟩ := hm
+      have hij := pcOf_inj (List.getElem?_eq_some_iff.mp e2).1 hl hlen (e1.symm.trans hp)
+      subst hij
+      rw [hs, hw] at e2
+      cases e2
+      rcases e3 with ⟨_, _, e3⟩ | ⟨e3, _⟩
+      · exact step_b h.ok.num hlen hl hr hA hp hq ha hr4 e3
+      · have : stepB A c.code.length i' p.1 w a = {} := by
+          unfold isCall at e3
+          simp only [] at e3
+          unfold stepB stepF pairF moreF subF pickF dfF keptF sgF effU effOf
+          cases hd : decode w with
+          | none => rw [hd] at e3; cases e3
+          | some j => rw [hd] at e3; cases j <;> first | rfl | cases e3
+        rw [this]
+        exact pair_none u
+    | page r k =>
+      rw [hw] at hat
+      simp only []
+      obtain ⟨w, imm, h1, h2, _⟩ := hat
+      have ht := word_took ha (rd h1) h2 (go_step (by rw [hw]; rfl) (by rw [hw]; rfl)) (fun _ _ => mem_unmod) rfl
+      subst ht
+      refine drop_gpr_ok hr (by unfold advance State.writeGpr; split <;> rfl) (by unfold advance State.writeGpr; split <;> rfl) fun q hq => ?_
+      show (g.writeGpr r .x _).gprs q = g.gprs q
+      unfold State.writeGpr
+      split
+      · show (if q.val = r.toNat then _ else _) = _; rw [ite_eq_right hq]
+      · rfl
+    | adrAt r k =>
+      rw [hw] at hat
+      simp only []
+      obtain ⟨w, imm, h1, h2, _⟩ := hat
+      have ht := word_took ha (rd h1) h2 (go_step (by rw [hw]; rfl) (by rw [hw]; rfl)) (fun _ _ => mem_unmod) rfl
+      subst ht
+      refine drop_gpr_ok hr (by unfold advance State.writeGpr; split <;> rfl) (by unfold advance State.writeGpr; split <;> rfl) fun q hq => ?_
+      show (g.writeGpr r .x _).gprs q = g.gprs q
+      unfold State.writeGpr
+      split
+      · show (if q.val = r.toNat then _ else _) = _; rw [ite_eq_right hq]
+      · rfl
+    | gotLo _ _ _ _ => exact pair_none u
+    | addLo r rn k =>
+      rw [hw] at hat
+      simp only []
+      obtain ⟨w, imm, h1, h2, _⟩ := hat
+      have ht := word_took ha (rd h1) h2 (go_step (by rw [hw]; rfl) (by rw [hw]; rfl)) (fun _ _ => mem_unmod) rfl
+      subst ht
+      simp only [AddSubOp.setsFlags, Bool.false_eq_true, ite_false]
+      split
+      · next he =>
+        have hsp : r = 31#5 := by simpa using he
+        subst hsp
+        refine pair_same hr rfl (by simp [advance, State.writeGprSp, State.setPc]) rfl
+      · next he =>
+        refine drop_gpr_ok hr (by unfold advance State.writeGprSp; (repeat' split) <;> rfl) (by unfold advance State.writeGprSp; (repeat' split) <;> rfl) fun q hq => ?_
+        show (g.writeGprSp r .x _).gprs q = g.gprs q
+        unfold State.writeGprSp
+        dsimp only []
+        split
+        · show (if q.val = r.toNat then _ else _) = _; rw [ite_eq_right hq]
+        · rfl
+    | memLo op rt rn k =>
+      cases op with
+      | fldr =>
+        rw [hw] at hat
+        simp only []
+        obtain ⟨w, imm, h1, h2, h3, h4⟩ := hat
+        have hn1 := go_step (by rw [hw]; rfl) (by rw [hw]; rfl)
+        rw [next1_none ha (rd h1) h2 (by simp [h3])] at hn1
+        unfold execX at hn1
+        rw [h3] at hn1
+        unfold execDM at hn1
+        simp only [] at hn1
+        cases he : evalAddr g .x (.unsignedOff rn imm) with
+        | error _ => rw [he] at hn1; cases hn1
+        | ok p =>
+          rw [he] at hn1
+          simp only [Option.map_eq_some_iff] at hn1
+          obtain ⟨v, hv, rfl⟩ := hn1
+          have hwb : p.2 = none := by
+            unfold evalAddr at he
+            simp only [] at he
+            split at he
+            · cases he
+            · next bv hb =>
+              split at hb
+              · cases hb
+              · cases hb; cases he; rfl
+          rw [hwb]
+          have hbase : PairOk (dropVecB rt a) (advance (putD g rt v)) :=
+            drop_vec_ok hr rfl rfl fun q hq => by
+              show (if q.val = rt.toNat then _ else g.vregs q) = g.vregs q
+              rw [ite_eq_right hq]
+          cases hfv : fldrVal fc c A rn k with
+          | none => exact hbase
+          | some cv =>
+            refine ⟨⟨fun r pr val m => ?_, hbase.f.rng, hbase.f.cmp, hbase.f.abs, hbase.f.nz⟩, hbase.pr, hbase.gt, hbase.df, hbase.sg⟩
+            rcases List.mem_cons.mp m with m | m
+            · cases m
+              unfold fldrVal at hfv
+              split at hfv
+              · next heq =>
+                obtain ⟨⟨k', cv'⟩, kf, rfl⟩ := Option.map_eq_some_iff.mp hfv
+                have hkeq : k' = k := by simpa using List.find?_some kf
+                subst hkeq
+                have haddr : p.1 = W.data k' := by
+                  unfold evalAddr at he
+                  simp only [] at he
+                  split at he
+                  · cases he
+                  · next bv hb =>
+                    split at hb
+                    · cases hb
+                    · cases hb; cases he
+                      have a0 := lowA_ok h.ok hA rn k'
+                      rw [beq_iff_eq.mp heq] at a0
+                      obtain ⟨o, b1, b2, _, b3⟩ := a0
+                      have b1 : 0 ≤ o := b1
+                      have b2 : o ≤ 0 := b2
+                      have r0 : rootsOf W.data W.s0 (symR k') = (W.data k').toNat := root_sym _ _ _
+                      have b3 : (2 ^ 64 : Int) ∣ rootsOf W.data W.s0 (symR k') + o - (g.readGprSp rn .x + (W.data k' &&& 0xfff#64)).toNat := b3
+                      rw [r0] at b3
+                      have c1 := (W.data k').isLt
+                      have c2 := (g.readGprSp rn .x + (W.data k' &&& 0xfff#64)).isLt
+                      show g.readGprSp rn .x + (imm.setWidth 64 <<< MemWidth.x.scale) = W.data k'
+                      rw [show MemWidth.x.scale = 3 from rfl, h4]
+                      apply BitVec.eq_of_toNat_eq
+                      omega
+                have hmem := hfc k' cv' (List.mem_of_find?_eq_some kf)
+                have hsame : readMem g .x (W.data k') = some cv' := by
+                  have u32_mono {s1 s2 : State} (hm : ∀ a b, s1.mem a = some b → s2.mem a = some b) {ad : BitVec 64} {w : BitVec 32} (hw : s1.readU32 ad = some w) : s2.readU32 ad = some w := by
+                    unfold State.readU32 at hw ⊢
+                    simp only [bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hw ⊢
+                    obtain ⟨b0, h0, b1, h1, b2, h2, b3, h3, rfl⟩ := hw
+                    exact ⟨b0, hm _ _ h0, b1, hm _ _ h1, b2, hm _ _ h2, b3, hm _ _ h3, rfl⟩
+                  unfold readMem State.readU64 at hmem ⊢
+                  simp only [bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at hmem ⊢
+                  obtain ⟨lo, hlo, hi, hhi, rfl⟩ := hmem
+                  exact ⟨lo, u32_mono im hlo, hi, u32_mono im hhi, rfl⟩
+                rw [haddr] at hv
+                have hv' : v = cv' := by rw [hsame] at hv; exact Option.some.inj hv.symm
+                rw [hv']
+                show BitVec.extractLsb' 0 64 (if rt.toNat = rt.toNat then BitVec.zeroExtend 128 cv' else _) &&& FpPrec.f64.widthMask = cv'
+                rw [ite_eq_left rfl, show FpPrec.f64.widthMask = BitVec.allOnes 64 by rfl, BitVec.and_allOnes]
+                apply BitVec.eq_of_getLsbD_eq
+                intro j hj
+                simp [hj]
+              · cases hfv
+            · exact hbase.f.vals r pr val m
+      | ldr _ _ _ | str _ _ | fstr => exact pair_none u
+    | call k => exact pair_none u
+    | tail k => exact pair_none u
+    | tls hi r rn k => exact pair_none u
+    | tabLo r rn k mw rel ents => exact pair_none u
+    | loadD rt rn k => exact pair_none u
+    | loadQ rt rn k => exact pair_none u
+    | litAt op rt k => exact pair_none u
+
+theorem floats_used_c {fc : List (Nat × BitVec 64)} {c : Cfg} {inv : List (Nat × St × FB)} {fuel : Nat} (hc : checkG c ({} : FB) inv (fitChkU c) (nextFC fc c) leB fuel = true) {W : World} (h : Starts c W)
+    (hfc : FConstsOk W fc) {t : State} (hg : Goes c W t) : misfit t = false ∨ Unread t := by
+  have hlen : c.code.length < 4294967296 := by
+    unfold checkG at hc
+    rw [Bool.and_eq_true, Bool.and_eq_true] at hc
+    exact (of_decide_eq_true hc.1.1).1
+  obtain ⟨g, hgg⟩ := goes_ghost W.s0 (fun _ u _ => u) hg
+  have he := ghost_id hgg
+  rw [he] at hgg
+  obtain ⟨i, A, a, f, l, h1, _, h3, h4, h5, _⟩ := track (fit_sim_c h hfc hlen (fitChkU c)) hc h hgg
+  unfold fitChkU at h4
+  rw [Bool.or_eq_true] at h4
+  rcases h4 with h4 | h4
+  · exact Or.inl (fit_here h hg h1 h3 h4 h5)
+  · cases hm : misfit t with
+    | false => exact Or.inl rfl
+    | true =>
+      refine Or.inr ?_
+      have im := goes_img h hg
+      split at h4
+      · next z p d n hf =>
+        obtain ⟨w, w1, w2, w3, w4, w5⟩ := fpw_word hf
+        have hr : t.readU32 t.pc = some w := by rw [h1]; exact word_loaded (h.placed _ _ w1) im
+        obtain ⟨u, hu, ho⟩ := fp_only (decodeFp_sve w5) t
+        unfold misfit at hm
+        rw [hr] at hm
+        simp only [w5, Bool.and_eq_true] at hm
+        obtain ⟨k, z', hz⟩ := drop_ok h h4 h3.f h1 im hm.2 ho
+        exact ⟨w, d, u, k, z', hr, by unfold convDst; rw [w5], (fp_at h hf im h1).trans hu, hz⟩
+      · next z p d n hf =>
+        obtain ⟨w, w1, w2, w3, w4, w5⟩ := fpw_word hf
+        have hr : t.readU32 t.pc = some w := by rw [h1]; exact word_loaded (h.placed _ _ w1) im
+        obtain ⟨u, hu, ho⟩ := fp_only (decodeFp_sve w5) t
+        unfold misfit at hm
+        rw [hr] at hm
+        simp only [w5, Bool.and_eq_true] at hm
+        obtain ⟨k, z', hz⟩ := drop_ok h h4 h3.f h1 im hm.2 ho
+        exact ⟨w, d, u, k, z', hr, by unfold convDst; rw [w5], (fp_at h hf im h1).trans hu, hz⟩
+      · cases h4
+
 end A64Safe.Ub

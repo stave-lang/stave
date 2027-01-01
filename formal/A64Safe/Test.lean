@@ -33,6 +33,8 @@ import A64Safe.LendTest
 import A64Safe.PlaceTest
 import A64Safe.VarTest
 import A64Safe.OutArithTest
+import A64Safe.LinkSearchTest
+import A64Safe.PassCleanTest
 
 set_option autoImplicit false
 set_option maxRecDepth 100000

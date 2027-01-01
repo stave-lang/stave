@@ -5,6 +5,7 @@ import extra, objects, outside, reads, regions, safety, verdict
 
 TOOL = 'a64pass'
 BOTH = {'outside', 'whole'}
+WITNESS = {'outside', 'contract', 'div0', 'min_div', 'shift', 'null'}
 SURE = re.compile(r'(?m)^def (old_\w+)\.sure(\d+) :')
 SWORN = re.compile(r'\b(old_\w+)\.(?:sworn|vouched)(\d+)\b')
 CALL = re.compile(r'\bcall at \+(\d+): ')
@@ -331,7 +332,8 @@ def settle(a, program, who, table, tool, library, run_lean):
     near = {n: below(calls, n) for n in lines}
     with ThreadPoolExecutor(a.jobs) as pool:
         said = list(pool.map(lambda l: job.one(l, near) if any(n in l for n in names) else ([], [], {}), work))
-    rows, broken = [t for l, *_ in said for t in l if t[0] in names], [w for _, l, _ in said for w in l]
+    open_set = set(extra.open_names(table))
+    rows, broken = [t for l, *_ in said for t in l if t[0] in names or t[0] in open_set and t[2] in WITNESS and t[3] == 'input' and (t[4] or a.no_lean)], [w for _, l, _ in said for w in l]
     kinds = {}
     for t in rows:
         if t[3] == 'proved' and t[4]:
@@ -341,4 +343,4 @@ def settle(a, program, who, table, tool, library, run_lean):
     keep = [t for t in table if not (t[0] in done and verdict.settles(t) and t[3] != 'input')]
     of = reasons(program, calls, {n: tuple(t) for *_, l in said for n, t in l.items()})
     tell = [[n, '', verdict.OWN, 'hint', '', why] for n in names if n not in done and (why := of(n))]
-    return keep + [t for t in rows if t[0] in done or t[2] == 'contract' and t[3] in ('input', 'unknown') or t[2] == 'outside' and t[3] == 'input' and (t[4] or a.no_lean)] + tell, broken
+    return keep + [t for t in rows if t[0] in done or t[2] == 'contract' and t[3] in ('input', 'unknown') or t[2] in WITNESS and t[3] == 'input' and (t[4] or a.no_lean)] + tell, broken

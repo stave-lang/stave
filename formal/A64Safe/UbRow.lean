@@ -399,6 +399,45 @@ def headsF (c : Cfg) (inv : List (Nat × St)) : List (Nat × St × FB) := Id.run
       cur := nxt
   return none
 
+def fconstsOf (r : Req) : List (Nat × BitVec 64) :=
+  r.syms.filterMap fun y =>
+    if y.wr then none
+    else match y.bytes with
+    | none => none
+    | some bs =>
+      let s := bs.drop y.off
+      match s with
+      | b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: _ =>
+        let v := b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat + 256 * (b4.toNat + 256 * (b5.toNat + 256 * (b6.toNat + 256 * b7.toNat))))))
+        if r.code.any fun sl => match sl with | .memLo .fldr _ _ k => k == y.k | _ => false then some (y.k, BitVec.ofNat 64 v) else none
+      | _ => none
+
+def headsFC (fc : List (Nat × BitVec 64)) (c : Cfg) (inv : List (Nat × St)) : List (Nat × St × FB) := Id.run do
+  let none := inv.map fun (h, A) => (h, A, ({} : FB))
+  let mut cur : List (Nat × FB) := []
+  for _ in List.range 6 do
+    match gatherFC fc c inv 6000 ((false, 0, entrySt c, {}) :: inv.filterMap fun (h, A) => (cur.lookup h).map fun a => (true, h, A, a)) [] with
+    | .none => return none
+    | .some acc =>
+      let nxt := inv.filterMap fun (h, _) => match cur.lookup h, acc.lookup h with
+        | .some a, .some b => some (h, if leB b a then a else joinF a b)
+        | .some a, .none => some (h, a)
+        | .none, .some b => some (h, b)
+        | .none, .none => Option.none
+      if nxt == cur then return inv.map fun (h, A) => (h, A, (cur.lookup h).getD {})
+      cur := nxt
+  return none
+where
+  gatherFC (fc : List (Nat × BitVec 64)) (c : Cfg) (inv : List (Nat × St)) (n : Nat) (work : List (Bool × Nat × St × FB)) (acc : List (Nat × FB)) : Option (List (Nat × FB)) :=
+    match n, work with
+    | _, [] => some acc
+    | 0, _ => none
+    | n + 1, (first, i, A, a) :: rest =>
+      if !first && inv.any (·.1 == i) then gatherFC fc c inv n rest (if acc.any (·.1 == i) then acc.map fun q => if q.1 == i then (i, joinF q.2 a) else q else (i, a) :: acc)
+      else match c.next i A with
+        | none => none
+        | some l => gatherFC fc c inv n (l.map (fun p => (false, p.1, p.2, nextFC fc c i A p a)) ++ rest) acc
+
 partial def handed (r : Req) (c : Cfg) (mk : List (Nat × Maker)) : Bool :=
   let bad (i : Nat) (A : St) (a : HA) : Bool := match (c.code[i]?).bind (calleeOf r) with
     | some cal => !(cal.name == "free" || cal.name == "realloc" || cal.name == "memset") && (if cal.name == "memcpy" || cal.name == "memmove" then [1] else List.range 8).any fun q => a.1.any fun b => (at_ A.x q).root == symR b.k && !b.full
@@ -588,7 +627,8 @@ def proofPart (r0 : Req) (group : List Req) (sp : Option (Nat × List (Nat × Na
       ths := ths ++ s!"theorem {n}.float_int {hyp} : isConv t = false := {use "no_conv" " rfl"}\n" ++ ax "float_int" ++ "\n"
       rows := rows ++ [rowT r "" "float_int" "proved" s!"{n}.float_int" s!"no conversion of a floating point number to an integer{assume common}"]
     | some (_, i) =>
-      let inv := headsF rd.c rd.fix.inv
+      let fc := fconstsOf r
+      let inv := if fc.isEmpty then headsF rd.c rd.fix.inv else headsFC fc rd.c rd.fix.inv
       let fuel := 6000
       let table := s!"def {n}.floats : List (Nat × Ub.St × FB) :=\n  {list (fun (h, A, a) => s!"({h}, {stT A}, {factT a})") inv}\n\n"
       if sp.isNone && !flat && checkG rd.c ({} : FB) inv (fitChk rd.c) (nextF rd.c) leB fuel then
@@ -596,6 +636,10 @@ def proofPart (r0 : Req) (group : List Req) (sp : Option (Nat × List (Nat × Na
         rows := rows ++ [rowT r "" "float_int" "proved" s!"{n}.float_int" s!"every floating point number that is converted fits the integer{assume common}"]
       else if sp.isNone && !flat && checkG rd.c ({} : FB) inv (fitChkU rd.c) (nextF rd.c) leB fuel then
         fits := table ++ s!"theorem {n}.fitWalk : checkG {n}.cfg (\{} : FB) {n}.floats (fitChkU {n}.cfg) (nextF {n}.cfg) leB {fuel} = true := by kernel_rfl\n\ntheorem {n}.float_int {hyp} : misfit t = false ∨ Unread t := floats_used {n}.fitWalk h hg\n" ++ ax "float_int" ++ "\n"
+        rows := rows ++ [rowT r "" "float_int" "proved" s!"{n}.float_int" s!"the result of a conversion that does not fit is thrown away before anything depends on it{assume common}"]
+      else if sp.isNone && !flat && !fc.isEmpty && checkG rd.c ({} : FB) inv (fitChkU rd.c) (nextFC fc rd.c) leB fuel then
+        let fct := list (fun (k, v) => s!"({k}, 0x{String.ofList (Nat.toDigits 16 v.toNat)}#64)") fc
+        fits := table ++ s!"def {n}.fconsts : List (Nat × BitVec 64) := {fct}\n\ntheorem {n}.fitWalk : checkG {n}.cfg (\{} : FB) {n}.floats (fitChkU {n}.cfg) (nextFC {n}.fconsts {n}.cfg) leB {fuel} = true := by kernel_rfl\n\ntheorem {n}.float_int {hyp} (hfc : FConstsOk W {n}.fconsts) : misfit t = false ∨ Unread t := floats_used_c {n}.fitWalk h hfc hg\n" ++ ax "float_int" ++ "\n"
         rows := rows ++ [rowT r "" "float_int" "proved" s!"{n}.float_int" s!"the result of a conversion that does not fit is thrown away before anything depends on it{assume common}"]
       else rows := rows ++ [rowT r (hexN (4 * i)) "float_int" "unknown" "" "the range of the converted number is not known"]
     match livePlan r rd.c seen (lost rd.c fixes (· == .sp)) with
