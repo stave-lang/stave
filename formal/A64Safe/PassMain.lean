@@ -96,9 +96,12 @@ def witnessRow (name : String) (row : String) (extra : List String) : String :=
   match row.splitOn "\t" with
   | [f, pc, kind, _, _, why] =>
     let clean := (((why.replace "; seen in a run of the model with invented answers of the callee, no theorem" "").replace "; seen in a run of the model with an answer that the contract of the own callee allows, no theorem" "").replace "; seen in a run of the model, no theorem" "").replace "; the run needs a value that the model leaves open, so it decides nothing" ""
-    let k := if kind == "contract" || kind == "outside" then kind else "outside"
+    let k := if ["outside", "contract", "div0", "min_div", "shift", "null"].contains kind then kind else "outside"
     "\t".intercalate [f, pc, k, "input", name ++ ".leaves", stripOwnAssumes clean extra]
   | _ => row
+
+def searchRow (r : Req) (h : A64Safe.LinkSearch.Hit) : String :=
+  "\t".intercalate [r.name, hx (h.pc - 0x10000#64).toNat, h.kind, "input", r.name ++ ".leaves", h.detail ++ searchTags r h.tags]
 
 def step (wide : List String) (done : List Done) (r : Req) (allReqs : List Req := []) : Done × Option String × Bool :=
   let look (n : String) : Option Done := done.find? fun d => d.name == keyOf n
@@ -110,15 +113,28 @@ def step (wide : List String) (done : List Done) (r : Req) (allReqs : List Req :
     ({ name := r.name, deal := none, why := why, globs := [], depth := 0, text := "", deps := [], assumes := [], rows := if vague then rows.map unsure else rows }, none, more)
   let page (t : String) : String := (if (t.splitOn "A64Safe.Region.").length > 1 then "import A64Safe.Veil\n" else "") ++
     (if (t.splitOn "A64Safe.Pass.gets_mixed ").length > 1 then "import A64Safe.PassMix\n" else "") ++ paper t
-  if !r.forms.isEmpty && (onlyNull r).isSome && ready.isEmpty then fail "a pointer that may be null" else
+  if !r.forms.isEmpty && (onlyNull r).isSome && ready.isEmpty then
+    match searchLink r' allReqs true with
+    | some h =>
+      ({ name := r.name, deal := none, why := "a pointer that may be null", globs := [], depth := 0, text := "", deps := [], assumes := [], rows := [searchRow r' h] }, some (paper h.lean), false)
+    | none => fail "a pointer that may be null"
+  else
   match planO (askOf r' []) with
-  | .error e => fail s!"not lifted: {e.text}"
+  | .error e =>
+    match searchLink r' allReqs true with
+    | some h =>
+      ({ name := r.name, deal := none, why := s!"not lifted: {e.text}", globs := [], depth := 0, text := "", deps := [], assumes := [], rows := [searchRow r' h] }, some (paper h.lean), false)
+    | none => fail s!"not lifted: {e.text}"
   | .ok l =>
     if !r.forms.isEmpty && (onlyNull r).isNone then
       match rangedSrc r l with
       | some (D, fullText, assumes) =>
         ({ name := r.name, deal := some D, why := "", globs := [], depth := l.o.u.sig.depth, text := fullText, deps := [], assumes := assumes, rows := [] }, some (page fullText), false)
-      | none => fail "a buffer whose length is an end pointer or a table of cases"
+      | none =>
+        match searchLink r' allReqs true (some l.o.u.sig.depth) with
+        | some h =>
+          ({ name := r.name, deal := none, why := "a buffer whose length is an end pointer or a table of cases", globs := [], depth := 0, text := "", deps := [], assumes := [], rows := [searchRow r' h] }, some (paper h.lean), false)
+        | none => fail "a buffer whose length is an end pointer or a table of cases"
     else
     let (v, more) := pickText wide r.name (study1 (filledIn r') l)
     let v := if vague then { v with lean := v.lean.replace "  out_vc\n" "  give_vc\n" } else v
@@ -130,11 +146,22 @@ def step (wide : List String) (done : List Done) (r : Req) (allReqs : List Req :
         let wrow := witnessRow r.name v.row wtags
         ({ name := r.name, deal := none, why := whyTxt, globs := [], depth := 0, text := "", deps := [], assumes := [], rows := [wrow] }, some (paper wt), false)
       | none =>
-        fail ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ") true (if ready.isEmpty then [] else (v.row :: more).map (soften (ready.any fun (_, d, _) => (d.deal.map (·.spans.any (·.wr))).getD false)))
+        match searchLink r' allReqs true (some l.o.u.sig.depth) with
+        | some h =>
+          let whyTxt := ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ")
+          ({ name := r.name, deal := none, why := whyTxt, globs := [], depth := 0, text := "", deps := [], assumes := [], rows := [searchRow r' h] }, some (paper h.lean), false)
+        | none =>
+          fail ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ") true (if ready.isEmpty then [] else (v.row :: more).map (soften (ready.any fun (_, d, _) => (d.deal.map (·.spans.any (·.wr))).getD false)))
     else
     let held := if r.forms.isEmpty then some v.lean else nullText r' l v.lean
     if held.isNone then fail "no proof for the runs with a null pointer" else
     let v := { v with lean := held.getD "" }
+    let missingOwn := calls.any fun (_, n) => done.any fun d => d.name == keyOf n && d.deal.isNone
+    let missHit := if missingOwn then searchLink r' allReqs true (some l.o.u.sig.depth) else none
+    match missHit with
+    | some h =>
+      ({ name := r.name, deal := none, why := "a callee has no contract", globs := [], depth := 0, text := "", deps := [], assumes := [], rows := [searchRow r' h] }, some (paper h.lean), false)
+    | none =>
     if !ready.isEmpty && !noHands l.o.u then fail "a callee hands out or takes a block, and an own function is called as well: no rule that the block lies apart from the stack of the own function" else
     let ties : List Tie := calls.map fun (g, n) => match ready.find? fun q => q.1 == g with
       | some (_, d, _) => ⟨g, d.name, true, d.globs, d.depth, d.sure, d.far⟩
@@ -306,7 +333,20 @@ def main (argv : List String) : IO UInt32 := do
         if let some x := text then IO.FS.writeFile (out ++ "/" ++ r.name ++ ".lean") x
         say d (if text.isNone then "open" else if d.deal.isNone then "witness" else if d.deps.isEmpty then "alone" else "own")
       else match ringStep (argv.drop 1) rs with
-        | .error e => for q in rs do say { name := q.name, deal := none, why := e, globs := [], depth := 0, text := "", deps := [], assumes := [] } "loop"
+        | .error e =>
+          for q in rs do
+            let q' : Req := { q with callees := [], strangers := q.callees ++ q.strangers }
+            match searchLink q' allReqs true with
+            | some h =>
+              let d : Done := { name := q.name, deal := none, why := e, globs := [], depth := 0, text := "", deps := [], assumes := [], rows := [searchRow q' h] }
+              done := done ++ [d]
+              rows := rows ++ d.rows
+              IO.FS.writeFile (out ++ "/" ++ q.name ++ ".lean") (paper h.lean)
+              say d "witness"
+            | none =>
+              let d : Done := { name := q.name, deal := none, why := e, globs := [], depth := 0, text := "", deps := [], assumes := [] }
+              done := done ++ [d]
+              say d "loop"
         | .ok (ds, texts) =>
           done := done ++ ds
           rows := rows ++ ds.flatMap (·.rows)

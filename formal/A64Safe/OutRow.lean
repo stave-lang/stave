@@ -6,6 +6,7 @@ import A64Safe.LentFind
 import A64Safe.KnowAim
 import A64Safe.Fixed
 import A64Safe.EndFind
+import A64Safe.LinkSearch
 
 set_option autoImplicit false
 
@@ -652,6 +653,76 @@ def linkArith (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) (bad : BadArith) 
 def stopOf (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) : Option Nat :=
   (linkWitness r l c seed).map fun (_, pc, _) => (pc - 0x10000#64).toNat / 4
 
+def estStackDepth (code : List Slot) : Nat := Id.run do
+  let mut acc : Nat := 0
+  for s in code do
+    if let .word w := s then
+      let v := w.toNat
+      if v &&& 0xff8003ff == 0xd10003ff then
+        let imm := (v >>> 10) &&& 0xfff
+        let sh := (v >>> 22) &&& 1
+        acc := acc + (if sh == 1 then imm <<< 12 else imm)
+      else if v &&& 0x3bc003e0 == 0x298003e0 then
+        let imm7 := (v >>> 15) &&& 0x7f
+        if imm7 ≥ 64 then acc := acc + (128 - imm7) * 16
+      else if v &&& 0x3b200fe0 == 0x38000fe0 then
+        let imm9 := (v >>> 12) &&& 0x1ff
+        if imm9 ≥ 256 then acc := acc + (512 - imm9)
+  let padded := max 512 (acc + 512)
+  let aligned := (padded + 15) / 16 * 16
+  return min 4096 aligned
+
+def codeHints (code : List Slot) : List Nat := Id.run do
+  let mut out : List Nat := []
+  for s in code do
+    if out.length ≥ 24 then break
+    if let .word w := s then
+      let v := w.toNat
+      let h :=
+        if v &&& 0x1f800000 == 0x11000000 || v &&& 0x1f800000 == 0x71000000 then (v >>> 10) &&& 0xfff
+        else if v &&& 0x7f800000 == 0x52800000 then (v >>> 5) &&& 0xffff
+        else 0
+      if h != 0 && !out.contains h then out := out ++ [h]
+  return out
+
+def searchLink (r : Req) (allReqs : List Req) (isOwn : Bool) (knownDepth : Option Nat := none) : Option LinkSearch.Hit :=
+  let rootDepth := match knownDepth with
+    | some d => min 4096 (max 256 d)
+    | none => estStackDepth r.code
+  let hasFl := r.args.any (·.fl)
+  let forms : List (Nat × LinkSearch.FormKind) := r.forms.map fun (j, f) =>
+    match f with
+    | .null c => (j, .null c)
+    | .upto k => (j, .upto k)
+    | .cases k ls => (j, .cases k ls)
+  let spec : LinkSearch.Spec :=
+    { name := r.name
+      args := r.args
+      forms := forms
+      locs := locsOf r.args
+      hasFl := hasFl
+      rootDepth := rootDepth
+      hints := codeHints r.code
+      isOwn := isOwn }
+  let linker : LinkSearch.Linker := fun extraBufs regs floats canary extraDepth =>
+    (linkFn r rootDepth extraDepth allReqs (!isOwn) extraBufs regs floats canary).map fun (lk, start) =>
+      let codeWords := lk.fnCode.flatMap (·.2)
+      let tags := (lk.tags ++
+        (if codeWords.any pacHint then ["no_pac"] else []) ++
+        (if codeWords.any (fun w => match A64.decode w with
+          | some i => (A64Run.atomOf i).isSome || (match i with | .clrex _ => true | _ => false)
+          | none => (lax w).isSome) then ["one_thread", "aligned:atomic"] else [])).eraseDups
+      let codeParts := lk.fnCode.map fun (b, ws) => (b, bytesOfWords ws)
+      let stackPart := (0x7fff0000#64 - BitVec.ofNat 64 lk.depth, List.replicate lk.depth 0#8)
+      let fastState := { start with mem := LinkSearch.fastLayout (codeParts ++ stackPart :: lk.memParts) }
+      ⟨lk.fnCode, start, fastState, tags, fun thm => linkedText r.name lk regs floats hasFl thm⟩
+  let isFault : LinkSearch.FaultCheck := fun fnCode u => isPlacedFault fnCode u true
+  LinkSearch.search spec linker isFault
+
+def searchTags (r : Req) (extra : List String) : String :=
+  let all := (r.rests ++ extra).eraseDups
+  if all.isEmpty then "" else s!"; [assume {" ".intercalate all}]"
+
 def hitText (r : Req) (l : OLifted) (c : Cx) (_e : Ev) (seed : UInt64) : String :=
   ((linkWitness r l c seed).map (·.1)).getD ""
 
@@ -807,10 +878,13 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
     let (i, d) := nearest c e.a
     let wit := linkWitness r l c seed
     let t := (wit.map (·.1)).getD ""
+    if t == "" then
+      if let some h := searchLink r [] false (some l.o.u.sig.depth) then
+        return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none⟩
     let witPc := match wit with | some (_, pc, _) => hx (pc - 0x10000#64).toNat | none => hx (4 * e.pc)
-    let witPac := match wit with | some (_, _, ts) => withTags ts | none => pac
+    let witPac := match wit with | some (_, _, ts) => searchTags r ts | none => pac
     let none_ := if t != "" then "" else if !sure then guessed else if e.sure then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
-    return ⟨head ++ s!"{witPc}\toutside\t{if t != "" || sure && e.sure then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{if e.st then "store" else "load"} of {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"} with {countText allA argc c}{none_}{sizeText r}{mark}{witPac}", "", "", t, some (c, seed)⟩
+    return ⟨head ++ s!"{witPc}\toutside\t{if t != "" || sure && e.sure then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{if e.st then "store" else "load"} of {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"} with {countText allA argc c}{none_}{sizeText r}{if t != "" then "" else mark}{witPac}", "", "", t, some (c, seed)⟩
   if let some (c, p, seed) := seen.slip then
     let murky ← dim r l c seed
     let sure := sure && !murky && !seen.slipMade
@@ -820,12 +894,17 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
     let wit := if away && seen.deep.isNone then linkWitness r l c seed else none
     let pc := wit.map fun (_, addr, _) => (addr - 0x10000#64).toNat / 4
     let t := (wit.map (·.1)).getD ""
-    let witPac := match wit with | some (_, _, ts) => withTags ts | none => pac
+    if away && t == "" then
+      if let some h := searchLink r [] false (some l.o.u.sig.depth) then
+        return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none⟩
+    let witPac := match wit with | some (_, _, ts) => searchTags r ts | none => pac
     let none_ := if t != "" then "" else if !sure then guessed else if loose.isEmpty then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
     let vague := if t != "" then "" else beside l loose away
     let what := if away then s!"{if p.st then "store" else "load"} of {p.n} bytes at byte {p.off.toInt} of the function's own frame area, which has {size}" else s!"read of bytes {p.off.toNat} to {p.off.toNat + p.n - 1} of the own frame area, never written"
-    return ⟨head ++ s!"{match pc with | some k => hx (4 * k) | none => ""}\t{if away then "outside" else "unwritten"}\t{if ((sure && vague == "") || t != "") && loose.isEmpty then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{what}; arguments {countText allA argc c}{if vague == "" then none_ else vague}{sizeText r}{mark}{witPac}", "", "", t, none⟩
+    return ⟨head ++ s!"{match pc with | some k => hx (4 * k) | none => ""}\t{if away then "outside" else "unwritten"}\t{if ((sure && vague == "") || t != "") && loose.isEmpty then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{what}; arguments {countText allA argc c}{if vague == "" then none_ else vague}{sizeText r}{if t != "" then "" else mark}{witPac}", "", "", t, none⟩
   if let some _ := seen.deep then
+    if let some h := searchLink r [] false (some l.o.u.sig.depth) then
+      return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none⟩
     return ⟨head ++ s!"\toutside\tunknown\t\tloads a pointer from memory and accesses through it{mark}{pac}", "", "", "", none⟩
   if r.args.any fun a => a.size > 0 && a.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer argument without a length{pac}", "", "", "", none⟩
   if r.args.any fun a => a.fields.any fun fs => fs.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer field without a length{pac}", "", "", "", none⟩
@@ -843,7 +922,10 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
   let said := String.join ((List.range l.blocks.length).map fun h =>
     let ps := (l.names.toArray[h]!).toArray
     s!"{r.name} {hx (4 * (l.o.u.heads.toArray[h]!).pc)} ({", ".intercalate ps.toList}): {if h == 0 then "" else factsTx ps s.facts[h]! argc r.globs.length}\n")
-  if !weak.isEmpty then return ⟨head ++ s!"{", ".intercalate (weak.map fun p => hx (4 * p))}\toutside\tunknown\t\tno relation found that keeps the access inside; {seen.runs} runs stay inside{mark}{pac}", "", said, "", none⟩
+  if !weak.isEmpty then
+    if let some h := searchLink r [] false (some l.o.u.sig.depth) then
+      return ⟨head ++ s!"{hx (h.pc - 0x10000#64).toNat}\t{h.kind}\tinput\t{r.name}.leaves\t{h.detail}{searchTags r h.tags}", "", "", h.lean, none⟩
+    return ⟨head ++ s!"{", ".intercalate (weak.map fun p => hx (4 * p))}\toutside\tunknown\t\tno relation found that keeps the access inside; {seen.runs} runs stay inside{mark}{pac}", "", said, "", none⟩
   let t := (Paper.mk r.name s r.globs r.gmap (r.tabs.map (·.1)) r.words).src r.strangers
   let t' := (Paper.mk r.name wide r.globs r.gmap (r.tabs.map (·.1)) r.words).src r.strangers
   return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", if t' == t then "" else t', said, t, none⟩
@@ -940,6 +1022,7 @@ def study1 (r : Req) (l : OLifted) : Verdict × List String :=
     let (l, seen, v) ← recut r l seen (← outsideRow r l seen)
     let acc ← accessRows r.name (askOf r []) l (allArgsL r l) r.args.length seen
     let acc := writeRows r l ++ acc
+    if (v.row.splitOn s!"\t{r.name}.leaves\t").length > 1 then return (v, acc)
     if let some v ← rooted r l seen v then return (v, acc)
     if seen.bad.isSome || seen.slip.isSome then return (v, acc)
     let (t, more) := if v.lean == "" then ("", []) else All.tell r.name l r.args r.globs r.edges r.strays v.lean
