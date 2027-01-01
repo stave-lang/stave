@@ -88,6 +88,9 @@ search_leaves_linked "outside"
 -- Stack overflow beyond 4096 bytes is safely rejected by isPlacedFault (not a false witness).
 #guard (searchHit? "fn ls_big_stack w 0 0 d1400bff b90003ff 91400bff d65f03c0").isNone
 
+-- Live function-pointer arguments are skipped safely (no synthetic code or KCFI header).
+#guard (searchHit? "fn ls_live_fn w 2 f w 0 d63f0000 d65f03c0").isNone
+
 -- Detail string includes all arguments.
 #guard match searchHit? "fn ls_detail w 2 p4@1 w 0 b8615800 d65f03c0" with
   | some h => hasSub h.detail "a0 -> 0 bytes" && hasSub h.detail "a1 = 0"

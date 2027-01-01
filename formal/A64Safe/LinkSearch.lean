@@ -59,8 +59,6 @@ private def bufAddr (idx : Nat) : BitVec 64 :=
 private def canaryOf (m : Nat) : BitVec 64 :=
   BitVec.ofNat 64 (0x5a3c9e71b2d4f008 + m * 0x01010101)
 
-private def nonNullFnAddr : BitVec 64 := 0x290000#64
-
 private def maxBufBytes : Nat := 4096
 private def maxTotalBytes : Nat := 20480
 private def maxTrials : Nat := 64
@@ -117,6 +115,7 @@ private def maskVal (wd : Width) (v : Nat) : Nat :=
   | .x => v % 2 ^ 64
 
 private def checkSpec (spec : Spec) : Bool :=
+  if spec.args.any (·.live) then false else
   let argc := spec.args.length
   let locsOk :=
     if spec.locs.isEmpty then argc ≤ 8
@@ -184,10 +183,7 @@ private def buildTrial (spec : Spec) (scalars : Nat → Nat) (nullFlags : Nat �
   let mut vals : Array Nat := Array.replicate argc 0
   for (a, j) in spec.args.zipIdx do
     if a.size == 0 && !a.fl then
-      if a.live then
-        vals := vals.set! j nonNullFnAddr.toNat
-      else
-        vals := vals.set! j (maskVal a.wd (scalars j))
+      vals := vals.set! j (maskVal a.wd (scalars j))
   -- Resolve pointer counts, addresses, and buffers.
   let mut ptrAddr : Array (BitVec 64) := Array.replicate argc 0#64
   let mut ptrLen : Array Nat := Array.replicate argc 0

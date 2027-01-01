@@ -244,12 +244,21 @@ def through(table, under=lambda n: ()):
 def forbidden(t, args):
     if t[3] != 'input' or not args:
         return t
-    said = {int(k): int(v) for k, v in re.findall(r'\ba(\d+) = (\d+)', t[5])}
+    said = {int(k): 0 if v == 'null' else int(v) for k, v in re.findall(r'\ba(\d+) = (null|\d+)', t[5])}
     flat = re.search(r'; arguments (\d+(?:, \d+)*)(?:;|$)', t[5])
     if not said and flat:
         said = dict(enumerate(int(v) for v in flat[1].split(', ')))
-    bad = next((k for k, v in sorted(said.items()) if k < len(args) and args[k] == 'bool' and v & 255 > 1), None)
-    return t if bad is None else [*t[:3], 'unknown', '', f'seen only with the value {said[bad]} for argument {bad}, which is a bool', *t[6:]]
+    for k, v in sorted(said.items()):
+        if k >= len(args):
+            continue
+        if args[k] == 'bool' and v & 255 > 1:
+            return [*t[:3], 'unknown', '', f'seen only with the value {v} for argument {k}, which is a bool', *t[6:]]
+        if isinstance(args[k], dict) and 'fn' in args[k]:
+            if v == 0 and not args[k].get('null'):
+                return [*t[:3], 'unknown', '', f'seen only with null for argument {k}, which is a non-null function pointer', *t[6:]]
+            if v != 0:
+                return [*t[:3], 'unknown', '', f'seen only with the made-up address {v} for argument {k}, which is a function pointer', *t[6:]]
+    return t
 
 
 def silent(rows):
