@@ -77,7 +77,30 @@ def soften (writes : Bool) (row : String) : String :=
 def unsure (row : String) : String :=
   (row.replace "\tinput\t" "\tunknown\t").replace "seen in a run of the model, no theorem" "seen in a run of the model with an answer that the contract of the own callee allows, no theorem"
 
-def step (wide : List String) (done : List Done) (r : Req) : Done × Option String × Bool :=
+def stripOwnAssumes (row : String) (extra : List String) : String :=
+  match row.splitOn "; [assume " with
+  | [pre, rest] =>
+    match rest.splitOn "]" with
+    | inside :: tail =>
+      let kept := (inside.splitOn " ").filter fun n =>
+        n != "" && !n.startsWith "contract:old_" && !n.startsWith "callee:old_"
+      let all := (kept ++ extra).eraseDups
+      let tag := if all.isEmpty then "" else s!"; [assume {" ".intercalate all}]"
+      pre ++ tag ++ "]".intercalate tail
+    | [] => row
+  | _ =>
+    let all := extra.eraseDups
+    row ++ if all.isEmpty then "" else s!"; [assume {" ".intercalate all}]"
+
+def witnessRow (name : String) (row : String) (extra : List String) : String :=
+  match row.splitOn "\t" with
+  | [f, pc, kind, _, _, why] =>
+    let clean := (((why.replace "; seen in a run of the model with invented answers of the callee, no theorem" "").replace "; seen in a run of the model with an answer that the contract of the own callee allows, no theorem" "").replace "; seen in a run of the model, no theorem" "").replace "; the run needs a value that the model leaves open, so it decides nothing" ""
+    let k := if kind == "contract" || kind == "outside" then kind else "outside"
+    "\t".intercalate [f, pc, k, "input", name ++ ".leaves", stripOwnAssumes clean extra]
+  | _ => row
+
+def step (wide : List String) (done : List Done) (r : Req) (allReqs : List Req := []) : Done × Option String × Bool :=
   let look (n : String) : Option Done := done.find? fun d => d.name == keyOf n
   let calls := callsOf r
   let ready := calls.filterMap fun (g, n) => (look n).bind fun d => d.deal.map fun D => (g, d, D)
@@ -91,11 +114,23 @@ def step (wide : List String) (done : List Done) (r : Req) : Done × Option Stri
   match planO (askOf r' []) with
   | .error e => fail s!"not lifted: {e.text}"
   | .ok l =>
-    if !r.forms.isEmpty && (onlyNull r).isNone then fail "a buffer whose length is an end pointer or a table of cases" else
+    if !r.forms.isEmpty && (onlyNull r).isNone then
+      match rangedSrc r l with
+      | some (D, fullText, assumes) =>
+        ({ name := r.name, deal := some D, why := "", globs := [], depth := l.o.u.sig.depth, text := fullText, deps := [], assumes := assumes, rows := [] }, some (page fullText), false)
+      | none => fail "a buffer whose length is an end pointer or a table of cases"
+    else
     let (v, more) := pickText wide r.name (study1 (filledIn r') l)
     let v := if vague then { v with lean := v.lean.replace "  out_vc\n" "  give_vc\n" } else v
     if !settledIn r.name v.lean then
-      fail ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ") true (if ready.isEmpty then [] else (v.row :: more).map (soften (ready.any fun (_, d, _) => (d.deal.map (·.spans.any (·.wr))).getD false)))
+      let witOpt := if calls.isEmpty then none else v.hit.bind fun (c, seed) => linkWitness r' l c seed allReqs true
+      match witOpt with
+      | some (wt, _, wtags) =>
+        let whyTxt := ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ")
+        let wrow := witnessRow r.name v.row wtags
+        ({ name := r.name, deal := none, why := whyTxt, globs := [], depth := 0, text := "", deps := [], assumes := [], rows := [wrow] }, some (paper wt), false)
+      | none =>
+        fail ("no complete theorem: " ++ (((v.row :: more).find? fun s => (s.splitOn "unknown").length > 1).getD v.row).replace "\t" " ") true (if ready.isEmpty then [] else (v.row :: more).map (soften (ready.any fun (_, d, _) => (d.deal.map (·.spans.any (·.wr))).getD false)))
     else
     let held := if r.forms.isEmpty then some v.lean else nullText r' l v.lean
     if held.isNone then fail "no proof for the runs with a null pointer" else
@@ -139,33 +174,33 @@ def step (wide : List String) (done : List Done) (r : Req) : Done × Option Stri
 
 def bounds : List Nat := [2, 9, 17, 33, 64, 65, 129, 256, 257, 1024, 65536]
 
-def stepG (wide : List String) (done : List Done) (r : Req) : Done × Option String × Bool :=
-  let first := step wide done r
+def stepG (wide : List String) (done : List Done) (r : Req) (allReqs : List Req := []) : Done × Option String × Bool :=
+  let first := step wide done r allReqs
   if first.2.1.isSome || !first.2.2 then first else
   let near := (callsOf r).map fun (_, n) => keyOf n
   let n := (done.filter fun d => near.contains d.name).foldl (fun n d => max n d.tell.get.length) 0
   ((List.range n).findSome? fun k =>
-    let x := step wide (done.map fun d => if near.contains d.name then d.tells k else d) r
+    let x := step wide (done.map fun d => if near.contains d.name then d.tells k else d) r allReqs
     if x.2.1.isSome then some x else none).getD first
 
-def stepN (wide : List String) (done : List Done) (r : Req) : Done × Option String := Id.run do
+def stepN (wide : List String) (done : List Done) (r : Req) (allReqs : List Req := []) : Done × Option String := Id.run do
   let near := (callsOf r).filterMap fun (_, n) => done.find? fun d => d.name == keyOf n
   if near.all (·.caps.isEmpty) then
-    let (d, t, _) := stepG wide done r
+    let (d, t, _) := stepG wide done r allReqs
     return (d, t)
   let most := (near.map (·.caps.length)).foldl max 1 - 1
-  let (d, t, _) := stepG wide (done.map (·.at_ most)) r
+  let (d, t, _) := stepG wide (done.map (·.at_ most)) r allReqs
   if t.isNone then return (d, t)
   for k in List.range most do
-    let (d, t, more) := stepG wide (done.map (·.at_ k)) r
+    let (d, t, more) := stepG wide (done.map (·.at_ k)) r allReqs
     if t.isSome then return (d, t)
     if !more then break
   return (d, t)
 
-def stepK (wide : List String) (done : List Done) (r : Req) : Done × Option String :=
-  let one := stepN wide done r
+def stepK (wide : List String) (done : List Done) (r : Req) (allReqs : List Req := []) : Done × Option String :=
+  let one := stepN wide done r allReqs
   if one.2.isSome || !(callsOf r).any fun (_, n) => done.any fun d => d.name == keyOf n && d.near.isSome then one else
-  let two := stepN wide (done.map (·.closer)) r
+  let two := stepN wide (done.map (·.closer)) r allReqs
   if two.2.isSome || one.1.why == two.1.why then (if two.2.isSome then two else one) else
     ({ one.1 with why := s!"{one.1.why}; and with what the callees surely write to a buffer that lies apart from their others: {two.1.why}" }, one.2)
 
@@ -259,16 +294,17 @@ def main (argv : List String) : IO UInt32 := do
   let mut done : List Done := []
   let mut rows : List String := []
   let say (d : Done) (kind : String) : IO Unit := IO.println s!"{d.name}\t{kind}\t{if d.deal.isSome then "callee" else "-"}\t{" ".intercalate d.assumes}\t{d.why}"
-  for rs in group (lines.filterMap formed) do
+  let allReqs := lines.filterMap formed
+  for rs in group allReqs do
     match rs with
     | [] => pure ()
     | r :: t =>
       if t.isEmpty && !(callsOf r).any fun (_, n) => keyOf n == r.name then
-        let (d, text) := stepK (argv.drop 1) done r
+        let (d, text) := stepK (argv.drop 1) done r allReqs
         done := done ++ [d]
         rows := rows ++ d.rows
         if let some x := text then IO.FS.writeFile (out ++ "/" ++ r.name ++ ".lean") x
-        say d (if text.isNone then "open" else if d.deps.isEmpty then "alone" else "own")
+        say d (if text.isNone then "open" else if d.deal.isNone then "witness" else if d.deps.isEmpty then "alone" else "own")
       else match ringStep (argv.drop 1) rs with
         | .error e => for q in rs do say { name := q.name, deal := none, why := e, globs := [], depth := 0, text := "", deps := [], assumes := [] } "loop"
         | .ok (ds, texts) =>

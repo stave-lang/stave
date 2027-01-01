@@ -397,7 +397,21 @@ def sumRow (r0 : Req) (firm : Bool := false) : String × List String := Id.run d
         if kind == "callee" then return idle s!"a run of the model reaches a trap or an unknown callee at {hx (4 * pc)}"
         if kind == "frame" && l.blocks.any fun b => tested b.body then return idle "a run of the model reaches an orr on an address of the own frame whose value is too large for it"
         let vague := if ← dim r l c seed then dimmed else unsettled r l kind
-        return (s!"{head}{hx (4 * pc)}\t{if kind == "frame" then "outside" else kind}\t{if vague == "" then "input" else "unknown"}\t\t{if vague == "" then "seen in a run of the model, no theorem" else "a run of the model comes here"}; arguments {countText args r.args.length c}{vague}{mark}{pac}\n", [])
+        let wit : Option (String × Nat × List String) :=
+          if vague != "" then none
+          else match y with
+          | .div0 => (linkArith r l c seed .div0 pc).map fun (t, ts) => (t, 4 * pc, ts)
+          | .minus => (linkArith r l c seed .minus pc).map fun (t, ts) => (t, 4 * pc, ts)
+          | .shift => (linkArith r l c seed .shift pc).map fun (t, ts) => (t, 4 * pc, ts)
+          | .wild => (linkWitness r l c seed).map fun (t, addr, ts) => (t, (addr - 0x10000#64).toNat, ts)
+          | _ => none
+        let witNames := match wit with | some (_, _, ts) => (named ++ ts).eraseDups | none => named
+        let witPac := cpuNote l ++ if witNames.isEmpty then "" else s!"; [assume {" ".intercalate witNames}]"
+        let witRowPc := match wit with | some (_, off, _) => hx off | none => hx (4 * pc)
+        let witThm := if wit.isSome then r.name ++ ".leaves" else ""
+        let witTexts := match wit with | some (tx, _, _) => [paperOf tx] | none => []
+        let whyTxt := if wit.isSome then "witness proved by Lean" else if vague == "" then "seen in a run of the model, no theorem" else "a run of the model comes here"
+        return (s!"{head}{witRowPc}\t{if kind == "frame" then "outside" else kind}\t{if vague == "" then "input" else "unknown"}\t{witThm}\t{whyTxt}; arguments {countText args r.args.length c}{vague}{mark}{witPac}\n", witTexts)
       | [] =>
       if !noTls l.o.u.code then return idle "a variable of a thread; the rows outside and whole speak about it"
       let first ← study2 l (bs.map (All.fenced areas)) args t firm

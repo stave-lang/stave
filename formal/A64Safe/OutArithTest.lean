@@ -154,6 +154,9 @@ example : All.certAll (clip 31 (.var .w 0) 47) single {} = false := by kernel_rf
 example : All.certAll (clip 30 (.var .w 0) 48) single {} = false := by kernel_rfl
 example : All.certAll (clip 31 (.lit 5) 48) single {} = false := by kernel_rfl
 
+#guard OutRow.countText [{ wd := .x }, { wd := .x, ghost := true }, { wd := .x, ghost := true, held := true }, { wd := .x, size := 1, cnt := .lit 8 }] 1
+  { as := [.x 7#64, .x 99#64, .x 123#64, .x 4096#64], bufs := #[(3, 4096#64, 8)] } == "a0 = 7, g2 -> 8 bytes"
+
 #print axioms nat_band
 #print axioms maskR_on
 #print axioms parts

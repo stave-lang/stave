@@ -1,7 +1,7 @@
 import os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
-import extra, objects, outside, reads, safety, verdict
+import extra, objects, outside, reads, regions, safety, verdict
 
 TOOL = 'a64pass'
 BOTH = {'outside', 'whole'}
@@ -204,11 +204,15 @@ class Own:
         with open(path) as f:
             return [l.split('\t') for l in f.read().split('\n') if l.count('\t') == 5], '', told
 
-    def check(self, folder, old, names):
+    def check(self, folder, old, names, thms=()):
         path = os.path.join(folder, old + '.lean')
         if not os.path.exists(path):
             return 'no theorem', False
         good, errors, code = self.run_lean(self.a, path)
+        if thms and all(t.endswith('.leaves') for t in thms):
+            if old + '.leaves' in good and not errors and code == 0:
+                return '', False
+            return f'no answer in {self.a.lean_limit} s' if code is None else next(iter(errors.values()), f'stopped with exit {code}' if code else 'no theorem'), code is None
         if old + '.own' in good and not errors and code == 0:
             with open(path) as f:
                 why = unbacked(f.read(), old, good, names)
@@ -234,21 +238,46 @@ class Own:
             late = why.startswith('no answer')
             print(f'{TOOL}: {", ".join(lines)}: {why}', file=sys.stderr)
             return [], [] if late else [f'{next(iter(lines))}: {why}'], {n: (why, why) for n in lines}
-        claims = list(dict.fromkeys(t[0] for t in rows if t[4]))
-        said, late = {}, False
         named = lambda rows, old: {x for t in rows if t[0] == old and t[4] for x in verdict.names_of(t[5])}
+        thms_of = lambda rows, old: {t[4] for t in rows if t[0] == old and t[4]}
+        is_leaves = lambda rows, old: all(t.endswith('.leaves') for t in thms_of(rows, old))
+        fsize = lambda d, old: os.path.getsize(p) if os.path.exists(p := os.path.join(d, old + '.lean')) else 0
+        deps_of = lambda old: {safety.old_name(m) for m in near.get(names.get(old, ''), ()) if m in lines}
+        claims = sorted(
+            dict.fromkeys(t[0] for t in rows if t[4]),
+            key=lambda old: (0 if is_leaves(rows, old) else 1, len(deps_of(old)), fsize(folder, old)),
+        )
+        said, late, timed_out = {}, False, set()
         for old in claims if not self.a.no_lean else ():
-            said[old], slow = self.check(folder, old, named(rows, old))
+            if not is_leaves(rows, old) and deps_of(old) & timed_out:
+                said[old], slow = f'no answer in {self.a.lean_limit} s', True
+            else:
+                said[old], slow = self.check(folder, old, named(rows, old), thms_of(rows, old))
             late |= slow
-        again = [old for old in claims if said.get(old)]
+            if slow and not is_leaves(rows, old):
+                timed_out.add(old)
+        again = [old for old in claims if said.get(old) and not is_leaves(rows, old)]
         if again:
-            wide = sorted({safety.old_name(m) for old in again for m in (names[old], *near[names[old]]) if m in lines})
+            wide = sorted({m for old in again if old in names for m in (old, *deps_of(old))})
             more, *_ = self.ask(folder + '.wide', text, len(lines), wide)
+            wide_timed_out = set()
             for old in again:
                 mine = [t for t in more or [] if t[0] == old]
                 if any(t[4] for t in mine):
-                    why, slow = self.check(folder + '.wide', old, named(mine, old))
+                    p1, p2 = os.path.join(folder, old + '.lean'), os.path.join(folder + '.wide', old + '.lean')
+                    same = os.path.exists(p1) and os.path.exists(p2) and open(p1, 'rb').read() == open(p2, 'rb').read()
+                    if same:
+                        if old in timed_out:
+                            wide_timed_out.add(old)
+                        continue
+                    if deps_of(old) & wide_timed_out:
+                        late = True
+                        wide_timed_out.add(old)
+                        continue
+                    why, slow = self.check(folder + '.wide', old, named(mine, old), thms_of(mine, old))
                     late |= slow
+                    if slow:
+                        wide_timed_out.add(old)
                     if not why:
                         said[old] = ''
                         rows = [t for t in rows if t[0] != old] + mine
@@ -258,13 +287,27 @@ class Own:
             if n is None:
                 continue
             if not t[4]:
-                out.append([n, t[1].split(',')[0], *t[2:]])
+                if not (t[2] == 'outside' and t[3] == 'input'):
+                    out.append([n, t[1].split(',')[0], *t[2:]])
             elif not why:
                 out.append([n, t[1].split(',')[0], t[2], outside.OPEN.get(t[3], t[3]), t[4].partition('.')[2], t[5].replace(outside.ONCE, '')])
+            elif self.a.no_lean and t[3] in outside.OPEN:
+                out.append([n, t[1].split(',')[0], t[2], 'unknown', '', why])
+            elif self.a.no_lean and t[3] == 'input' and t[4].endswith('.leaves'):
+                out.append([n, t[1].split(',')[0], t[2], 'input', '', t[5]])
         tried = {old for old in said if said[old] and os.path.exists(os.path.join(folder, old + '.lean'))}
         told = {names[old]: (f'Lean does not accept the theorem with the callees: {said[old]}' if old in tried else mine, why) for old, (mine, why) in told.items() if old in names}
         self.found.put(dict(key=key, rows=out, late=late, limits=limits, told=told))
         return out, [], told
+
+
+def request_for(program, d):
+    if line := outside.request(program, d):
+        return line
+    args = program.said.get(objects.place(d), (d, None, None))[1]
+    if args and regions.ranged(args) and 'out' not in regions.keys(args) and (l := regions.region(args)):
+        return outside.spoken(program, d, l, outside.answer(program, d), *outside.slots(program, d))
+    return None
 
 
 def settle(a, program, who, table, tool, library, run_lean):
@@ -278,7 +321,7 @@ def settle(a, program, who, table, tool, library, run_lean):
     lines = {}
     for n in {m for g in groups(calls, names) for m in g}:
         try:
-            lines[n] = outside.request(program, calls[n][0])
+            lines[n] = request_for(program, calls[n][0])
         except objects.Refused:
             lines[n] = None
     olds = [safety.old_name(n) for n in lines]
@@ -298,4 +341,4 @@ def settle(a, program, who, table, tool, library, run_lean):
     keep = [t for t in table if not (t[0] in done and verdict.settles(t) and t[3] != 'input')]
     of = reasons(program, calls, {n: tuple(t) for *_, l in said for n, t in l.items()})
     tell = [[n, '', verdict.OWN, 'hint', '', why] for n in names if n not in done and (why := of(n))]
-    return keep + [t for t in rows if t[0] in done or t[2] == 'contract' and t[3] in ('input', 'unknown')] + tell, broken
+    return keep + [t for t in rows if t[0] in done or t[2] == 'contract' and t[3] in ('input', 'unknown') or t[2] == 'outside' and t[3] == 'input' and (t[4] or a.no_lean)] + tell, broken

@@ -94,23 +94,21 @@ def spotsOf (w : Want) (c : Cx1) : List (BitVec 64 × Nat) :=
     (c.fars w.shapes).map fun (_, _, p, n) => (p, n)
   l.filter fun s => s.1 != 0#64 && s.2 > 0
 
-def hit1 (r : OutRow.Req) (w : Want) (l : OLifted) (c : Cx1) (pc : Nat) (seed : UInt64) : String :=
-  if !r.strangers.isEmpty || !r.data.isEmpty || !r.globs.isEmpty || !OutRow.onlyWords r then "" else
+def hit1 (r : OutRow.Req) (w : Want) (l : OLifted) (c : Cx1) (_pc : Nat) (seed : UInt64) : Option (String × BitVec 64 × List String) := do
   let spots := spotsOf w c
-  if spots.foldl (fun n s => n + s.2) 0 > 16384 || spots.length > 200 then "" else
   let q := startMem c seed
-  let bytes (p : BitVec 64) (n : Nat) : List Nat := (List.range n).map fun k => (byteAt q (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat
-  let bufs := spots.map fun (p, n) => (p, bytes p n)
-  let words := r.code.filterMap fun s => match s with | .word w => some w | _ => none
-  let at_ (k : Nat) : Nat := ((c.as.toList.zipIdx.find? fun (_, j) => l.o.u.sig.locs.getD j j == k).map fun (v, _) => natOf v).getD 0
-  let start := poised 0x10000#64 0x7fff0000#64 l.o.u.sig.depth ((List.range 8).map fun k => BitVec.ofNat 64 (at_ k)) words
-    (bufs.map fun (p, b) => (p, b.map (BitVec.ofNat 8))) ((List.range 8).map fun k => BitVec.ofNat 64 (at_ (64 + k)))
-  if stopsAt 2000 start != some (0x10000#64 + BitVec.ofNat 64 (4 * pc)) then "" else
+  let bufs := spots.map fun (p, n) =>
+    (p, (List.range n).map fun k => BitVec.ofNat 8 (byteAt q (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat)
+  let at_ (k : Nat) : BitVec 64 := BitVec.ofNat 64 (((c.as.toList.zipIdx.find? fun (_, j) => l.o.u.sig.locs.getD j j == k).map fun (v, _) => natOf v).getD 0)
+  let regs := (List.range 8).map at_
+  let floats := (List.range 8).map fun k => at_ (64 + k)
+  let canaryVal (m : Nat) : BitVec 64 := BitVec.ofNat 64 (natOf (c.as.toList.getD (r.args.length + m) default))
+  let (lk, start) ← OutRow.linkFn r l.o.u.sig.depth 0 [] true bufs regs floats canaryVal
+  let u ← stopState 4000 start
+  if !OutRow.isPlacedFault lk.fnCode u false then failure
   let hex (n : Nat) (w : Nat) : String := s!"0x{String.ofList (Nat.toDigits 16 n)}#{w}"
-  let regs (b : Nat) : String := ls (fun k => hex (at_ (b + k)) 64) (List.range 8)
-  let bufT := bufs.map fun (p, b) => s!"({hex p.toNat 64}, {ls (fun x => s!"{x}#8") b})"
-  s!"def {r.name}.start (u : Unsaid) : State :=\n  A64Safe.poised 0x10000#64 0x7fff0000#64 {l.o.u.sig.depth} {regs 0}\n    {wrapWords (words.map fun w => hex w.toNat 32)}\n    [{", ".intercalate bufT}]{if r.args.any (·.fl) then "\n    " ++ regs 64 else ""} (unsaid := u)\n\n" ++
-  s!"theorem {r.name}.leaves (u : Unsaid) : ∃ i t, i < 2000 ∧ runN i ({r.name}.start u) = some t ∧ t.pc = {hex (0x10000 + 4 * pc) 64} ∧ next1 t = none :=\n  A64Safe.stops_run 2000 _ _ (by kernel_rfl)\n\n#print axioms {r.name}.leaves\n\n"
+  let thm := s!"theorem {r.name}.leaves (u : Unsaid) : ∃ i t, i < 4000 ∧ runN i ({r.name}.start u) = some t ∧ t.pc = {hex u.pc.toNat 64} ∧ next1 t = none :=\n  A64Safe.stops_run 4000 _ _ (by kernel_rfl)"
+  return (OutRow.linkedText r.name lk regs floats (r.args.any (·.fl)) thm, u.pc, lk.tags)
 
 def edgesOf (st : Study1) (seen : Seen1) (tries : Nat) : R (List Edge1) := do
   let mut m := seen.trans.map fun _ l => few l 250
@@ -163,12 +161,16 @@ def tell (r : OutRow.Req) (w : Want) (l : OLifted) (drops : List (Nat × Nat) :=
     pure { seen with bad := big.bad }
   let noThm (t : String) : String := if t != "" then "" else if r.strangers.isEmpty then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
   if let some (c, e, seed) := seen.bad then
-    let t := hit1 r w l c e.pc seed
+    let wit := hit1 r w l c e.pc seed
+    let t := (wit.map (·.1)).getD ""
+    let witPc := match wit with | some (_, addr, _) => hx (addr - 0x10000#64).toNat | none => hx (4 * e.pc)
+    let witNames := match wit with | some (_, _, ts) => (names ++ ts).eraseDups | none => names
+    let witPac := (if witNames.isEmpty then "" else s!"; [assume {" ".intercalate witNames}]") ++ pac
     let was (p : BitVec 64) : Bool := e.dead.any fun (q, n) => (p - q).toNat < n || p == q
     let kind := if e.why == "a call through a null pointer" then "null" else if e.why != "" then (if was e.a then "freed_twice" else "contract") else if e.a.toNat < 65536 then "null" else if was e.a then "freed" else "outside"
     let what := if e.why != "" then e.why else if e.sp then s!"a callee is asked to {if e.st then "write" else "read"} {e.len} bytes at" else s!"{if e.st then "store" else "load"} of {e.len} bytes at"
     let spot := if e.why == "a call through a null pointer" then "" else if was e.a then " memory that was given to free" else " " ++ placeText w c e.a
-    return ⟨[row (hx (4 * e.pc)) kind "input" (if t != "" then r.name ++ ".leaves" else "") s!"{what}{spot} with {describe w c}{noThm t}{mark}{pac}"], t, "", "", ""⟩
+    return ⟨[row witPc kind "input" (if t != "" then r.name ++ ".leaves" else "") s!"{what}{spot} with {describe w c}{noThm t}{mark}{witPac}"], t, "", "", ""⟩
   if let some (c, st, off, n, _) := if l.blocks.any fun b => tested b.body then none else seen.slip then
     let size := l.o.u.size
     let away := off.toNat + n > size

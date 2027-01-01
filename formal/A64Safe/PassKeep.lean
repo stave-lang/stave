@@ -334,7 +334,8 @@ structure Lens where
 
 def Lens.part (rd wr : Bool) (l : Lens) : Part := { base := l.base, rd := if rd then l.len else .lit 0, wr := if wr then l.len else .lit 0 }
 
-def ofLens (name : String) (ws : List Width) (rd wr : Bool) (ls : List Lens) : Contract := { name := name, args := ws, parts := ls.map (Lens.part rd wr) }
+def ofLens (name : String) (ws : List Width) (rd wr : Bool) (ls : List Lens) (cond : Cd := .tt) : Contract :=
+  { name := name, args := ws, parts := ls.map (Lens.part rd wr), cond := cond }
 
 def Lens.at_ (as : List Val) (gs : List (BitVec 64)) (l : Lens) : BitVec 64 :=
   match l.base with
@@ -344,8 +345,16 @@ def Lens.at_ (as : List Val) (gs : List (BitVec 64)) (l : Lens) : BitVec 64 :=
 
 def flat : Tm → Bool
   | .lit _ | .arg _ => true
-  | .mul a b | .add a b => flat a && flat b
+  | .mul a b | .add a b | .sub a b => flat a && flat b
+  | .ite _ x y a b => flat x && flat y && flat a && flat b
   | _ => false
+
+def flatC : Cd → Bool
+  | .tt => true
+  | .rel _ x y => flat x && flat y
+  | .mod x _ _ => flat x
+  | .not d => flatC d
+  | .and a b | .or a b => flatC a && flatC b
 
 def Lens.ok (l : Lens) : Bool := flat l.len && match l.base with
   | .at _ _ => false
@@ -359,11 +368,40 @@ theorem flat_val {as : List Val} {gs ps : List (BitVec 64)} {zs : List Nat} {M :
   induction t with
   | lit n => exact fun _ => rfl
   | arg i => exact fun _ => rfl
-  | add a b iha ihb | mul a b iha ihb =>
+  | add a b iha ihb | sub a b iha ihb | mul a b iha ihb =>
     intro h
     simp only [flat, Bool.and_eq_true] at h
     simp only [Tm.val, iha h.1, ihb h.2]
+  | ite o x y a b ihx ihy iha ihb =>
+    intro h
+    simp only [flat, Bool.and_eq_true] at h
+    simp only [Tm.val, ihx h.1.1.1, ihy h.1.1.2, iha h.1.2, ihb h.2]
   | _ => intro h; cases h
+
+theorem flatC_val {as : List Val} {gs ps : List (BitVec 64)} {zs : List Nat} {M : Mem} (c : Cd) : flatC c = true → (c.P ⟨as, ps, zs, gs, M⟩ ↔ c.P (plainC as gs)) := by
+  induction c with
+  | tt => exact fun _ => Iff.rfl
+  | rel o x y =>
+    intro h
+    rw [flatC, Bool.and_eq_true] at h
+    have hx := flat_val (as := as) (gs := gs) (ps := ps) (zs := zs) (M := M) x h.1
+    have hy := flat_val (as := as) (gs := gs) (ps := ps) (zs := zs) (M := M) y h.2
+    cases o <;> (dsimp only [Cd.P]; rw [hx, hy])
+  | mod x k d =>
+    intro h
+    have hx := flat_val (as := as) (gs := gs) (ps := ps) (zs := zs) (M := M) x h
+    dsimp only [Cd.P]; rw [hx]
+  | not d ih =>
+    intro h
+    dsimp only [Cd.P]; rw [ih h]
+  | and a b iha ihb =>
+    intro h
+    rw [flatC, Bool.and_eq_true] at h
+    dsimp only [Cd.P]; rw [iha h.1, ihb h.2]
+  | or a b iha ihb =>
+    intro h
+    rw [flatC, Bool.and_eq_true] at h
+    dsimp only [Cd.P]; rw [iha h.1, ihb h.2]
 
 theorem lens_is {x : Ctx} {l : Lens} {ps : List Part} {b : BitVec 64} (h : l.ok = true) (hb : l.base.is x ps b) : b = l.at_ x.as x.gs := by
   unfold Lens.ok at h
@@ -414,27 +452,31 @@ theorem lens_hold {as : List Val} {gs ps0 : List (BitVec 64)} {zs0 : List Nat} {
 
 section
 
-variable {name : String} {ws : List Width} {rd wr : Bool} {ls : List Lens} {as : List Val} {gs ps : List (BitVec 64)} {zs : List Nat} {M : Mem}
+variable {name : String} {ws : List Width} {rd wr : Bool} {ls : List Lens} {cond : Cd} {as : List Val} {gs ps : List (BitVec 64)} {zs : List Nat} {M : Mem}
 
-theorem lens_room (h : (ofLens name ws rd wr ls).GivenAt ⟨as, ps, zs, gs, M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true) :
+theorem cond_plain (h : (ofLens name ws rd wr ls cond).GivenAt ⟨as, ps, zs, gs, M⟩) (hc : flatC cond = true) :
+    cond.P (plainC as gs) :=
+  (flatC_val cond hc).1 h.2.2
+
+theorem lens_room (h : (ofLens name ws rd wr ls cond).GivenAt ⟨as, ps, zs, gs, M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true) :
     ∀ b, b ∈ bufsOf as gs ls → b.1.toNat + b.2 < 2 ^ 64 := (lens_hold hrw _ ls ho h.1).1
 
-theorem lens_covers (h : (ofLens name ws rd wr ls).GivenAt ⟨as, ps, zs, gs, M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true) :
+theorem lens_covers (h : (ofLens name ws rd wr ls cond).GivenAt ⟨as, ps, zs, gs, M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true) :
     Covers (bufsOf as gs ls) M := (lens_hold hrw _ ls ho h.1).2.1
 
-theorem lens_gives (h : (ofLens name ws rd wr ls).GivenAt ⟨as, ps, zs, gs, M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true) {M' : Mem} {r : BitVec 64}
-    (hk : M' = M ∨ (wr = true ∧ ∀ x, Off (bufsOf as gs ls) x → M' x = M x)) : (ofLens name ws rd wr ls).Gives ⟨as, ps, zs, gs, M⟩ r M' := by
+theorem lens_gives (h : (ofLens name ws rd wr ls cond).GivenAt ⟨as, ps, zs, gs, M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true) {M' : Mem} {r : BitVec 64}
+    (hk : M' = M ∨ (wr = true ∧ ∀ x, Off (bufsOf as gs ls) x → M' x = M x)) : (ofLens name ws rd wr ls cond).Gives ⟨as, ps, zs, gs, M⟩ r M' := by
   refine ⟨True.intro, fun x hx => ?_⟩
   rcases hk with rfl | ⟨hw, hk⟩
   · rfl
   · exact hk x fun b hb => hx b ((lens_hold hrw _ ls ho h.1).2.2 hw b hb)
 
 theorem gets_lens {img : Mem} {o : OFn} {bs : List SBlk} {bs' : List Blk} {t : State} {entry : BitVec 64} {I : Nat → List Val → Prop} {ans : List Answer} {us : List Val}
-    (hH : (ofLens name ws rd wr ls).GivenAt ⟨as, ps, zs, gs, M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true) (hp : Pre img entry o.u.sig.depth t)
+    (hH : (ofLens name ws rd wr ls cond).GivenAt ⟨as, ps, zs, gs, M⟩) (hrw : (rd || wr) = true) (ho : ls.all Lens.ok = true) (hp : Pre img entry o.u.sig.depth t)
     (hM : Lends img o.u.sig.depth t M) (hs : Safe o bs t us M ans) (hb : bs.map SBlk.strip = bs') (hf : o.free = false) (hr : o.u.sig.fret = false)
     (hk : bs'.all (fun b => b.moves.all noStore) = true ∨ (wr = true ∧ bs'.all (fun b => b.moves.all noAsk) = true ∧
       (∀ h vs, I h vs → BlkP (bufsOf as gs ls) I (blockAt bs' h) vs) ∧ I 0 us)) :
-    ∃ j u r M', runN j t = some u ∧ ResAt u o.u.sig.ret r ∧ Came img o.u.sig.keep M M' t u ∧ (ofLens name ws rd wr ls).Gives ⟨as, ps, zs, gs, M⟩ (zx o.u.sig.ret r) M' := by
+    ∃ j u r M', runN j t = some u ∧ ResAt u o.u.sig.ret r ∧ Came img o.u.sig.keep M M' t u ∧ (ofLens name ws rd wr ls cond).Gives ⟨as, ps, zs, gs, M⟩ (zx o.u.sig.ret r) M' := by
   obtain ⟨_, k, r, M', h1, j, u, h2, h3, h4⟩ := hs
   have h5 := outerS_strip k h1
   rw [hb] at h5

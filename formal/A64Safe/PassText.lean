@@ -19,13 +19,24 @@ def lenOf (a : OutRow.Arg) : Option Need.Tm :=
 def tmSrc : Need.Tm → String
   | .lit n => s!"(.lit {n})"
   | .arg i => s!"(.arg {i})"
+  | .add a b => s!"(.add {tmSrc a} {tmSrc b})"
+  | .sub a b => s!"(.sub {tmSrc a} {tmSrc b})"
   | .mul a b => s!"(.mul {tmSrc a} {tmSrc b})"
+  | .ite o x y a b => s!"(.ite {match o with | .eq => ".eq" | .le => ".le"} {tmSrc x} {tmSrc y} {tmSrc a} {tmSrc b})"
   | _ => "(.lit 0)"
 
-def baseSrc : Need.Base → String
-  | .arg i => s!".arg {i}"
-  | .glob k => s!".glob {k}"
-  | .at _ _ => ".arg 0"
+def cdSrc : Need.Cd → String
+  | .tt => ".tt"
+  | .rel o x y => s!"(.rel {match o with | .eq => ".eq" | .le => ".le"} {tmSrc x} {tmSrc y})"
+  | .mod x k d => s!"(.mod {tmSrc x} {k} {d})"
+  | .not d => s!"(.not {cdSrc d})"
+  | .and a b => s!"(.and {cdSrc a} {cdSrc b})"
+  | .or a b => s!"(.or {cdSrc a} {cdSrc b})"
+
+def casesTm (z k : Nat) : List (Nat × Nat × Nat) → Need.Tm
+  | [] => .lit 0
+  | [(_, _, n)] => .lit (z * n)
+  | (_, hi, n) :: t => .ite .le (.arg k) (.lit hi) (.lit (z * n)) (casesTm z k t)
 
 def gpAt (args : List OutRow.Arg) (i : Nat) : Nat := ((args.take i).filter (!·.fl)).length
 
@@ -33,6 +44,28 @@ def toGp (args : List OutRow.Arg) : Need.Tm → Need.Tm
   | .arg i => .arg (gpAt args i)
   | .mul a b => .mul (toGp args a) (toGp args b)
   | t => t
+
+def condOf (args : List OutRow.Arg) (forms : List (Nat × ArgForm)) : Need.Cd :=
+  forms.foldl (fun acc (j, fm) => match fm with
+    | .upto k =>
+      let gi := gpAt args j
+      let gk := gpAt args k
+      let c := Need.Cd.and (.rel .le (.arg gi) (.arg gk)) (.rel .le (.sub (.arg gk) (.arg gi)) (.lit (2 ^ 63 - 1)))
+      match acc with | .tt => c | _ => .and acc c
+    | _ => acc) .tt
+
+def rangedLens (args : List OutRow.Arg) (forms : List (Nat × ArgForm)) : List Lens :=
+  args.zipIdx.filterMap fun (a, i) =>
+    if a.size == 0 then none
+    else match forms.lookup i with
+      | some (.cases k l) => some ⟨.arg (gpAt args i), casesTm a.size (gpAt args k) l⟩
+      | some (.upto k) => some ⟨.arg (gpAt args i), .sub (.arg (gpAt args k)) (.arg (gpAt args i))⟩
+      | _ => (lenOf a).map fun t => ⟨.arg (gpAt args i), toGp args t⟩
+
+def baseSrc : Need.Base → String
+  | .arg i => s!".arg {i}"
+  | .glob k => s!".glob {k}"
+  | .at _ _ => ".arg 0"
 
 def movesOf (l : OLifted) : List Move := l.blocks.flatMap (·.moves)
 
@@ -133,7 +166,8 @@ def Shape.dealSrc (s : Shape) (D : Deal) (ts : List Tie) : String :=
   let gs := ls (fun m => s!"g{m}") (List.range ng)
   let lens := s.lens.map fun l => s!"⟨{baseSrc l.base}, {tmSrc l.len}⟩"
   let ties := String.join (ts.map fun t => if t.own then s!"{t.name}.linked img (callee {t.g}) ∧ " else s!"(∀ t M, Obeys img (callee {t.g}) {f}.fn.room t (shelf noBlocks {f}.fn t M []) ({f}.fn.u.dealOf {t.g})) ∧ ")
-  s!"def {f}.contract : A64Safe.Need.Contract := A64Safe.Pass.ofLens \"{f}\" {ls wS s.words} {s.rd} {s.wr} [{", ".intercalate lens}]\n\n" ++
+  let condS := if s.contract.cond == .tt then "" else " " ++ cdSrc s.contract.cond
+  s!"def {f}.contract : A64Safe.Need.Contract := A64Safe.Pass.ofLens \"{f}\" {ls wS s.words} {s.rd} {s.wr} [{", ".intercalate lens}]{condS}\n\n" ++
   s!"def {f}.deal : A64Run.Deal := {D.record}\n\n" ++
   s!"theorem {f}.made : A64Safe.Pass.Made {f}.contract {wS u.sig.ret} {f}.deal := (A64Safe.Pass.made_of (D := \{ {f}.deal with keeps := [] }) (by kernel_rfl)).keeping {ls toString D.keeps}\n\n" ++
   s!"def {f}.linked (img : Mem) (entry : BitVec 64){gsBind "g" ng} : Prop :=\n  ∃ callee data : Nat → BitVec 64, entry.toNat % 4 = 0 ∧ Placed img entry {f}.fn.u.code callee data ∧ A64Run.Holds img {f}.fn.u.data data ∧\n    GMapOk {f}.fn {gs} data ∧ {ties}True\n\n" ++
@@ -190,6 +224,105 @@ def Shape.getsSrc (s : Shape) (said : String) (ts : List Tie) : String := Id.run
     let fit := if ts.isEmpty then "hp hM" else "(A64Safe.Pass.pre_less hp (by decide)) (A64Safe.Pass.lends_less hM (by decide))"
     out := out ++ s!"  kernel_exact {if own then "A64Safe.Excl.gets_tried" else if s.mixed then s!"A64Safe.Pass.gets_mixed (us := {us})" else "A64Safe.Pass.gets_nest"} (I := {f}.inv{as}{gas}) {if own then "(hx rfl) " else ""}hH rfl rfl {fit} {f}.certified (by kernel_rfl) rfl hi {ck} (by kernel_rfl)\n    hl hd hgmap rfl {at_} hs rfl ({f}.stays{as}{gas}{rs}) {inv} {keep} (by kernel_rfl)\n\n#print axioms {f}.gets\n\n"
   return out
+
+def casesProof (k : Nat) (pad : String := "    ") (idx : Nat := 0) : List (Nat × Nat × Nat) → String
+  | [] => s!"{pad}omega\n"
+  | [(lo, hi, _)] =>
+    s!"{pad}simp [show {lo} ≤ a{k}.toNat by omega, show a{k}.toNat ≤ {hi} by omega]\n"
+  | (lo, hi, _) :: t =>
+    s!"{pad}by_cases h{idx} : a{k}.toNat ≤ {hi}\n" ++
+    s!"{pad}· simp [h{idx}, show {lo} ≤ a{k}.toNat by omega]\n" ++
+    s!"{pad}· simp [h{idx}]\n" ++
+    casesProof k (pad ++ "  ") (idx + 1) t
+
+def rangedSrc (r : Req) (l : OLifted) : Option (Deal × String × List String) := do
+  let u := l.o.u
+  let hasPtrCall := !u.outs.isEmpty || u.code.any fun c => match c with | .word w => byReg w | _ => false
+  if stores l || hasPtrCall || u.sig.fret then failure
+  if !r.globs.isEmpty || !r.tabs.isEmpty || !r.words.isEmpty || !r.callees.isEmpty || !r.strangers.isEmpty then failure
+  if r.args.length > 8 || r.args.any (fun a => a.fl || a.text || !a.fields.isEmpty || a.live) then failure
+  if r.args.zipIdx.any (fun (_, i) => u.sig.locs.getD i i != i) then failure
+  let nCases := (r.forms.filter fun p => match p.2 with | .cases .. => true | _ => false).length
+  if nCases > 1 || r.forms.isEmpty then failure
+  let okForms := r.forms.all fun (i, fm) => match fm with
+    | .cases k _ => (r.args[i]?.map (·.size)).getD 0 > 0 && (r.args[k]?.map (fun a => a.size == 0 && a.wd == .w && !a.fl)).getD false
+    | .upto k => (r.args[i]?.map (·.size)).getD 0 == 1 && (r.args[k]?.map (fun a => a.size == 0 && a.wd == .x && !a.fl)).getD false
+    | .null _ => false
+  if !okForms then failure
+  let okPtrs := r.args.zipIdx.all fun (a, i) =>
+    if a.size == 0 then true
+    else if (r.forms.lookup i).isSome then true
+    else match a.cnt with
+      | .lit _ => true
+      | .arg j => (r.args[j]?.map (fun b => b.size == 0 && !b.fl)).getD false
+      | .none => false
+  if !okPtrs then failure
+  let (rows, regFull) := RegionRow.regions r.line
+  let f := r.name
+  if !rows.any (fun s => (s.splitOn s!"\twhole\topen\t{f}.settled\t").length == 2) || regFull == "" then failure
+  let body := match regFull.splitOn "open A64 A64Run\n\n" with
+    | _ :: rest => "open A64 A64Run\n\n".intercalate rest
+    | [] => regFull
+  let ws := u.sig.args
+  let lens := rangedLens r.args r.forms
+  let cond := condOf r.args r.forms
+  let c : Need.Contract := ofLens f ws true false lens cond
+  let D ← dealOf c u.sig.ret
+  let lensTx := lens.map fun ln => s!"⟨{baseSrc ln.base}, {tmSrc ln.len}⟩"
+  let condTx := if cond == .tt then "" else " " ++ cdSrc cond
+  let hasUpto := r.forms.any fun p => match p.2 with | .upto _ => true | _ => false
+  let ptrs := r.args.zipIdx.filter fun (a, _) => a.size > 0
+  let as := String.join (r.args.zipIdx.map fun (_, j) => s!" a{j}")
+  let mem (k : Nat) : String := String.join (List.replicate k "(List.mem_cons_of_mem _ ") ++ "List.mem_cons_self" ++ String.join (List.replicate k ")")
+  let mut out := body ++
+    s!"def {f}.contract : A64Safe.Need.Contract := A64Safe.Pass.ofLens \"{f}\" {ls wS ws} true false [{", ".intercalate lensTx}]{condTx}\n\n" ++
+    s!"def {f}.deal : A64Run.Deal := {D.record}\n\n" ++
+    s!"theorem {f}.made : A64Safe.Pass.Made {f}.contract {wS u.sig.ret} {f}.deal := (A64Safe.Pass.made_of (D := \{ {f}.deal with keeps := [] }) (by kernel_rfl)).keeping {ls toString D.keeps}\n\n" ++
+    s!"def {f}.linked (img : Mem) (entry : BitVec 64) : Prop :=\n  ∃ callee data : Nat → BitVec 64, entry.toNat % 4 = 0 ∧ Placed img entry {f}.fn.u.code callee data ∧ A64Run.Holds img {f}.fn.u.data data ∧\n    GMapOk {f}.fn [] data ∧ True\n\n" ++
+    s!"theorem {f}.aligned \{img : Mem} \{entry : BitVec 64} : {f}.linked img entry → entry.toNat % 4 = 0 := fun ⟨_, _, h, _⟩ => h\n\n" ++
+    s!"def {f}.tries : Bool := false\n\ntheorem {f}.gets (img : Mem) (entry : BitVec 64) (hk : {f}.linked img entry) :\n    A64Safe.Pass.Gets img entry {u.sig.depth} {f}.contract {wS u.sig.ret} {ls toString u.sig.keep} [] {f}.tries := by\n" ++
+    s!"  obtain ⟨callee, data, _, hl, hd, _, _⟩ := hk\n" ++
+    s!"  intro t as0 ps zs M _ _ hp hw0 ha hM hH\n"
+  for (a, j) in r.args.zipIdx do
+    out := out ++ s!"  obtain ⟨a{j}, as{j + 1}, rfl, hw{j + 1}⟩ := A64Safe.Pass.{if a.wd == .w then "cons_w" else "cons_x"} hw{j}\n"
+  out := out ++ s!"  obtain rfl := A64Safe.Pass.cons_nil hw{ws.length}\n"
+  let us := ls id (r.args.zipIdx.map fun (a, j) => s!"{wS a.wd} a{j}")
+  out := out ++ s!"  have hB : A64Safe.Covers (A64Safe.Pass.bufsOf {us} [] [{", ".intercalate lensTx}]) M := by kernel_exact A64Safe.Pass.lens_covers hH rfl rfl\n"
+  out := out ++ s!"  have hr : ∀ b, b ∈ A64Safe.Pass.bufsOf {us} [] [{", ".intercalate lensTx}] → b.1.toNat + b.2 < 2 ^ 64 := by kernel_exact A64Safe.Pass.lens_room hH rfl rfl\n"
+  if hasUpto then
+    out := out ++ s!"  have hcond := A64Safe.Pass.cond_plain hH rfl\n"
+    out := out ++ s!"  dsimp [A64Safe.Pass.plainC, A64Safe.Need.Cd.P, A64Safe.Need.Tm.val, A64Safe.Need.nthV, A64Safe.Need.natV, A64Safe.Need.wordV] at hcond\n"
+  out := out ++ s!"  dsimp [A64Safe.Pass.bufsOf, List.map, A64Safe.Pass.Lens.at_] at hB hr\n"
+  let mut rooms := ""
+  for (a, j) in ptrs do
+    match r.forms.lookup j with
+    | some (.cases k l) =>
+      let tm := tmSrc (casesTm a.size (gpAt r.args k) l)
+      out := out ++ s!"  have hc{j} : A64Safe.Need.Tm.val (A64Safe.Pass.plainC {us} []) {tm} = {f}.bytes{j} a{k} := by\n    dsimp [A64Safe.Pass.plainC, A64Safe.Need.Tm.val, A64Safe.Need.nthV, A64Safe.Need.natV, A64Safe.Need.wordV, A64Safe.Need.Rel1.P]\n    unfold {f}.bytes{j}\n    have := a{k}.isLt\n{casesProof k "    " 0 l}"
+      out := out ++ s!"  rw [hc{j}] at hB hr\n"
+    | _ => pure ()
+  out := out ++ s!"  dsimp [A64Safe.Pass.plainC, A64Safe.Need.Tm.val, A64Safe.Need.nthV, A64Safe.Need.natV, A64Safe.Need.wordV, A64Safe.Need.Rel1.P] at hB hr\n"
+  for (a, j) in ptrs do
+    match r.forms.lookup j with
+    | some (.upto k) =>
+      out := out ++ s!"  have hu{j} : a{j}.toNat ≤ a{k}.toNat := by omega\n"
+      out := out ++ s!"  have hv{j} : a{k}.toNat - a{j}.toNat < 2 ^ 63 := by omega\n"
+      rooms := rooms ++ s!" hu{j} hv{j}"
+    | some (.cases k _) =>
+      let idx := (ptrs.map (·.2)).idxOf j
+      out := out ++ s!"  have hb{j} : a{j}.toNat + {f}.bytes{j} a{k} < 2 ^ 64 := hr _ {mem idx}\n"
+      rooms := rooms ++ s!" hb{j}"
+    | _ =>
+      let idx := (ptrs.map (·.2)).idxOf j
+      let lenS := match a.cnt with | .lit n => toString (a.size * n) | .arg k => s!"{a.size} * a{k}.toNat" | .none => "0"
+      out := out ++ s!"  have hb{j} : a{j}.toNat + {lenS} < 2 ^ 64 := by have := hr _ {mem idx}; omega\n"
+      rooms := rooms ++ s!" hb{j}"
+  let hasOneMul := ptrs.any fun (a, i) => (r.forms.lookup i).isNone && a.size == 1 && match a.cnt with | .arg _ => true | _ => false
+  let covArg := if hasOneMul then "(by simpa only [Nat.one_mul] using hB)" else "hB"
+  let hsBind := if !dry l.blocks then "obtain ⟨_, _, hs⟩" else "have hs"
+  out := out ++ s!"  {hsBind} := {f}.settled img entry callee data hl hd t hp{as} (A64Safe.Pass.args_at rfl ha){rooms} M hM {covArg}\n"
+  out := out ++ s!"  kernel_exact A64Safe.Pass.gets_lens (bs' := {f}.blocks) hH rfl rfl hp hM hs (by kernel_rfl) (by kernel_rfl) rfl (I := fun _ _ => True) (.inl (by kernel_rfl))\n\n#print axioms {f}.gets\n\n"
+  return (D, out, if hasUpto then ["len:ptrdiff"] else [])
 
 def ownSrc (f : String) (u : A64Run.Fn) (ts : List Tie) (byPtr : Bool) (said : String) : Option String :=
   let depth := u.sig.depth
