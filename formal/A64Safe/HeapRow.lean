@@ -90,7 +90,7 @@ def placeText (w : Want) (c : Cx1) (a : BitVec 64) : String :=
   | [] => s!"address {a.toNat}"
 
 def spotsOf (w : Want) (c : Cx1) : List (BitVec 64 × Nat) :=
-  let l : List (BitVec 64 × Nat) := (w.bufIds.map fun i => (c.base.getD i 0#64, c.lens.getD i 0)) ++ (c.objs.toList.map fun (o : Obj) => (o.a, (shapeAt w.shapes o.t).size)) ++
+  let l : List (BitVec 64 × Nat) := ((w.bufIds.filter (· < w.args.length)).map fun i => (c.base.getD i 0#64, c.lens.getD i 0)) ++ (c.objs.toList.map fun (o : Obj) => (o.a, (shapeAt w.shapes o.t).size)) ++
     (c.fars w.shapes).map fun (_, _, p, n) => (p, n)
   l.filter fun s => s.1 != 0#64 && s.2 > 0
 

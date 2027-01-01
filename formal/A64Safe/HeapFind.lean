@@ -9,7 +9,7 @@ set_option linter.unusedVariables false
 namespace A64Safe.HeapRow
 
 open A64 A64Run A64Run.Plan A64Run.OutPlan A64Run.Emit A64Safe.Heap
-open A64Safe.OutRow (R rnd below pick Mach byteAt readAt writeAt anyVal natOf valOf widOf mixH dealValue)
+open A64Safe.OutRow (R rnd below pick Mach byteAt readAt writeAt anyVal natOf valOf widOf mixH dealValue Prov ProvEnv provOf provE provRhs)
 
 structure LenA where
   m : Nat := 0
@@ -183,7 +183,7 @@ def entry1 (w : Want) (lvl : Nat) (bend : Array Val → R (Array Val) := pure) :
       | _ => pure v
     vals := vals.push (valOf wd v)
   vals ← bend vals
-  for (sz, m) in w.globs.zipIdx do vals := vals.push (.x (BitVec.ofNat 64 (0x100000000 + m * 0x1000000)))
+  for (sz, m) in w.globs.zipIdx do vals := vals.push (.x (BitVec.ofNat 64 (0x5000000000 + m * 0x10000000)))
   for i in w.empties do
     if (measureCx w vals).2.getD i 1 == 0 && (← below 2) == 0 then vals := vals.set! i (.x 0#64)
   let (par0, lens0) := measureCx w vals
@@ -206,7 +206,7 @@ def entry1 (w : Want) (lvl : Nat) (bend : Array Val → R (Array Val) := pure) :
           init := b'.init.map fun (mw, x, v) => (mw, (if (x - a).toNat < s.size then x - a + q else x), v) }
     | _ => pure ()
   let (par, lens) := measureCx w vals
-  let table := w.datas.flatMap fun (m, bs) => bs.zipIdx.map fun (x, i) => (MemWidth.b, BitVec.ofNat 64 (0x100000000 + m * 0x1000000 + i), x.setWidth 64)
+  let table := w.datas.flatMap fun (m, bs) => bs.zipIdx.map fun (x, i) => (MemWidth.b, BitVec.ofNat 64 (0x5000000000 + m * 0x10000000 + i), x.setWidth 64)
   return ⟨vals, par, vals.map fun v => BitVec.ofNat 64 (natOf v), lens, b.objs, b.init ++ table.toArray, b.objs.size + 1, table,
     (w.args.zipIdx.filter fun ((_, k), i) => (match k with | .blk .. => true | _ => false) && natOf vals[i]! != 0).map fun (_, i) => (BitVec.ofNat 64 (natOf vals[i]!), lens.getD i 0)⟩
 
@@ -232,8 +232,9 @@ structure Evt where
   why : String := ""
   blks : List (BitVec 64 × Nat) := []
   dead : List (BitVec 64 × Nat) := []
+  prov : Prov := .plain
 
-instance : Inhabited Evt := ⟨⟨0, 0, false, .x, ⟨.x, false, .x⟩, .x, 0, envOf [], .lit 0, 0#64, 0#64, 0, 0, 0, false, false, "", [], []⟩⟩
+instance : Inhabited Evt := ⟨⟨0, 0, false, .x, ⟨.x, false, .x⟩, .x, 0, envOf [], .lit 0, 0#64, 0#64, 0, 0, 0, false, false, "", [], [], .plain⟩⟩
 
 structure Run1 where
   q : Mach
@@ -246,6 +247,8 @@ structure Run1 where
   over : Bool := false
   skew : Bool := false
   odd : List String := []
+  written : Std.HashMap UInt64 Prov := {}
+  stackWritten : Std.HashMap Nat Prov := {}
 
 def hitCells (S : List Shape) (o : Obj) (a : BitVec 64) (n : Nat) : List (Nat × Heap.Cell × Nat) :=
   let d := (a - o.a).toInt
@@ -269,14 +272,33 @@ def argE (as : List Given) (i : Nat) (off : Size) : E := match as[i]?, off with
   | some (.val .x e), .lit k => plus e (BitVec.ofNat 64 k)
   | _, _ => .lit 0
 
-def goDeal (S : List Shape) (c : Cx1) (id pc : Nat) (D : Deal) (as : List Given) (n : Nat) (ρ : Env) (r : Run1) : R (BitVec 64 × Run1) := do
+def isModeledPtr (S : List Shape) (c : Cx1) (a : BitVec 64) : Bool :=
+  c.objs.any fun o =>
+    let s := shapeAt S o.t
+    s.cells.any fun (off, cell) =>
+      a == o.a + BitVec.ofNat 64 off &&
+      match cell with
+      | .link .. => true
+      | .val .x j => s.bufs.any (·.j == j)
+      | _ => false
+
+def provLoad1 (S : List Shape) (c : Cx1) (r : Run1) (l : Pull) (a : BitVec 64) : Prov :=
+  if l.mw == .x then
+    if isModeledPtr S c a then .buf 0
+    else match r.written.get? (UInt64.ofNat a.toNat) with
+      | some .deep => .deep
+      | some _ => .buf 0
+      | none => .deep
+  else .plain
+
+def goDeal (S : List Shape) (c : Cx1) (id pc : Nat) (D : Deal) (as : List Given) (n : Nat) (ρ : Env) (pe : ProvEnv) (r : Run1) : R (BitVec 64 × Prov × Run1) := do
   let vs := as.map (Given.ev ρ)
   if !D.strs.isEmpty || !D.cells.isEmpty || as.any (fun a => match a with | .own _ _ => true | _ => false) then
-    return (0#64, { r with odd := (if r.odd.contains D.name then r.odd else D.name :: r.odd), over := true })
+    return (0#64, .plain, { r with odd := (if r.odd.contains D.name then r.odd else D.name :: r.odd), over := true })
   let M : Mem := fun _ => none
   let mut r := r
   let ev (j : Nat) (st : Bool) (aE : E) (a : BitVec 64) (len : Nat) (why : String) (r : Run1) : Evt :=
-    ⟨subId id j, pc, st, .b, ⟨.b, false, .x⟩, .x, n, ρ, aE, a, 0#64, r.L, r.A, len, true, r.asked, why, r.blks, r.dead⟩
+    ⟨subId id j, pc, st, .b, ⟨.b, false, .x⟩, .x, n, ρ, aE, a, 0#64, r.L, r.A, len, true, r.asked, why, r.blks, r.dead, if why != "" then .buf 0 else provE pe aE⟩
   let on (p : Span) : Bool := p.when_.ev M M vs && !(p.null && (argAt vs p.at_).isNull)
   let at_ (p : Span) : BitVec 64 := (match argAt vs p.at_ with | .val (.x a) => a | _ => 0#64) + BitVec.ofNat 64 (sizeN vs [] p.off)
   for (p, j) in D.spans.zipIdx do
@@ -303,13 +325,20 @@ def goDeal (S : List Shape) (c : Cx1) (id pc : Nat) (D : Deal) (as : List Given)
         r := { r with evs := r.evs.push (ev D.spans.length true (argE as i (.lit 0)) p 0 "" r) }
         if S.any (·.heap) then r := { r with A := 0, L := 0 }
     | _ => pure ()
-  if D.gone then return (0#64, { r with over := true })
+  if D.gone then return (0#64, .plain, { r with over := true })
   let (v, _) ← dealValue vs [] [] D.back
+  let rp : Prov := match D.back with
+    | .fresh _ => .buf 0
+    | .same i | .inside i _ | .into i _ =>
+      match as[i]? with
+      | some (.val .x e) => provE pe e
+      | _ => .buf 0
+    | _ => .plain
   let off ← if r.skew then below 16 else pure 0
   let v := match D.back with | .fresh _ => if v == 0#64 || off > 8 then v else v + BitVec.ofNat 64 off | _ => v
   if let .fresh s := D.back then
     if v != 0#64 then r := { r with blks := (v, sizeN vs [] s) :: r.blks.filter (·.2 > 0) }
-  if !D.tidy then return (v, { r with q := { r.q with seed := ← rnd, w := {} }, L := 0 })
+  if !D.tidy then return (v, rp, { r with q := { r.q with seed := ← rnd, w := {} }, L := 0, written := {} })
   let s ← rnd
   for p in D.spans do
     let len := lenN vs [] p
@@ -317,38 +346,44 @@ def goDeal (S : List Shape) (c : Cx1) (id pc : Nat) (D : Deal) (as : List Given)
       let a := at_ p
       r := { r with
         q := { r.q with w := (List.range (min len 2048)).foldl (fun w i => let x := UInt64.ofNat (a + BitVec.ofNat 64 i).toNat; w.insert x (mixH x s >>> 9).toUInt8) r.q.w }
-        L := c.objs.foldl (fun L o => if (hitCells S o a len).isEmpty then L else min L o.rk) r.L }
-  return (v, r)
+        L := c.objs.foldl (fun L o => if (hitCells S o a len).isEmpty then L else min L o.rk) r.L
+        written := r.written.fold (fun m k pv => if overlaps1 (BitVec.ofNat 64 k.toNat) 8 a len then m else m.insert k pv) {} }
+  return (v, rp, r)
 
-def goM (S : List Shape) (c : Cx1) (h : Nat) : List Move → Nat → Nat → Env → Run1 → R (Nat × Env × Run1)
-  | [], _, n, ρ, r => return (n, ρ, r)
-  | .bind w x :: t, k, n, ρ, r => goM S c h t (k + 1) (n + 1) (ρ.set n (Val.mk w (x.ev ρ w))) r
-  | .load pc l aE :: t, k, n, ρ, r =>
+def goM (S : List Shape) (c : Cx1) (h : Nat) : List Move → Nat → Nat → Env → ProvEnv → Run1 → R (Nat × Env × ProvEnv × Run1)
+  | [], _, n, ρ, pe, r => return (n, ρ, pe, r)
+  | .bind w x :: t, k, n, ρ, pe, r => goM S c h t (k + 1) (n + 1) (ρ.set n (Val.mk w (x.ev ρ w))) (pe.set n (provRhs ρ pe x)) r
+  | .load pc l aE :: t, k, n, ρ, pe, r =>
     let a := aE.ev ρ .x
     let v := readAt r.q l a
-    goM S c h t (k + 1) (n + 1) (ρ.set n (Val.mk l.wd (of64 l.wd v)))
-      { r with evs := r.evs.push ⟨h * 1000 + k, pc, false, l.mw, l, l.wd, n, ρ, aE, a, v, r.L, r.A, l.mw.bytes, false, r.asked, "", r.blks, r.dead⟩ }
-  | .store pc mw aE w v :: t, k, n, ρ, r =>
+    let vp := provLoad1 S c r l a
+    let ap := provE pe aE
+    goM S c h t (k + 1) (n + 1) (ρ.set n (Val.mk l.wd (of64 l.wd v))) (pe.set n vp)
+      { r with evs := r.evs.push ⟨h * 1000 + k, pc, false, l.mw, l, l.wd, n, ρ, aE, a, v, r.L, r.A, l.mw.bytes, false, r.asked, "", r.blks, r.dead, ap⟩ }
+  | .store pc mw aE w v :: t, k, n, ρ, pe, r =>
     let a := aE.ev ρ .x
+    let ap := provE pe aE
+    let vp := provE pe v
     let v := zx w (v.ev ρ w)
-    goM S c h t (k + 1) n ρ { r with q := writeAt r.q mw a v, L := storeL S c r.L a v mw.bytes, evs := r.evs.push ⟨h * 1000 + k, pc, true, mw, ⟨mw, false, w⟩, w, n, ρ, aE, a, v, r.L, r.A, mw.bytes, false, r.asked, "", r.blks, r.dead⟩ }
-  | .ask _ _ :: t, k, n, ρ, r => do
+    let written := if mw == .x then r.written.insert (UInt64.ofNat a.toNat) vp else r.written.erase (UInt64.ofNat (a.toNat - a.toNat % 8))
+    goM S c h t (k + 1) n ρ pe { r with q := writeAt r.q mw a v, L := storeL S c r.L a v mw.bytes, written := written, evs := r.evs.push ⟨h * 1000 + k, pc, true, mw, ⟨mw, false, w⟩, w, n, ρ, aE, a, v, r.L, r.A, mw.bytes, false, r.asked, "", r.blks, r.dead, ap⟩ }
+  | .ask _ _ :: t, k, n, ρ, pe, r => do
     let x ← anyVal 64
     let d ← anyVal 64
     let s ← rnd
-    goM S c h t (k + 1) (n + 2) ((ρ.set n (.x (BitVec.ofNat 64 x))).set (n + 1) (.x (BitVec.ofNat 64 d))) { r with q := c.fixed.foldl (fun q (mw, a, v) => writeAt q mw a v) { r.q with seed := s, w := {} }, L := 0, A := if still S then r.A else 0, blks := [], asked := true }
-  | .deal pc _ D _ as :: t, k, n, ρ, r => do
-    let (v, r) ← goDeal S c (h * 1000 + k) pc D as n ρ r
+    goM S c h t (k + 1) (n + 2) ((ρ.set n (.x (BitVec.ofNat 64 x))).set (n + 1) (.x (BitVec.ofNat 64 d))) ((pe.set n .plain).set (n + 1) .plain) { r with q := c.fixed.foldl (fun q (mw, a, v) => writeAt q mw a v) { r.q with seed := s, w := {} }, L := 0, A := if still S then r.A else 0, blks := [], asked := true, written := {} }
+  | .deal pc _ D _ as :: t, k, n, ρ, pe, r => do
+    let (v, rp, r) ← goDeal S c (h * 1000 + k) pc D as n ρ pe r
     let d ← anyVal 64
-    if r.over then return (n + 2, ρ, r)
-    goM S c h t (k + 1) (n + 2) ((ρ.set n (.x v)).set (n + 1) (.x (BitVec.ofNat 64 d))) r
-  | .live pc aE :: t, k, n, ρ, r =>
+    if r.over then return (n + 2, ρ, pe, r)
+    goM S c h t (k + 1) (n + 2) ((ρ.set n (.x v)).set (n + 1) (.x (BitVec.ofNat 64 d))) ((pe.set n rp).set (n + 1) .plain) r
+  | .live pc aE :: t, k, n, ρ, pe, r =>
     if aE.ev ρ .x == 0#64 then
-      return (n, ρ, { r with over := true, evs := r.evs.push ⟨h * 1000 + k, pc, false, .x, ⟨.x, false, .x⟩, .x, n, ρ, aE, 0#64, 0#64, r.L, r.A, 1, true, r.asked, "a call through a null pointer", r.blks, r.dead⟩ })
-    else goM S c h t (k + 1) n ρ r
-  | .fop w g as :: t, k, n, ρ, r => goM S c h t (k + 1) (n + 1) (ρ.set n (Val.mk w (fopT w g (argVals ρ as)))) r
-  | .free :: t, k, n, ρ, r => do
-    goM S c h t (k + 1) (n + 1) (ρ.set n (.x (BitVec.ofNat 64 (← anyVal 64)))) { r with asked := true }
+      return (n, ρ, pe, { r with over := true, evs := r.evs.push ⟨h * 1000 + k, pc, false, .x, ⟨.x, false, .x⟩, .x, n, ρ, aE, 0#64, 0#64, r.L, r.A, 1, true, r.asked, "a call through a null pointer", r.blks, r.dead, provE pe aE⟩ })
+    else goM S c h t (k + 1) n ρ pe r
+  | .fop w g as :: t, k, n, ρ, pe, r => goM S c h t (k + 1) (n + 1) (ρ.set n (Val.mk w (fopT w g (argVals ρ as)))) (pe.set n .plain) r
+  | .free :: t, k, n, ρ, pe, r => do
+    goM S c h t (k + 1) (n + 1) (ρ.set n (.x (BitVec.ofNat 64 (← anyVal 64)))) (pe.set n .plain) { r with asked := true }
 
 def nodes : Prog → Nat
   | .ret _ => 1
@@ -363,51 +398,58 @@ structure Leap where
   as : List Val
   n : Nat
   ρ : Env
+  ps : List Prov := []
 
 inductive Out1 where
   | ret (r : BitVec 64)
   | jump (l : Leap)
   | stuck (st : Bool) (off : BitVec 64) (n : Nat)
 
-def goB (S : List Shape) (c : Cx1) (h : Nat) (free : Bool) (rw : Width) : Prog → Nat → Nat → Env → Run1 → R (Out1 × Run1)
-  | .ret e, _, _, ρ, r => return (.ret (zx rw (e.ev ρ rw)), r)
-  | .bind w x k, i, n, ρ, r => goB S c h free rw k i (n + 1) (ρ.set n (Val.mk w (x.ev ρ w))) r
-  | .ite cd t f, i, n, ρ, r => if cd.ev ρ then goB S c h free rw t (i + 1) n ρ r else goB S c h free rw f (i + 1 + nodes t) n ρ r
-  | .jump g as, i, n, ρ, r => return (.jump ⟨h * 1000 + i, g, argVals ρ as, n, ρ⟩, r)
-  | .callT w g as k, i, n, ρ, r => goB S c h free rw k i (n + 1) (ρ.set n (Val.mk w (noCalls.t w g (argVals ρ as)))) r
-  | .callP w g as k, i, n, ρ, r =>
+def goB (S : List Shape) (c : Cx1) (h : Nat) (free : Bool) (rw : Width) : Prog → Nat → Nat → Env → ProvEnv → Run1 → R (Out1 × Run1)
+  | .ret e, _, _, ρ, _, r => return (.ret (zx rw (e.ev ρ rw)), r)
+  | .bind w x k, i, n, ρ, pe, r => goB S c h free rw k i (n + 1) (ρ.set n (Val.mk w (x.ev ρ w))) (pe.set n (provRhs ρ pe x)) r
+  | .ite cd t f, i, n, ρ, pe, r => if cd.ev ρ then goB S c h free rw t (i + 1) n ρ pe r else goB S c h free rw f (i + 1 + nodes t) n ρ pe r
+  | .jump g as, i, n, ρ, pe, r => return (.jump ⟨h * 1000 + i, g, argVals ρ as, n, ρ, as.map (fun (_, e) => provE pe e)⟩, r)
+  | .callT w g as k, i, n, ρ, pe, r => goB S c h free rw k i (n + 1) (ρ.set n (Val.mk w (noCalls.t w g (argVals ρ as)))) (pe.set n .plain) r
+  | .callP w g as k, i, n, ρ, pe, r =>
     match as with
     | [(_, aE), (_, .lit pc)] =>
       let l := pullOf w (g - outBase)
       let a := aE.ev ρ .x
       let v := readAt r.q l a
-      goB S c h free rw k (i + 1) (n + 1) (ρ.set n (Val.mk w (of64 w v))) { r with evs := r.evs.push ⟨h * 1000 + i, pc, false, l.mw, l, w, n, ρ, aE, a, v, r.L, r.A, l.mw.bytes, false, r.asked, "", r.blks, r.dead⟩ }
+      let vp := provLoad1 S c r l a
+      let ap := provE pe aE
+      goB S c h free rw k (i + 1) (n + 1) (ρ.set n (Val.mk w (of64 w v))) (pe.set n vp) { r with evs := r.evs.push ⟨h * 1000 + i, pc, false, l.mw, l, w, n, ρ, aE, a, v, r.L, r.A, l.mw.bytes, false, r.asked, "", r.blks, r.dead, ap⟩ }
     | _ => return (.stuck false 0#64 0, r)
-  | .load w off k, i, n, ρ, r => do
+  | .load w off k, i, n, ρ, pe, r => do
     match ldW r.q.z (off.ev ρ .x) w with
-    | some v => goB S c h free rw k i (n + 1) (ρ.set n (Val.mk w v)) r
+    | some v =>
+      let vp := if w == .x then (r.stackWritten.get? (off.ev ρ .x).toNat).getD .plain else .plain
+      goB S c h free rw k i (n + 1) (ρ.set n (Val.mk w v)) (pe.set n vp) r
     | none =>
-      if free then goB S c h free rw k i (n + 1) (ρ.set n (Val.mk w (BitVec.ofNat w.bits (← anyVal w.bits)))) r
+      if free then goB S c h free rw k i (n + 1) (ρ.set n (Val.mk w (BitVec.ofNat w.bits (← anyVal w.bits)))) (pe.set n .plain) r
       else return (.stuck false (off.ev ρ .x) (bytesOf w), r)
-  | .store w size off v k, i, n, ρ, r =>
+  | .store w size off v k, i, n, ρ, pe, r =>
     match stW size r.q.z (off.ev ρ .x) w (v.ev ρ w) with
-    | some z => goB S c h free rw k i n ρ { r with q := { r.q with z := z } }
-    | none => if free then goB S c h free rw k i n ρ r else return (.stuck true (off.ev ρ .x) (bytesOf w), r)
-  | .loadN h1 off k, i, n, ρ, r => do
+    | some z =>
+      let sw := if w == .x then r.stackWritten.insert (off.ev ρ .x).toNat (provE pe v) else r.stackWritten.erase ((off.ev ρ .x).toNat - (off.ev ρ .x).toNat % 8)
+      goB S c h free rw k i n ρ pe { r with q := { r.q with z := z }, stackWritten := sw }
+    | none => if free then goB S c h free rw k i n ρ pe r else return (.stuck true (off.ev ρ .x) (bytesOf w), r)
+  | .loadN h1 off k, i, n, ρ, pe, r => do
     match ldN r.q.z (off.ev ρ .x) h1 with
-    | some v => goB S c h free rw k i (n + 1) (ρ.set n (Val.mk .w v)) r
+    | some v => goB S c h free rw k i (n + 1) (ρ.set n (Val.mk .w v)) (pe.set n .plain) r
     | none =>
-      if free then goB S c h free rw k i (n + 1) (ρ.set n (Val.mk .w (BitVec.ofNat 32 ((← anyVal 32) % 2 ^ (8 * nBytes h1))))) r
+      if free then goB S c h free rw k i (n + 1) (ρ.set n (Val.mk .w (BitVec.ofNat 32 ((← anyVal 32) % 2 ^ (8 * nBytes h1))))) (pe.set n .plain) r
       else return (.stuck false (off.ev ρ .x) (nBytes h1), r)
-  | .storeN h1 size off v k, i, n, ρ, r =>
+  | .storeN h1 size off v k, i, n, ρ, pe, r =>
     match stN size r.q.z (off.ev ρ .x) h1 (v.ev ρ .w) with
-    | some z => goB S c h free rw k i n ρ { r with q := { r.q with z := z } }
-    | none => if free then goB S c h free rw k i n ρ r else return (.stuck true (off.ev ρ .x) (nBytes h1), r)
+    | some z => goB S c h free rw k i n ρ pe { r with q := { r.q with z := z }, stackWritten := r.stackWritten.erase ((off.ev ρ .x).toNat - (off.ev ρ .x).toNat % 8) }
+    | none => if free then goB S c h free rw k i n ρ pe r else return (.stuck true (off.ev ρ .x) (nBytes h1), r)
 
-def goBlk1 (S : List Shape) (c : Cx1) (h : Nat) (free : Bool) (rw : Width) (b : Blk) (as : List Val) (r : Run1) : R (Out1 × Run1) := do
-  let (n, ρ, r) ← goM S c h b.moves 0 as.length (envOf as) r
+def goBlk1 (S : List Shape) (c : Cx1) (h : Nat) (free : Bool) (rw : Width) (b : Blk) (as : List Val) (r : Run1) (ps : List Prov := []) : R (Out1 × Run1) := do
+  let (n, ρ, pe, r) ← goM S c h b.moves 0 as.length (envOf as) (provOf ps) r
   if r.over then return (.ret 0#64, r)
-  goB S c h free rw b.body b.moves.length n ρ r
+  goB S c h free rw b.body b.moves.length n ρ pe r
 
 structure Place where
   p : BitVec 64
@@ -476,6 +518,7 @@ def drive1 (w : Want) (l : OLifted) (lvls : List Nat) (tries steps : Nat) (on : 
       let mut r : Run1 := { q := startMem c seed (if on.isSome then w.lits else #[]), L := c.top, A := c.top, blks := c.blks }
       let mut h := 0
       let mut as := c.as
+      let mut ps : List Prov := w.args.zipIdx.map (fun ((_, k), i) => if k.isPtr then .buf i else .plain) ++ (List.range w.globs.length).map (fun m => .buf (w.args.length + m))
       let mut fuel := steps
       s := { s with runs := s.runs + 1 }
       while fuel > 0 do
@@ -490,14 +533,18 @@ def drive1 (w : Want) (l : OLifted) (lvls : List Nat) (tries steps : Nat) (on : 
           let k ← below (s.met[h]! + 1)
           if k < 1500 then s := { s with heads := s.heads.modify h (·.set! k here) }
         s := { s with met := s.met.modify h (· + 1) }
-        let (x, r') ← goBlk1 w.shapes c h false l.o.u.sig.ret bs[h]! as.toList { r with evs := #[] }
+        let (x, r') ← goBlk1 w.shapes c h false l.o.u.sig.ret bs[h]! as.toList { r with evs := #[] } ps
         s ← s.take w.shapes c r'.evs
         for o in r'.odd do if !s.odd.contains o then s := { s with odd := o :: s.odd }
         if let some e := r'.evs.find? fun e => !goodE w c e then
           let close := fun (a : BitVec 64) => let near := fun (p : BitVec 64) => (a - p).toInt.natAbs < 2 ^ 23
             c.base.any near || c.objs.any (fun o => near o.a) || e.blks.any (fun b => near b.1) || e.dead.any (fun b => near b.1) || (c.fars w.shapes).any fun (_, _, p, _) => near p
           let base := fun a => (w.args.zipIdx.any fun ((_, k), j) => k.isPtr && c.base[j]? == some a) || (c.fars w.shapes).any fun (_, _, p, _) => p == a
-          if e.asked || e.why == "a call through a null pointer" || !w.globs.isEmpty && e.a.toNat ≥ 65536 && !close e.a || e.why.endsWith "not a live block" && base e.a && !(e.dead.any fun (q, _) => q == e.a) then s := { s with maybe := some e.pc }
+          let deepPtr := e.why == "" && match e.prov with
+            | .deep => true
+            | .blur _ => !close e.a
+            | _ => false
+          if e.asked || deepPtr || e.why == "a call through a null pointer" || !w.globs.isEmpty && e.a.toNat ≥ 65536 && !close e.a || e.why.endsWith "not a live block" && base e.a && !(e.dead.any fun (q, _) => q == e.a) then s := { s with maybe := some e.pc }
           else if s.bad.isNone then s := { s with bad := some (c, e, seed) }
           break
         r := r'
@@ -517,6 +564,7 @@ def drive1 (w : Want) (l : OLifted) (lvls : List Nat) (tries steps : Nat) (on : 
             if j < 300 then s := { s with trans := s.trans.insert key (t.set! j (here, there)) }
           h := lp.h
           as := lp.as.toArray
+          ps := lp.ps
         if fuel == 0 then s := { s with loops := s.loops + 1 }
   return s
 

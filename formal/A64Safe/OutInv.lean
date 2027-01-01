@@ -157,6 +157,7 @@ structure Mach where
   made : Bool := false
   vague : Option Nat := none
   hard : Array (BitVec 64 × Nat) := #[]
+  written : Std.HashMap UInt64 Prov := {}
 
 def Mach.say (q : Mach) (e : Ev) : Mach :=
   if q.blocks.any fun (p, s) => s > 0 && (e.a - p).toNat + e.n ≤ s then q else { q with tr := q.tr.push e }
@@ -228,13 +229,20 @@ def writeFields (q : Mach) (fs : Array (BitVec 64 × BitVec 64 × Nat)) : Mach :
 def overlapBytes (a : BitVec 64) (n : Nat) (p : BitVec 64) : Bool :=
   (List.range n).any fun i => (List.range 8).any fun j => a + BitVec.ofNat 64 i == p + BitVec.ofNat 64 j
 
+def provStore (pe : ProvEnv) (v : E) : Prov :=
+  match provE pe v with
+  | .buf i => .buf i
+  | .blur i => .blur i
+  | .deep => .deep
+  | .plain => match v with | .lit 0 => .buf 0 | _ => .deep
+
 def provLoad (q : Mach) (l : Pull) (a : BitVec 64) : Prov :=
   if l.mw == .x then
     match q.fields.find? (fun f => f.1 == a) with
     | some (_, _, fid) => .buf fid
     | none => match q.words.find? (fun f => f.1 == a) with
       | some (_, _, fid) => .buf fid
-      | none => .deep
+      | none => (q.written.get? (UInt64.ofNat a.toNat)).getD .deep
   else .plain
 
 def memOf (q : Mach) : Mem := fun x => some (BitVec.ofNat 8 (byteAt q (UInt64.ofNat x.toNat)).toNat)
@@ -374,7 +382,8 @@ def dealStep (hv : Bool) (pc up : Nat) (D : Deal) (vs : List Got) (pe : List Pro
       | .val (.x a) =>
         q := { q with
           w := (List.range l.size).foldl (fun w i => w.insert (UInt64.ofNat (a + BitVec.ofNat 64 i).toNat) (UInt8.ofNat (l[i]!).toNat)) q.w
-          fields := q.fields.filter fun (p, _, _) => !overlaps a l.size p 8 }
+          fields := q.fields.filter fun (p, _, _) => !overlaps a l.size p 8
+          written := q.written.fold (fun m k pv => if overlaps a l.size (BitVec.ofNat 64 k.toNat) 8 then m else m.insert k pv) {} }
       | _ => pure ()
     return (r, rp, q)
   if D.prints then q := { q with vague := q.vague <|> some q.tr.size }
@@ -385,12 +394,13 @@ def dealStep (hv : Bool) (pc up : Nat) (D : Deal) (vs : List Got) (pe : List Pro
     q := { q with z := fun x => match ws.find? (ownHit x) with
       | some (.own _ o, _, f) => if Nat.blt (x - o).toNat f then some (az (x + BitVec.ofNat 64 up)) else (z x).map fun _ => az (x + BitVec.ofNat 64 up)
       | _ => z x }
-  if !D.tidy then return (r, rp, { q with seed := s, w := {}, fields := #[] })
+  if !D.tidy then return (r, rp, { q with seed := s, w := {}, fields := #[], written := {} })
   for w in ws do
     if let (.val (.x a), k, _) := w then
       q := { q with
         w := (List.range (min k 2048)).foldl (fun w i => let x := UInt64.ofNat (a + BitVec.ofNat 64 i).toNat; w.insert x (mixH x s >>> 9).toUInt8) q.w
-        fields := q.fields.filter fun (p, _, _) => !overlaps a k p 8 }
+        fields := q.fields.filter fun (p, _, _) => !overlaps a k p 8
+        written := q.written.fold (fun m key pv => if overlaps a k (BitVec.ofNat 64 key.toNat) 8 then m else m.insert key pv) {} }
   return (r, rp, q)
 
 def goMoves (hv : Bool) : List Move → Nat → Env → ProvEnv → Mach → R (Nat × Env × ProvEnv × Mach)
@@ -408,7 +418,9 @@ def goMoves (hv : Bool) : List Move → Nat → Env → ProvEnv → Mach → R (
     let ap := provE pe a
     let a := a.ev ρ .x
     let q := writeAt q mw a (zx w (v.ev ρ w))
-    let q := { q with fields := q.fields.filter fun (p, _, _) => !overlapBytes a mw.bytes p }
+    let written := if mw == .x then q.written.insert (UInt64.ofNat a.toNat) (provStore pe v)
+      else q.written.erase (UInt64.ofNat (a.toNat - a.toNat % 8))
+    let q := { q with fields := q.fields.filter fun (p, _, _) => !overlapBytes a mw.bytes p, written := written }
     let q := if tabHit q a mw.bytes then { q with tr := q.tr.push ⟨pc, 0#64, 2 ^ 63, true, .buf 0, "a store into a place that has to keep its value", true⟩ } else q
     goMoves hv t n ρ pe (q.say ⟨pc, a, mw.bytes, true, ap, "", true⟩)
   | .ask _ _ :: t, n, ρ, pe, q => do
@@ -416,7 +428,7 @@ def goMoves (hv : Bool) : List Move → Nat → Env → ProvEnv → Mach → R (
     let d ← anyVal 64 q.near
     let s ← rnd
     goMoves hv t (n + 2) ((ρ.set n (.x (BitVec.ofNat 64 r))).set (n + 1) (.x (BitVec.ofNat 64 d)))
-      ((pe.set n .deep).set (n + 1) .plain) { q with seed := s, w := {}, fields := #[], made := true }
+      ((pe.set n .deep).set (n + 1) .plain) { q with seed := s, w := {}, fields := #[], made := true, written := {} }
   | .live pc a :: t, n, ρ, pe, q =>
     let v := (a.ev ρ .x).toNat
     let q := if v < 0x400000 || v ≥ 0x420000 then { q with stray := true } else q
