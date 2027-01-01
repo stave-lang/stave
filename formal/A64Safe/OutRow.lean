@@ -333,7 +333,7 @@ def sizeText (r : Req) : String :=
     (r.areas.filter (·.guess)).map fun a => s!"; no symbol gives the size of g{a.j}, {r.globs.getD a.j 0} bytes are taken")
 
 def countText (args : List Arg) (argc : Nat) (c : Cx) : String :=
-  ", ".intercalate (((c.as.zip args).zipIdx.filter fun ((v, a), _) => !a.block || natOf v != 0).map fun ((v, a), j) =>
+  ", ".intercalate (((c.as.zip args).zipIdx.filter fun ((v, a), j) => (j < argc || a.size > 0) && (!a.block || natOf v != 0) && !(j >= argc && (a.ghost || a.held))).map fun ((v, a), j) =>
     if a.size > 0 then s!"{bufName argc j ((args.filter fun a => !a.block).length - argc)} -> {match (c.bufs.find? (·.1 == j)) with | some (_, _, n) => toString n | none => "?"} bytes" else s!"a{j} = {natOf v}")
 
 structure Verdict where
@@ -341,40 +341,319 @@ structure Verdict where
   more : String := ""
   facts : String := ""
   lean : String := ""
+  hit : Option (Cx × UInt64) := none
 
 def onlyWords (r : Req) : Bool :=
   r.code.all fun s => match s with | .word _ => true | _ => false
 
-def startOf (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) : State :=
+def isRoSec (s : String) : Bool :=
+  s == ".rodata" || s == ".data.rel.ro" || s.startsWith ".rodata." || s.startsWith ".data.rel.ro."
+
+def leBytes64 (v : BitVec 64) : List (BitVec 8) :=
+  (List.range 8).map fun k => v.extractLsb' (8 * k) 8
+
+def slotScale : LoMem → Nat
+  | .ldr mw _ _ | .str mw _ => mw.scale
+  | .fldr | .fstr => 3
+
+def slotBase? : LoMem → Option (BitVec 32)
+  | .ldr .b false .w => some 0x39400000#32
+  | .ldr .h false .w => some 0x79400000#32
+  | .ldr .w false .w => some 0xb9400000#32
+  | .ldr .x false .x => some 0xf9400000#32
+  | .ldr .b true .w => some 0x39c00000#32
+  | .ldr .b true .x => some 0x39800000#32
+  | .ldr .h true .w => some 0x79c00000#32
+  | .ldr .h true .x => some 0x79800000#32
+  | .ldr .w true .x => some 0xb9800000#32
+  | .str .b .w => some 0x39000000#32
+  | .str .h .w => some 0x79000000#32
+  | .str .w .w => some 0xb9000000#32
+  | .str .x .x => some 0xf9000000#32
+  | .fldr => some 0xfd400000#32
+  | .fstr => some 0xfd000000#32
+  | _ => none
+
+def encodeSlot (pc : BitVec 64) (callee : Nat → Option (BitVec 64)) (data : Nat → Option (BitVec 64)) : Slot → Option (BitVec 32)
+  | .word w => some w
+  | .call k => do
+    let dst ← callee k
+    let d : Int := (dst.toNat : Int) - (pc.toNat : Int)
+    if d % 4 != 0 then none else
+    let imm := d / 4
+    if -0x2000000 ≤ imm && imm < 0x2000000 then some (0x94000000#32 ||| (BitVec.ofInt 26 imm).setWidth 32) else none
+  | .tail k => do
+    let dst ← callee k
+    let d : Int := (dst.toNat : Int) - (pc.toNat : Int)
+    if d % 4 != 0 then none else
+    let imm := d / 4
+    if -0x2000000 ≤ imm && imm < 0x2000000 then some (0x14000000#32 ||| (BitVec.ofInt 26 imm).setWidth 32) else none
+  | .page rd k => do
+    let dst ← data k
+    let d : Int := ((pageOf dst).toNat : Int) - ((pageOf pc).toNat : Int)
+    if d % 4096 != 0 then none else
+    let imm := d / 4096
+    if -0x100000 ≤ imm && imm < 0x100000 then
+      let u := BitVec.ofInt 21 imm
+      some (0x90000000#32 ||| ((u.extractLsb' 0 2).setWidth 32 <<< 29) ||| ((u.extractLsb' 2 19).setWidth 32 <<< 5) ||| rd.setWidth 32)
+    else none
+  | .addLo rd rn k => do
+    let dst ← data k
+    some (0x91000000#32 ||| ((dst &&& 0xfff#64).setWidth 32 <<< 10) ||| (rn.setWidth 32 <<< 5) ||| rd.setWidth 32)
+  | .adrAt rd k => do
+    let dst ← data k
+    let d : Int := (dst.toNat : Int) - (pc.toNat : Int)
+    if -0x100000 ≤ d && d < 0x100000 then
+      let u := BitVec.ofInt 21 d
+      some (0x10000000#32 ||| ((u.extractLsb' 0 2).setWidth 32 <<< 29) ||| ((u.extractLsb' 2 19).setWidth 32 <<< 5) ||| rd.setWidth 32)
+    else none
+  | .gotLo rt rn g _ => do
+    let dst ← data g
+    if dst.toNat % 8 != 0 then none else
+    let imm12 := ((dst &&& 0xfff#64) >>> 3).setWidth 32
+    some (0xf9400000#32 ||| (imm12 <<< 10) ||| (rn.setWidth 32 <<< 5) ||| rt.setWidth 32)
+  | .memLo op rt rn k => do
+    let dst ← data k
+    let base ← slotBase? op
+    let sc := slotScale op
+    if dst.toNat % (1 <<< sc) != 0 then none else
+    let imm12 := ((dst &&& 0xfff#64) >>> sc).setWidth 32
+    some (base ||| (imm12 <<< 10) ||| (rn.setWidth 32 <<< 5) ||| rt.setWidth 32)
+  | .loadD rt rn k => do
+    let dst ← data k
+    if dst.toNat % 8 != 0 then none else
+    let imm12 := ((dst &&& 0xfff#64) >>> 3).setWidth 32
+    some (0xfd400000#32 ||| (imm12 <<< 10) ||| (rn.setWidth 32 <<< 5) ||| rt.setWidth 32)
+  | .loadQ rt rn k => do
+    let dst ← data k
+    if dst.toNat % 16 != 0 then none else
+    let imm12 := ((dst &&& 0xfff#64) >>> 4).setWidth 32
+    some (0x3dc00000#32 ||| (imm12 <<< 10) ||| (rn.setWidth 32 <<< 5) ||| rt.setWidth 32)
+  | .litAt op rt k => do
+    let dst ← data k
+    let d : Int := (dst.toNat : Int) - (pc.toNat : Int)
+    if d % 4 != 0 then none else
+    let imm := d / 4
+    if !(-0x40000 ≤ imm && imm < 0x40000) then none else
+    let base ← match op with
+      | .ldr .w false .w => some 0x18000000#32
+      | .ldr .x false .x => some 0x58000000#32
+      | .ldr .w true .x => some 0x98000000#32
+      | _ => none
+    some (base ||| ((BitVec.ofInt 19 imm).setWidth 32 <<< 5) ||| rt.setWidth 32)
+  | .tabLo .. | .tls .. => none
+
+def plainCallName (s : String) : String := (((s.dropWhile (· == '!')).toString.splitOn "|").headD "")
+
+def roGlobsOk (r : Req) : Bool :=
+  r.tabs.isEmpty && r.merged.isEmpty && !r.areas.any (·.guess) && r.hazy.isEmpty &&
+  !r.code.any (fun s => match s with | .tls .. | .tabLo .. => true | _ => false) &&
+  r.globs.zipIdx.all fun (sz, m) =>
+    if sz == 0 then true
+    else if r.words.any (fun p => p.1 == m || p.2 == m) then true
+    else match r.datas.lookup m, r.firm.lookup m with
+      | some bs, some sec => bs.length == sz && isRoSec sec
+      | _, _ => false
+
+def overlap (a : BitVec 64) (an : Nat) (b : BitVec 64) (bn : Nat) : Bool :=
+  if an == 0 || bn == 0 then false else
+  let a0 := a.toNat
+  let b0 := b.toNat
+  a0 < b0 + bn && b0 < a0 + an
+
+structure Linked where
+  fnCode : List (BitVec 64 × List (BitVec 32))
+  memParts : List (BitVec 64 × List (BitVec 8))
+  depth : Nat
+  tags : List String
+
+def linkFn (root : Req) (rootDepth : Nat) (extraDepth : Nat) (allReqs : List Req) (rootOnly : Bool)
+    (extraBufs : List (BitVec 64 × List (BitVec 8))) (regs : List (BitVec 64)) (floats : List (BitVec 64))
+    (canaryVal : Nat → BitVec 64) : Option (Linked × State) := do
+  let maxFns := if rootOnly then 1 else 16
+  let mut queue : List Req := [root]
+  let mut placed : List (String × Req × BitVec 64) := [(root.name, root, 0x10000#64)]
+  let mut qi := 0
+  while qi < queue.length do
+    let some cur := queue[qi]? | break
+    qi := qi + 1
+    if !roGlobsOk cur || cur.code.length * 4 > 0x10000 then failure
+    let callNames := cur.callees ++ cur.strangers
+    let usedCalls := cur.code.filterMap fun s => match s with | .call g | .tail g => some g | _ => none
+    for g in usedCalls.eraseDups do
+      if !rootOnly then
+        if let some nm := (callNames[g]?).map plainCallName then
+          let matchesName (n : String) := plainCallName n == nm || plainCallName n == "old_" ++ nm
+          if !placed.any (fun p => matchesName p.1) then
+            if let some target := allReqs.find? fun q => matchesName q.name then
+              if roGlobsOk target && target.code.length * 4 ≤ 0x10000 && placed.length < maxFns then
+                let base := BitVec.ofNat 64 (0x10000 + placed.length * 0x10000)
+                placed := placed ++ [(target.name, target, base)]
+                queue := queue ++ [target]
+  let mut fnCode : List (BitVec 64 × List (BitVec 32)) := []
+  let mut synParts : List (BitVec 64 × List (BitVec 8)) := []
+  let mut tags : List String := []
+  let mut nextLit : Nat := 0x300000
+  let mut nextGot : Nat := 0x380000
+  let mut nextGlob : Nat := 0x400000
+  let mut totalDepth := rootDepth + extraDepth
+  for (_, r, base) in placed do
+    if r.name != root.name then
+      totalDepth := totalDepth + (match planO (askOf { r with callees := [], strangers := r.callees ++ r.strangers } []) with
+        | .ok l => l.o.u.sig.depth
+        | .error _ => 256)
+    let align16 (n : Nat) := (n + 15) / 16 * 16
+    let litBase := BitVec.ofNat 64 (align16 nextLit)
+    let gotBase := BitVec.ofNat 64 (align16 nextGot)
+    let gotSlots := (r.code.filterMap fun s => match s with | .gotLo _ _ g k => some (g, k) | _ => none).eraseDups
+    let gotIds := gotSlots.map (·.1)
+    let mut globAddrs : List (Nat × BitVec 64) := []
+    for (sz, m) in r.globs.zipIdx do
+      let need := sz > 0 || r.words.any (fun p => p.1 == m || p.2 == m)
+      if need then
+        let bytes := max 8 sz
+        let ga := BitVec.ofNat 64 (align16 nextGlob)
+        globAddrs := globAddrs ++ [(m, ga)]
+        nextGlob := align16 nextGlob + max 0x10000 ((bytes + 0xfff) / 0x1000 * 0x1000 + 0x1000)
+        if nextGlob ≥ 0x70000000 then failure
+    if !r.words.isEmpty && !tags.contains "guard:fixed" then tags := tags ++ ["guard:fixed"]
+    if !gotSlots.isEmpty && !tags.contains "got:fixed" then tags := tags ++ ["got:fixed"]
+    for (m, _) in r.datas do
+      if let some sec := r.firm.lookup m then
+        let tn := tableName sec
+        if !tags.contains tn then tags := tags ++ [tn]
+    for (m, ga) in globAddrs do
+      if let some bs := r.datas.lookup m then
+        synParts := synParts ++ [(ga, bs)]
+      else if r.words.any (·.1 == m) then
+        let target := (r.words.lookup m).bind (List.lookup · globAddrs)
+        let v := match target with | some tg => tg | none => canaryVal m
+        synParts := synParts ++ [(ga, leBytes64 v)]
+      else if r.words.any (·.2 == m) then
+        synParts := synParts ++ [(ga, leBytes64 (canaryVal m))]
+    let dataFn (k : Nat) : Option (BitVec 64) :=
+      if gotIds.contains k then some (gotBase + BitVec.ofNat 64 ((gotIds.idxOf k) * 16))
+      else match r.gmap.find? (·.1 == k) with
+        | some (_, m, off) => (globAddrs.lookup m).map (· + BitVec.ofNat 64 off)
+        | none => if k < r.data.length then some (litBase + BitVec.ofNat 64 (k * 8)) else none
+    for (v, k) in r.data.zipIdx do
+      synParts := synParts ++ [(litBase + BitVec.ofNat 64 (k * 8), leBytes64 v)]
+    nextLit := align16 nextLit + max 16 (r.data.length * 8)
+    for (g, k) in gotSlots do
+      let ga ← dataFn g
+      let kv ← dataFn k
+      synParts := synParts ++ [(ga, leBytes64 kv)]
+    nextGot := align16 nextGot + max 16 (gotSlots.length * 16)
+    if nextLit ≥ 0x380000 || nextGot ≥ 0x400000 then failure
+    let callNames := r.callees ++ r.strangers
+    let calleeFn (g : Nat) : Option (BitVec 64) :=
+      (callNames[g]?).map fun s =>
+        let nm := plainCallName s
+        ((placed.find? fun p => plainCallName p.1 == nm || plainCallName p.1 == "old_" ++ nm).map (·.2.2)).getD 0x280000#64
+    let mut words : List (BitVec 32) := []
+    for (sl, idx) in r.code.zipIdx do
+      let pc := base + BitVec.ofNat 64 (4 * idx)
+      let w ← encodeSlot pc calleeFn dataFn sl
+      words := words ++ [w]
+    if words.any widened && !tags.contains "isa:wide" then tags := tags ++ ["isa:wide"]
+    fnCode := fnCode ++ [(base, words)]
+  let depth := if totalDepth > 4096 then 0 else totalDepth
+  if totalDepth > 4096 then failure
+  let sp := 0x7fff0000#64
+  let stackLow := sp - BitVec.ofNat 64 depth
+  if extraBufs.length > 200 then failure
+  if extraBufs.any (fun (_, bs) => bs.length > 4096) then failure
+  if extraBufs.foldl (fun acc (_, bs) => acc + bs.length) 0 > 20480 then failure
+  let codeParts := fnCode.map fun (b, ws) => (b, bytesOfWords ws)
+  let allSyn := codeParts ++ (stackLow, List.replicate depth 0#8) :: synParts
+  let reserved := (0x280000#64, List.replicate 16 0#8) :: allSyn
+  for (p, bs) in extraBufs do
+    if p.toNat + bs.length > 2 ^ 64 then failure
+    if reserved.any (fun (q, qs) => overlap p bs.length q qs.length) then failure
+  let memParts := synParts ++ extraBufs
+  let start : State := { State.empty with
+    pc := 0x10000#64
+    sp := sp
+    gprs := fun r => regs.getD r.val 0#64
+    vregs := fun r => (floats.getD r.val 0#64).setWidth 128
+    mem := layout (codeParts ++ (stackLow, List.replicate depth 0#8) :: memParts) }
+  return (⟨fnCode, memParts, depth, tags⟩, start)
+
+def isPlacedFault (fnCode : List (BitVec 64 × List (BitVec 32))) (u : State) (isOwn : Bool) : Bool :=
+  let inside := fnCode.any fun (b, ws) =>
+    u.pc.toNat ≥ b.toNat && u.pc.toNat < b.toNat + 4 * ws.length && (u.pc.toNat - b.toNat) % 4 == 0 &&
+      match ws[(u.pc.toNat - b.toNat) / 4]? with
+      | some w => w != 0xd65f03c0#32
+      | none => false
+  if !inside then false
+  else if !isOwn then true
+  else
+    let uFull : State := { u with mem := fun a => match u.mem a with
+      | some b => some b
+      | none => if a.toNat < 0x70000000 || a.toNat ≥ 0x80000000 then some 0#8 else none }
+    (next1 uFull).isSome || match A64Run.step u with
+      | .fault (.udf _) _ => true
+      | .trap (.brk _) _ => true
+      | _ => false
+
+def linkedText (name : String) (lk : Linked) (regs floats : List (BitVec 64)) (hasFl : Bool) (thmBody : String) : String :=
+  let hex (n : Nat) (w : Nat) : String := s!"0x{String.ofList (Nat.toDigits 16 n)}#{w}"
+  let regsTx (l : List (BitVec 64)) : String := ls (fun v => hex v.toNat 64) l
+  let codeParts := lk.fnCode.map fun (b, ws) =>
+    s!"({hex b.toNat 64}, A64Safe.bytesOfWords {wrapWords (ws.map fun w => hex w.toNat 32)})"
+  let memParts := lk.memParts.map fun (p, bs) =>
+    s!"({hex p.toNat 64}, {ls (fun b => s!"{b.toNat}#8") bs})"
+  let stackPart := s!"({hex (0x7fff0000 - lk.depth) 64}, List.replicate {lk.depth} 0#8)"
+  let allParts := codeParts ++ stackPart :: memParts
+  s!"def {name}.start (u : Unsaid) : State :=\n  \{ State.empty with\n    pc := 0x10000#64\n    sp := 0x7fff0000#64\n    gprs := fun r => ({regsTx regs}).getD r.val 0#64\n    vregs := fun r => (({if hasFl || !floats.all (· == 0#64) then regsTx floats else "[]"}).getD r.val 0#64).setWidth 128\n    mem := A64Safe.layout [{", ".intercalate allParts}]\n    unsaid := u }\n\n" ++
+  thmBody ++ s!"\n\n#print axioms {name}.leaves\n\n"
+
+def linkWitness (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) (allReqs : List Req := []) (isOwn : Bool := false) : Option (String × BitVec 64 × List String) := do
   let q : Mach := startMach c seed
-  let at_ (k : Nat) : BitVec 64 := BitVec.ofNat 64 (((c.as.zipIdx.find? fun (_, j) => l.o.u.sig.locs.getD j j == k).map fun (v, _) => natOf v).getD 0)
-  poised 0x10000#64 0x7fff0000#64 l.o.u.sig.depth ((List.range 8).map at_)
-    (r.code.filterMap fun s => match s with | .word w => some w | _ => none)
-    (c.bufs.toList.map fun (_, p, n) => (p, (List.range n).map fun k => BitVec.ofNat 8 (byteAt q (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat))
-    ((List.range 8).map fun k => at_ (64 + k))
+  let argc := r.args.length
+  let extraBufs := c.bufs.toList.filterMap fun (i, p, n) =>
+    if i < argc || i ≥ argc + r.globs.length then
+      if n == 0 then none else
+      some (p, (List.range n).map fun k => BitVec.ofNat 8 (byteAt q (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat)
+    else none
+  let at_ (k : Nat) : BitVec 64 := BitVec.ofNat 64 (((((c.as.take argc).zipIdx).find? fun (_, j) => l.o.u.sig.locs.getD j j == k).map fun (v, _) => natOf v).getD 0)
+  let regs := (List.range 8).map at_
+  let floats := (List.range 8).map fun k => at_ (64 + k)
+  let canaryVal (m : Nat) : BitVec 64 := BitVec.ofNat 64 (natOf (c.as.getD (argc + m) default))
+  let (lk, start) ← linkFn r l.o.u.sig.depth 0 allReqs (!isOwn) extraBufs regs floats canaryVal
+  let fuel := if isOwn then 8000 else 4000
+  let u ← stopState fuel start
+  if !isPlacedFault lk.fnCode u isOwn then failure
+  let hex (n : Nat) (w : Nat) : String := s!"0x{String.ofList (Nat.toDigits 16 n)}#{w}"
+  let thm := s!"theorem {r.name}.leaves (u : Unsaid) : ∃ i t, i < {fuel} ∧ runN i ({r.name}.start u) = some t ∧ t.pc = {hex u.pc.toNat 64} ∧ next1 t = none :=\n  A64Safe.stops_run {fuel} _ _ (by kernel_rfl)"
+  return (linkedText r.name lk regs floats (r.args.any (·.fl)) thm, u.pc, lk.tags)
+
+def linkArith (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) (bad : BadArith) (pc : Nat) : Option (String × List String) := do
+  let q : Mach := startMach c seed
+  let argc := r.args.length
+  let extraBufs := c.bufs.toList.filterMap fun (i, p, n) =>
+    if i < argc || i ≥ argc + r.globs.length then
+      if n == 0 then none else
+      some (p, (List.range n).map fun k => BitVec.ofNat 8 (byteAt q (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat)
+    else none
+  let at_ (k : Nat) : BitVec 64 := BitVec.ofNat 64 (((((c.as.take argc).zipIdx).find? fun (_, j) => l.o.u.sig.locs.getD j j == k).map fun (v, _) => natOf v).getD 0)
+  let regs := (List.range 8).map at_
+  let floats := (List.range 8).map fun k => at_ (64 + k)
+  let canaryVal (m : Nat) : BitVec 64 := BitVec.ofNat 64 (natOf (c.as.getD (argc + m) default))
+  let (lk, start) ← linkFn r l.o.u.sig.depth 0 [] true extraBufs regs floats canaryVal
+  let target := 0x10000#64 + BitVec.ofNat 64 (4 * pc)
+  let fuel := 4000
+  if !arithAt bad target fuel start then failure
+  let bName := match bad with | .div0 => "div0" | .minus => "minus" | .shift => "shift"
+  let hex (n : Nat) (w : Nat) : String := s!"0x{String.ofList (Nat.toDigits 16 n)}#{w}"
+  let thm := s!"theorem {r.name}.leaves (u : Unsaid) : ∃ i t, i < {fuel} ∧ runN i ({r.name}.start u) = some t ∧ t.pc = {hex target.toNat 64} ∧ A64Safe.arithHit .{bName} t = true :=\n  A64Safe.arith_run .{bName} {hex target.toNat 64} {fuel} _ (by kernel_rfl)"
+  return (linkedText r.name lk regs floats (r.args.any (·.fl)) thm, lk.tags)
 
 def stopOf (r : Req) (l : OLifted) (c : Cx) (seed : UInt64) : Option Nat :=
-  if !r.strangers.isEmpty || !r.data.isEmpty || !r.globs.isEmpty || !onlyWords r then none else
-  (stopsAt 2000 (startOf r l c seed)).bind fun pc =>
-    let k := (pc - 0x10000#64).toNat / 4
-    match r.code[k]? with
-    | some (.word w) => if w == 0xd65f03c0#32 then none else some k
-    | _ => none
+  (linkWitness r l c seed).map fun (_, pc, _) => (pc - 0x10000#64).toNat / 4
 
-def hitText (r : Req) (l : OLifted) (c : Cx) (e : Ev) (seed : UInt64) : String :=
-  if !r.strangers.isEmpty || !r.data.isEmpty || !r.globs.isEmpty || !onlyWords r then "" else
-  if c.bufs.any (fun (_, _, n) => n > 4096) then "" else
-  if c.bufs.foldl (fun acc (_, _, n) => acc + n) 0 > 16384 then "" else
-  let words := r.code.filterMap fun s => match s with | .word w => some s!"0x{String.ofList (Nat.toDigits 16 w.toNat)}#32" | _ => none
-  let hex (n : Nat) (w : Nat) : String := s!"0x{String.ofList (Nat.toDigits 16 n)}#{w}"
-  let q : Mach := startMach c seed
-  let bufs := c.bufs.toList.map fun (_, p, n) =>
-    s!"({hex p.toNat 64}, {ls (fun k => s!"{(byteAt q (UInt64.ofNat (p + BitVec.ofNat 64 k).toNat)).toNat}#8") (List.range n)})"
-  let depth := l.o.u.sig.depth
-  let at_ (k : Nat) : Nat := ((c.as.zipIdx.find? fun (_, j) => l.o.u.sig.locs.getD j j == k).map fun (v, _) => natOf v).getD 0
-  let regs (b : Nat) : String := ls (fun k => hex (at_ (b + k)) 64) (List.range 8)
-  s!"def {r.name}.start (u : Unsaid) : State :=\n  A64Safe.poised 0x10000#64 0x7fff0000#64 {depth} {regs 0}\n    {wrapWords words}\n    [{", ".intercalate bufs}]{if r.args.any (·.fl) then "\n    " ++ regs 64 else ""} (unsaid := u)\n\n" ++
-  s!"theorem {r.name}.leaves (u : Unsaid) : ∃ i t, i < 2000 ∧ runN i ({r.name}.start u) = some t ∧ t.pc = {hex (0x10000 + 4 * e.pc) 64} ∧ next1 t = none :=\n  A64Safe.stops_run 2000 _ _ (by kernel_rfl)\n\n#print axioms {r.name}.leaves\n\n"
+def hitText (r : Req) (l : OLifted) (c : Cx) (_e : Ev) (seed : UInt64) : String :=
+  ((linkWitness r l c seed).map (·.1)).getD ""
 
 def isFree : Move → Bool
   | .deal _ _ D _ _ => D.frees.isSome
@@ -488,7 +767,6 @@ def roomNote (text : String) : String :=
 
 def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert := none) : R Verdict := do
   let head := s!"{r.name}\t"
-  let pac := cpuNote l
   let loose := r.unknown
   let wild := l.blocks.any fun b => b.moves.any fun m => match m with | .ask _ g => g ≥ regBase | _ => false
   let aims := if wild then ledTo r l else none
@@ -511,7 +789,10 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
   let names := contractNames kept ++ r.unknown.map (fun n => "callee:" ++ n) ++ (if wild then (if seen.stray then none else aims).elim ["callee:pointer"] (·.map ("callee:" ++ ·)) else [])
   let names := names ++ r.names ++ r.fixedNames ++ (if r.words.isEmpty then [] else ["guard:fixed"])
   let mark := mark ++ if r.fixed then s!"; {", ".intercalate (r.solid.map fun m => s!"g{m}{r.placeOf m}")}: a constant table with the bytes of the object, and nothing writes it: in a function that stores, each other buffer lies apart from it" else ""
-  let pac := pac ++ if names.isEmpty then "" else s!"; [assume {" ".intercalate names}]"
+  let withTags (extra : List String) : String :=
+    let all := (names ++ extra).eraseDups
+    cpuNote l ++ if all.isEmpty then "" else s!"; [assume {" ".intercalate all}]"
+  let pac := withTags []
   let zeros (t : String) : String := match r.zeroNames t with | [] => "" | l => s!"; a constant table with the bytes of the object, and nothing writes it [assume {" ".intercalate l}]"
   if let some (_, c, e, seed) := seen.bad then
     let murky ← dim r l c seed
@@ -522,45 +803,50 @@ def outsideRow (r : Req) (l : OLifted) (seen : Seen) (ends : Option Ends.Cert :=
       let what := if e.n ≥ 2 ^ 63 then e.why else
         let (i, d) := nearest c e.a
         s!"{e.why} is asked to {if e.st then "write" else "read"} {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"}"
-      return ⟨head ++ s!"{hx (4 * e.pc)}\tcontract\t{if e.sure then "input" else "unknown"}\t\t{what} with {countText allA argc c}{if e.sure then "; seen in a run of the model, no theorem" else if murky then dimmed else ""}{sizeText r}{mark}{pac}", "", "", ""⟩
+      return ⟨head ++ s!"{hx (4 * e.pc)}\tcontract\t{if e.sure then "input" else "unknown"}\t\t{what} with {countText allA argc c}{if e.sure then "; seen in a run of the model, no theorem" else if murky then dimmed else ""}{sizeText r}{mark}{pac}", "", "", "", some (c, seed)⟩
     let (i, d) := nearest c e.a
-    let t := hitText r l c e seed
+    let wit := linkWitness r l c seed
+    let t := (wit.map (·.1)).getD ""
+    let witPc := match wit with | some (_, pc, _) => hx (pc - 0x10000#64).toNat | none => hx (4 * e.pc)
+    let witPac := match wit with | some (_, _, ts) => withTags ts | none => pac
     let none_ := if t != "" then "" else if !sure then guessed else if e.sure then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
-    return ⟨head ++ s!"{hx (4 * e.pc)}\toutside\t{if t != "" || sure && e.sure then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{if e.st then "store" else "load"} of {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"} with {countText allA argc c}{none_}{sizeText r}{mark}{pac}", "", "", t⟩
+    return ⟨head ++ s!"{witPc}\toutside\t{if t != "" || sure && e.sure then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{if e.st then "store" else "load"} of {e.n} bytes at {bufName argc i r.globs.length}{if d < 0 then s!" - {-d}" else s!" + {d}"} with {countText allA argc c}{none_}{sizeText r}{mark}{witPac}", "", "", t, some (c, seed)⟩
   if let some (c, p, seed) := seen.slip then
     let murky ← dim r l c seed
     let sure := sure && !murky && !seen.slipMade
     let guessed := if murky then dimmed else guessed
     let size := l.o.u.size
     let away := p.away size
-    let pc := if away && seen.deep.isNone then stopOf r l c seed else none
-    let t := match pc with | some k => hitText r l c ⟨k, 0#64, p.n, p.st, .plain, "", true⟩ seed | none => ""
+    let wit := if away && seen.deep.isNone then linkWitness r l c seed else none
+    let pc := wit.map fun (_, addr, _) => (addr - 0x10000#64).toNat / 4
+    let t := (wit.map (·.1)).getD ""
+    let witPac := match wit with | some (_, _, ts) => withTags ts | none => pac
     let none_ := if t != "" then "" else if !sure then guessed else if loose.isEmpty then "; seen in a run of the model, no theorem" else "; seen in a run of the model with invented answers of the callee, no theorem"
     let vague := if t != "" then "" else beside l loose away
     let what := if away then s!"{if p.st then "store" else "load"} of {p.n} bytes at byte {p.off.toInt} of the function's own frame area, which has {size}" else s!"read of bytes {p.off.toNat} to {p.off.toNat + p.n - 1} of the own frame area, never written"
-    return ⟨head ++ s!"{match pc with | some k => hx (4 * k) | none => ""}\t{if away then "outside" else "unwritten"}\t{if ((sure && vague == "") || t != "") && loose.isEmpty then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{what}; arguments {countText allA argc c}{if vague == "" then none_ else vague}{sizeText r}{mark}{pac}", "", "", t⟩
+    return ⟨head ++ s!"{match pc with | some k => hx (4 * k) | none => ""}\t{if away then "outside" else "unwritten"}\t{if ((sure && vague == "") || t != "") && loose.isEmpty then "input" else "unknown"}\t{if t != "" then r.name ++ ".leaves" else ""}\t{what}; arguments {countText allA argc c}{if vague == "" then none_ else vague}{sizeText r}{mark}{witPac}", "", "", t, none⟩
   if let some _ := seen.deep then
-    return ⟨head ++ s!"\toutside\tunknown\t\tloads a pointer from memory and accesses through it{mark}{pac}", "", "", ""⟩
-  if r.args.any fun a => a.size > 0 && a.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer argument without a length{pac}", "", "", ""⟩
-  if r.args.any fun a => a.fields.any fun fs => fs.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer field without a length{pac}", "", "", ""⟩
+    return ⟨head ++ s!"\toutside\tunknown\t\tloads a pointer from memory and accesses through it{mark}{pac}", "", "", "", none⟩
+  if r.args.any fun a => a.size > 0 && a.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer argument without a length{pac}", "", "", "", none⟩
+  if r.args.any fun a => a.fields.any fun fs => fs.cnt == .none then return ⟨head ++ s!"\toutside\tunknown\t\ta pointer field without a length{pac}", "", "", "", none⟩
   if let some (p, c) := if r.tabs.isEmpty && r.words.isEmpty then Lent.lend l r.args r.globs else none then
     let n := l.blocks.length
     let s : Study := ⟨l, allA, Array.replicate n #[], Array.replicate n #[], Array.replicate n [], [], marksOf l.o.u.code⟩
     if let some t := Lent.rewrite r.name r.args r.globs ((Paper.mk r.name s r.globs r.gmap [] []).src r.strangers) p c then
-      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", "", "", t⟩
+      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", "", "", t, none⟩
   if let some (q, c, rs) := ends then
     let n := l.blocks.length
     let s : Study := ⟨l, allA, Array.replicate n #[], Array.replicate n #[], Array.replicate n [], [], marksOf l.o.u.code⟩
     if let some t := Ends.rewrite r.name r.args r.globs ((Paper.mk r.name s r.globs r.gmap [] []).src r.strangers) q c rs then
-      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", "", "", t⟩
+      return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", "", "", t, none⟩
   let (s, wide, weak) ← study l allA seen
   let said := String.join ((List.range l.blocks.length).map fun h =>
     let ps := (l.names.toArray[h]!).toArray
     s!"{r.name} {hx (4 * (l.o.u.heads.toArray[h]!).pc)} ({", ".intercalate ps.toList}): {if h == 0 then "" else factsTx ps s.facts[h]! argc r.globs.length}\n")
-  if !weak.isEmpty then return ⟨head ++ s!"{", ".intercalate (weak.map fun p => hx (4 * p))}\toutside\tunknown\t\tno relation found that keeps the access inside; {seen.runs} runs stay inside{mark}{pac}", "", said, ""⟩
+  if !weak.isEmpty then return ⟨head ++ s!"{", ".intercalate (weak.map fun p => hx (4 * p))}\toutside\tunknown\t\tno relation found that keeps the access inside; {seen.runs} runs stay inside{mark}{pac}", "", said, "", none⟩
   let t := (Paper.mk r.name s r.globs r.gmap (r.tabs.map (·.1)) r.words).src r.strangers
   let t' := (Paper.mk r.name wide r.globs r.gmap (r.tabs.map (·.1)) r.words).src r.strangers
-  return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", if t' == t then "" else t', said, t⟩
+  return ⟨head ++ s!"\toutside\t{if whole then "open" else "part"}\t{r.name}.outside\tno access outside the buffers{own}, once Lean accepts the theorem{lent}{fnote}{mark}{pac}{roomNote t}{zeros t}", if t' == t then "" else t', said, t, none⟩
 
 inductive Told where
   | yes

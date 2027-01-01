@@ -128,4 +128,8 @@ row_holds "fn looks_up w 2 w p4*9 0 12000808 %page:9:0 %addlo:9:9:0 b8685928 b86
 #guard says (looks "9") "[assume table:fixed:.rodata]" && says (looks "9" "") "[assume table:fixed]"
 #guard !says (looks "8") "\topen\t"
 
+row_holds "fn looks_short w 1 p4*1 0 %page:9:0 %addlo:9:9:0 b9400128 b8687800 d65f03c0 *04000000 @0:0:0 &!0:.rodata"
+
+#guard says "fn looks_short w 1 p4*1 0 %page:9:0 %addlo:9:9:0 b9400128 b8687800 d65f03c0 *04000000 @0:0:0 &!0:.rodata" "looks_short.leaves"
+
 end A64Safe.RowTest

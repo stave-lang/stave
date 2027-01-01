@@ -85,7 +85,7 @@ class Extra:
             rows, why = self.ask(n, line)
             if why:
                 return n, rows
-            if rows and all(t[3] != 'open' for t in rows) and any(t[3] == 'unknown' and t[2] != 'all' for t in rows):
+            if rows and all(t[3] != 'open' for t in rows) and any(t[3] == 'unknown' and t[2] != 'all' for t in rows) and not any(t[3] == 'input' and t[4].endswith('.leaves') for t in rows):
                 late = True
                 more, _ = self.ask(n, line, 'firm')
                 late = False
@@ -124,22 +124,25 @@ class Extra:
             self.count += 1
             return os.path.join(self.work, f'Part{self.count}{end}')
 
-    def check(self, names):
+    def check(self, names, wants=None):
         import threading
         self.lock = threading.Lock()
+        self.wants = wants or {}
         left = [n for n in names if self.known(n) is None]
-        groups, cur, size = [], [], 0
-        for n in sorted(left, key=lambda n: len(self.text(n))):
-            k = len(self.text(n))
-            if cur and (len(cur) >= GROUP or size + k > WEIGHT):
-                groups.append(cur)
-                cur, size = [], 0
-            cur, size = [*cur, n], size + k
-        groups += [cur] if cur else []
+        groups = []
+        for kind in ('safe', 'leaves'):
+            cur, size = [], 0
+            for n in sorted((n for n in left if self.wants.get(n, 'safe') == kind), key=lambda n: len(self.text(n))):
+                k = len(self.text(n))
+                if cur and (len(cur) >= GROUP or size + k > WEIGHT):
+                    groups.append(cur)
+                    cur, size = [], 0
+                cur, size = [*cur, n], size + k
+            groups += [cur] if cur else []
         with ThreadPoolExecutor(self.a.jobs) as pool:
             again = [n for l in pool.map(self.group, groups) for n in l]
             list(pool.map(self.alone, again))
-            list(pool.map(self.wider, [n for n in left if self.known(n) and self.known(n)['why'] and not self.known(n)['late']]))
+            list(pool.map(self.wider, [n for n in left if self.wants.get(n, 'safe') == 'safe' and self.known(n) and self.known(n)['why'] and not self.known(n)['late']]))
         said = {n: self.known(n) or {'why': 'no answer of Lean'} for n in names}
         self.other = {n: d['rows'] for n, d in said.items() if d.get('rows')}
         return {n: d['why'] for n, d in said.items()}
@@ -154,9 +157,10 @@ class Extra:
         again = []
         for n in names:
             old = safety.old_name(n)
+            end = self.wants.get(n, 'safe')
             if '' in errors:
                 again.append(n)
-            elif old + '.safe' in good and old not in errors:
+            elif old + '.' + end in good and old not in errors:
                 self.keep(n, '')
             elif old in errors and code is not None:
                 self.keep(n, errors[old])
@@ -181,25 +185,29 @@ class Extra:
 
     def holds(self, n, ends):
         old = safety.old_name(n)
+        end = self.wants.get(n, 'safe')
         for text in filter(None, (self.text(n, e) for e in ends)):
             path = self.path()
             with open(path, 'w') as f:
                 f.write(text)
             good, errors, code = self.run_lean(self.a, path)
-            if old + '.safe' in good and not errors and code == 0:
+            if old + '.' + end in good and not errors and code == 0:
                 return True
         return False
 
     def alone(self, n):
         text, old = self.text(n), safety.old_name(n)
+        end = self.wants.get(n, 'safe')
         path = self.path()
         with open(path, 'w') as f:
             f.write(text)
         good, errors, code = self.run_lean(self.a, path)
-        if old + '.safe' in good and not errors and code == 0:
+        if old + '.' + end in good and not errors and code == 0:
             return self.keep(n, '')
         if code is not None:
             return self.keep(n, next(iter(errors.values()), f'stopped with exit {code}'))
+        if end == 'leaves':
+            return self.keep(n, f'no answer in {self.a.lean_limit} s', True)
         why = self.pieces(n, text, old)
         self.keep(n, why, bool(why))
 
@@ -299,8 +307,10 @@ def settle(a, program, who, table, tool, library, run_lean):
     job = Extra(a, tool, library, run_lean)
     with ThreadPoolExecutor(a.jobs) as pool:
         rows = dict(pool.map(job.search, lines.items()))
-    ready = [n for n, l in rows.items() if any(t[3] == 'open' for t in l)]
-    said = {n: 'not checked by Lean' for n in ready} if a.no_lean else job.check(ready)
+    is_wit = lambda t: t[3] == 'input' and t[4].endswith('.leaves')
+    wants = {n: 'leaves' if any(is_wit(t) for t in l) else 'safe' for n, l in rows.items() if any(t[3] == 'open' or is_wit(t) for t in l)}
+    ready = list(wants)
+    said = {n: 'not checked by Lean' for n in ready} if a.no_lean else job.check(ready, wants)
     print(f'settled: {len(lines)} functions with open rows, {len(ready)} plans, {sum(not w for w in said.values())} accepted by Lean', file=sys.stderr)
     rows.update(job.other)
     refused, have, out = {t[0] for t in table if t[2] == 'model'}, {tuple(t[:4]) for t in table}, []
@@ -312,6 +322,14 @@ def settle(a, program, who, table, tool, library, run_lean):
                 if why and t[2] == 'crosses':
                     continue
                 t = [*t[:3], 'unknown' if why else 'proved', '' if why else t[4].partition('.')[2], why and (why if a.no_lean else f'Lean: {why}') or t[5].replace(outside.ONCE, '')]
+            elif is_wit(t):
+                why = said[n]
+                if a.no_lean:
+                    t = [*t[:4], '', t[5]]
+                elif why:
+                    t = [*t[:3], 'unknown', '', f'Lean: {why}; {t[5]}']
+                else:
+                    t = [*t[:4], t[4].partition('.')[2], t[5]]
             elif n not in refused:
                 continue
             if n in longer and t[3] == 'proved':

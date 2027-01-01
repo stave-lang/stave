@@ -62,4 +62,52 @@ theorem stops_mono (k : Nat) : ∀ (s : State) (pc : BitVec 64), stopsAt k s = s
     | none => rw [hn] at h; exact h
     | some t => rw [hn] at h; exact ih t pc h
 
+inductive BadArith where
+  | div0
+  | minus
+  | shift
+  deriving DecidableEq, Repr
+
+def arithHit (b : BadArith) (s : State) : Bool :=
+  match s.readU32 s.pc with
+  | some w => match b, decode w with
+    | .div0, some (.udiv wd _ _ rm) | .div0, some (.sdiv wd _ _ rm) => Nat.beq (s.readGpr rm wd).toNat 0
+    | .minus, some (.sdiv wd _ rn rm) => Nat.beq (s.readGpr rn wd).toNat (2 ^ (wd.bits - 1)) && Nat.beq (s.readGpr rm wd).toNat (2 ^ wd.bits - 1)
+    | .shift, some (.shiftReg _ wd _ _ rm) => Nat.ble wd.bits (s.readGpr rm wd).toNat
+    | _, _ => false
+  | none => false
+
+def arithAt (b : BadArith) (pc : BitVec 64) : Nat → State → Bool
+  | 0, _ => false
+  | k + 1, s => (s.pc == pc && arithHit b s) || match next1 s with
+    | some t => arithAt b pc k t
+    | none => false
+
+theorem arith_run (b : BadArith) (pc : BitVec 64) (k : Nat) : ∀ (s : State), arithAt b pc k s = true →
+    ∃ i t, i < k ∧ runN i s = some t ∧ t.pc = pc ∧ arithHit b t = true := by
+  induction k with
+  | zero => exact fun _ h => by cases h
+  | succ k ih =>
+    intro s h
+    unfold arithAt at h
+    rw [Bool.or_eq_true] at h
+    rcases h with h1 | h2
+    · rw [Bool.and_eq_true, beq_iff_eq] at h1
+      exact ⟨0, s, by omega, rfl, h1.1, h1.2⟩
+    · cases hn : next1 s with
+      | none => rw [hn] at h2; cases h2
+      | some t =>
+        rw [hn] at h2
+        obtain ⟨i, u, h1, h3, h4, h5⟩ := ih t h2
+        refine ⟨i + 1, u, by omega, ?_, h4, h5⟩
+        show (next1 s).bind (runN i) = some u
+        rw [hn]
+        exact h3
+
+def stopState : Nat → State → Option State
+  | 0, _ => none
+  | k + 1, s => match next1 s with
+    | some t => stopState k t
+    | none => some s
+
 end A64Safe
